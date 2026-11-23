@@ -3,9 +3,12 @@
 //! both architectures (`aarch64-linux-gnu-gcc` + qemu), and is enforced with
 //! compile-time assertions.
 //!
-//! * `GuestSigAction`   — glibc AArch64 `struct sigaction` (152 bytes) that
-//!                        guest libc passes to `rt_sigaction`; the host kernel
-//!                        expects `KernelSigAction` (32 bytes, 8-byte mask).
+//! * `GuestKernelSigAction` — the AArch64 kernel `struct sigaction` (32 bytes,
+//!                            8-byte mask) actually passed to `rt_sigaction`.
+//!                            glibc converts its own 152-byte `GuestSigAction`
+//!                            to this layout before the syscall.
+//! * `GuestSigAction`   — glibc AArch64 `struct sigaction` (152 bytes), used by
+//!                        the signal-frame translator, not by the syscall ABI.
 //! * `GuestStat`        — AArch64 `struct stat` (128 bytes) vs x86-64 (144).
 //! * `GuestEpollEvent`  — AArch64 (16 bytes, data @8) vs x86-64 (12, data @4).
 //! * `GuestUContext`    — the AArch64 signal frame we synthesize for a guest
@@ -34,6 +37,21 @@ pub struct KernelSigAction {
 }
 const _: () = assert!(size_of::<KernelSigAction>() == 32);
 const _: () = assert!(offset_of!(KernelSigAction, sa_mask) == 24);
+
+/// AArch64 kernel `struct sigaction` — identical to the x86-64 kernel layout:
+/// handler @0, flags @8, restorer @16, 8-byte mask @24. `SA_RESTORER` is
+/// defined in arm64 UAPI for AArch32 compatibility, so the restorer field is
+/// present. This is what a guest libc passes in X1/X2 to `rt_sigaction`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuestKernelSigAction {
+    pub sa_handler: u64,
+    pub sa_flags: u64,
+    pub sa_restorer: u64,
+    pub sa_mask: u64,
+}
+const _: () = assert!(size_of::<GuestKernelSigAction>() == 32);
+const _: () = assert!(offset_of!(GuestKernelSigAction, sa_mask) == 24);
 
 /// Guest AArch64 glibc `struct sigaction` (mask is 128 bytes, `sa_flags` is a
 /// 32-bit int before the 8-byte `sa_restorer`).
@@ -338,6 +356,8 @@ mod tests {
     #[test]
     fn signal_struct_sizes() {
         assert_eq!(size_of::<KernelSigAction>(), 32);
+        assert_eq!(size_of::<GuestKernelSigAction>(), 32);
+        assert_eq!(offset_of!(GuestKernelSigAction, sa_mask), 24);
         assert_eq!(size_of::<GuestSigAction>(), 152);
         assert_eq!(size_of::<KernelSigInfo>(), 128);
         assert_eq!(size_of::<GuestSigInfo>(), 128);
