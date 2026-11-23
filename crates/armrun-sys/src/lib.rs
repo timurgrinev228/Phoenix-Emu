@@ -34,8 +34,8 @@ pub mod signal;
 pub mod state;
 pub mod syscalls;
 
-pub use exec::{handle_exec, ARGV_ENV, ENVP_ENV};
-pub use kvm::{forward_ioctl, is_kvm_request, KVM_CREATE_VM};
+pub use exec::{handle_exec, is_aarch64_elf, ARGV_ENV, ENVP_ENV};
+pub use kvm::{forward_ioctl, is_kvm_request, kvm_create_vm, EOPNOTSUPP, ENOTSUP, KVM_CREATE_VM};
 pub use memory::{in_range, FlatGuestMemory};
 pub use signal::{
     handle_rt_sigreturn, install_handlers, translate_guest_sigaction, HANDLED_SIGNALS,
