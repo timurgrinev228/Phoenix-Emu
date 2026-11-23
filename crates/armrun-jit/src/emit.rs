@@ -1155,7 +1155,8 @@ impl Emitter {
                 // Publish the instruction after the SVC. The old dispatcher
                 // blindly did pc += 4 from the block start, which skipped the
                 // wrong number of instructions when the SVC was not first.
-                a.mov(gs(OFF_PC), self.cur_pc.wrapping_add(4))?;
+                a.mov(rax, self.cur_pc.wrapping_add(4))?;
+                a.mov(gs(OFF_PC), rax)?;
                 let reason = exit::SVC | ((*imm as u64) << 32);
                 // ExitInfo.rdx must carry the syscall result as well: the
                 // constant 0 here used to make ExitReason::Svc.ret always 0.
