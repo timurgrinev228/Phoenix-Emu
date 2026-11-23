@@ -11,6 +11,10 @@
 //! Full Venus command translation is many tens of thousands of lines.  This
 //! module implements the **protocol skeleton** (virtqueue ring, command family
 //! classification, Vulkan import, Wayland/X11 request encoders) and marks the
+//! Virtio-gpu BLOB resources (`VIRTIO_GPU_F_RESOURCE_BLOB`,
+//! `RESOURCE_MAP_BLOB`) and zero-copy dmabuf export are not implemented: the
+//! host has `/dev/dri` and a Wayland session, but no frame is presented yet.
+//!
 //! unimplemented opcode families with `TODO`.  It does **not** claim that
 //! Vulkan commands from the guest are executed yet.
 
