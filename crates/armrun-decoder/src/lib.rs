@@ -1,0 +1,947 @@
+//! Hand-written AArch64 (A64) instruction decoder producing [`armrun_ir::IrBlock`].
+//!
+//! No external decoder crates and no C/C++ dependencies: every pattern below is
+//! matched directly against the 32-bit AArch64 encoding.  Unknown encodings are
+//! never an error — they become [`IrOp::Raw`] so that the JIT's interpreter
+//! escape hatch can still execute them.
+//!
+//! Public API:
+//! * [`decode_one`] — decode a single word at a guest PC.
+//! * [`decode_block`] — decode a linear superblock with lazy flag DCE.
+//! * [`eliminate_dead_flags`] — standalone backwards flag-liveness pass.
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+use armrun_ir::{
+    BarrierKind, Cond, FlagInfo, GuestVaddr, IrBlock, IrOp, RegIndex, SysReg,
+};
+
+/// Sign-extend the low `bits` bits of `v` to a signed 64-bit value.
+#[inline]
+fn sx(v: u64, bits: u32) -> i64 {
+    debug_assert!(bits > 0 && bits <= 64);
+    let shift = 64 - bits;
+    ((v << shift) as i64) >> shift
+}
+
+#[inline]
+fn field(word: u32, shift: u32, mask: u32) -> u32 {
+    (word >> shift) & mask
+}
+
+#[inline]
+fn flags_none() -> FlagInfo {
+    FlagInfo::default()
+}
+
+/// Flags produced by an instruction that sets NZCV.
+#[inline]
+fn flags_set(carry_inverted: bool) -> FlagInfo {
+    FlagInfo { flags_read: false, flags_written: true, carry_inverted }
+}
+
+fn invert_cond(cond: Cond) -> Cond {
+    Cond::from_bits((cond as u32) ^ 1)
+}
+
+fn decode_sysreg(encoded: u16) -> SysReg {
+    match encoded {
+        0xDE82 => SysReg::TpidrEl0,
+        0xDE83 => SysReg::TpidrroEl0,
+        0xDF02 => SysReg::CntvctEl0,
+        0xDF00 => SysReg::CntfrqEl0,
+        0xDA10 => SysReg::Nzcv,
+        0xDA20 => SysReg::Fpcr,
+        0xDA21 => SysReg::Fpsr,
+        other => SysReg::Other(other as u32),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Single instruction decoding
+// ---------------------------------------------------------------------------
+
+/// Decode one 32-bit AArch64 instruction at guest PC `pc`.
+///
+/// PC-relative instructions (`B`, `BL`, `ADR`, `ADRP`, `CBZ`, …) use `pc` to
+/// compute their absolute guest target.  Unknown instructions yield
+/// `IrOp::Raw(word)`.
+pub fn decode_one(word: u32, pc: u64) -> IrOp {
+    if let Some(op) = decode_system(word) {
+        return op;
+    }
+    if let Some(op) = decode_branch(word, pc) {
+        return op;
+    }
+    if let Some(op) = decode_exclusive(word) {
+        return op;
+    }
+    if let Some(op) = decode_integer(word) {
+        return op;
+    }
+    if let Some(op) = decode_memory(word, pc) {
+        return op;
+    }
+    if let Some(op) = decode_neon(word) {
+        return op;
+    }
+    IrOp::Raw(word)
+}
+
+fn decode_system(word: u32) -> Option<IrOp> {
+    // Exception generation: SVC #imm / BRK #imm / HLT #imm.
+    if (word & 0xFFE0_001F) == 0xD400_0001 {
+        return Some(IrOp::Svc { imm: field(word, 5, 0xFFFF) as u16 });
+    }
+    if (word & 0xFFE0_001F) == 0xD420_0000 {
+        return Some(IrOp::Brk { imm: field(word, 5, 0xFFFF) as u16 });
+    }
+    if (word & 0xFFE0_001F) == 0xD440_0000 {
+        return Some(IrOp::Hlt { imm: field(word, 5, 0xFFFF) as u16 });
+    }
+
+    // MRS / MSR (system register move).  Bit 21 selects direction.
+    if (word & 0xFFF0_0000) == 0xD530_0000 {
+        let sysreg = decode_sysreg(field(word, 5, 0xFFFF) as u16);
+        return Some(IrOp::Mrs { rt: (word & 0x1F) as RegIndex, sysreg });
+    }
+    if (word & 0xFFF0_0000) == 0xD510_0000 {
+        let sysreg = decode_sysreg(field(word, 5, 0xFFFF) as u16);
+        return Some(IrOp::Msr { sysreg, rn: (word & 0x1F) as RegIndex });
+    }
+
+    // Barrier instructions share the system encoding; CRm selects the variant.
+    let cr = word & 0xFFFF_F0FF;
+    if cr == 0xD503_30BF {
+        let kind = match field(word, 8, 0xF) {
+            0xB => BarrierKind::DmbIsh,
+            0xA => BarrierKind::DmbIshSt,
+            0x9 => BarrierKind::DmbIshLd,
+            0xF => BarrierKind::DmbSy,
+            _ => return Some(IrOp::Raw(word)),
+        };
+        return Some(IrOp::Barrier { kind });
+    }
+    if cr == 0xD503_309F {
+        // The IR only models the full-system DSB; inner-shareable DSB is
+        // represented by DsbSy as a conservative superset.
+        let kind = match field(word, 8, 0xF) {
+            0xF | 0xB => BarrierKind::DsbSy,
+            _ => return Some(IrOp::Raw(word)),
+        };
+        return Some(IrOp::Barrier { kind });
+    }
+    if cr == 0xD503_30DF {
+        return Some(IrOp::Barrier { kind: BarrierKind::Isb });
+    }
+    None
+}
+
+fn decode_branch(word: u32, pc: u64) -> Option<IrOp> {
+    // B / BL: imm26 << 2, sign-extended.
+    if (word & 0x7E00_0000) == 0x1400_0000 {
+        let imm = sx((word & 0x03FF_FFFF) as u64, 26) * 4;
+        let target = pc.wrapping_add(imm as u64);
+        return Some(if (word & 0x8000_0000) != 0 {
+            IrOp::Bl { target }
+        } else {
+            IrOp::Br { target }
+        });
+    }
+
+    // B.cond.
+    if (word & 0xFF00_0010) == 0x5400_0000 {
+        let imm = sx(field(word, 5, 0x7_FFFF) as u64, 19) * 4;
+        let cond = Cond::from_bits(word & 0xF);
+        return Some(IrOp::BCond { cond, target: pc.wrapping_add(imm as u64) });
+    }
+
+    // CBZ / CBNZ — conditional, so decode_block keeps going (T1 superblock).
+    if (word & 0x7E00_0000) == 0x3400_0000 {
+        let imm = sx(field(word, 5, 0x7_FFFF) as u64, 19) * 4;
+        return Some(IrOp::CBz {
+            rn: (word & 0x1F) as RegIndex,
+            target: pc.wrapping_add(imm as u64),
+            nonzero: (word & 0x0100_0000) != 0, // bit 24 selects CBZ/CBNZ
+        });
+    }
+
+    // TBZ / TBNZ: bit[5] in bit31, bit[4:0] in bits 23..19.
+    if (word & 0x7E00_0000) == 0x3600_0000 {
+        let imm = sx(field(word, 5, 0x3FFF) as u64, 14) * 4;
+        let bit = ((word >> 31) << 5) | field(word, 19, 0x1F);
+        return Some(IrOp::TBz {
+            rn: (word & 0x1F) as RegIndex,
+            bit,
+            target: pc.wrapping_add(imm as u64),
+            nonzero: (word & 0x0100_0000) != 0, // bit 24 selects TBZ/TBNZ
+        });
+    }
+
+    // BR / BLR / RET (register indirect).
+    if (word & 0xFFFF_FC1F) == 0xD61F_0000 {
+        return Some(IrOp::BR { rn: field(word, 5, 0x1F) as RegIndex });
+    }
+    if (word & 0xFFFF_FC1F) == 0xD63F_0000 {
+        return Some(IrOp::Blr { rn: field(word, 5, 0x1F) as RegIndex });
+    }
+    if (word & 0xFFFF_FC1F) == 0xD65F_0000 {
+        // `ret` without an operand encodes X30 (reg 30); `ret xN` encodes N.
+        return Some(IrOp::Ret { rn: field(word, 5, 0x1F) as RegIndex });
+    }
+    None
+}
+
+fn decode_exclusive(word: u32) -> Option<IrOp> {
+    // Load/store exclusive and LSE atomics share the 0b01000 class.
+    if (word & 0x3F00_0000) != 0x0800_0000 {
+        return None;
+    }
+    let rt = (word & 0x1F) as RegIndex;
+    let base = field(word, 5, 0x1F) as RegIndex;
+    let rs = field(word, 16, 0x1F) as RegIndex;
+    let o2 = (word & 0x0080_0000) != 0; // bit 23
+    let l = (word & 0x0040_0000) != 0; // bit 22
+    let o0 = (word & 0x0020_0000) != 0; // bit 21
+    let aq = (word & 0x8000) != 0; // bit 15: acquire (load) / release (store)
+    let size_bits = field(word, 30, 0x3);
+
+    if !o0 {
+        // LDXR / LDAXR / STXR / STLXR.
+        if l {
+            return Some(IrOp::Ldxr { rt, base, acquire: aq });
+        }
+        return Some(IrOp::Stxr { rs, rt, base, release: aq });
+    }
+    if o2 {
+        // CAS / CASA / CASL / CASAL.  The IR has no acquire/release flags
+        // on Cas, but the ordering is implied by the guest encoding and the
+        // JIT emits the appropriate host atomics.
+        let size = 1u32 << size_bits;
+        return Some(IrOp::Cas { rs, rt, base, size });
+    }
+    None
+}
+
+fn decode_integer(word: u32) -> Option<IrOp> {
+    // ---- ADD/SUB (immediate) ------------------------------------------------
+    // sf op S 10001 sh imm12 Rn Rd
+    if (word & 0x1F00_0000) == 0x1100_0000 {
+        let sh = field(word, 22, 0x3);
+        if sh > 1 {
+            return Some(IrOp::Raw(word)); // sh=2,3 are unallocated
+        }
+        let imm = (field(word, 10, 0xFFF) as u64) << (sh * 12);
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        let sub = (word & 0x4000_0000) != 0;
+        let setflags = (word & 0x2000_0000) != 0;
+        let flags = if setflags { flags_set(sub) } else { flags_none() };
+        return Some(if sub {
+            IrOp::SubImm { rd, rn, imm, flags }
+        } else {
+            IrOp::AddImm { rd, rn, imm, flags }
+        });
+    }
+
+    // ---- ADD/SUB (shifted or extended register) ----------------------------
+    // sf op S 01011 shift [0|1] Rm imm6|option+imm3 Rn Rd
+    if (word & 0x1F00_0000) == 0x0B00_0000 {
+        let rm = field(word, 16, 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        let rd = (word & 0x1F) as RegIndex;
+        let sub = (word & 0x4000_0000) != 0;
+        let setflags = (word & 0x2000_0000) != 0;
+        let extended = (word & 0x0020_0000) != 0;
+
+        if !extended {
+            let shift = field(word, 22, 0x3);
+            let imm6 = field(word, 10, 0x3F);
+            // The IR has no shifted-operand form; only the plain alias.
+            if shift == 0 && imm6 == 0 {
+                if setflags && rd == 31 {
+                    return Some(IrOp::Cmp { rn, rm }); // CMP (shifted register)
+                }
+                let flags = if setflags { flags_set(sub) } else { flags_none() };
+                return Some(if sub {
+                    IrOp::SubReg { rd, rn, rm, flags }
+                } else {
+                    IrOp::AddReg { rd, rn, rm, flags }
+                });
+            }
+        } else {
+            // Accept UXTX #0 (option=0b011, imm3=0) as a plain register op.
+            let option = field(word, 13, 0x7);
+            let imm3 = field(word, 10, 0x7);
+            if option == 0b011 && imm3 == 0 {
+                let flags = if setflags { flags_set(sub) } else { flags_none() };
+                return Some(if sub {
+                    IrOp::SubReg { rd, rn, rm, flags }
+                } else {
+                    IrOp::AddReg { rd, rn, rm, flags }
+                });
+            }
+        }
+        return Some(IrOp::Raw(word));
+    }
+
+    // ---- Logical (shifted register): AND/ORR/EOR/ANDS ----------------------
+    // sf opc 01010 shift N Rm imm6 Rn Rd
+    if (word & 0x1F00_0000) == 0x0A00_0000 {
+        let opc = field(word, 29, 0x3);
+        let n = (word & 0x0020_0000) != 0;
+        let shift = field(word, 22, 0x3);
+        let imm6 = field(word, 10, 0x3F);
+        if n || shift != 0 || imm6 != 0 {
+            return Some(IrOp::Raw(word));
+        }
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        let rm = field(word, 16, 0x1F) as RegIndex;
+        let flags = if opc == 3 { flags_set(false) } else { flags_none() };
+        return Some(match opc {
+            0 => IrOp::And { rd, rn, rm, flags },
+            1 => IrOp::Orr { rd, rn, rm, flags },
+            2 => IrOp::Eor { rd, rn, rm, flags },
+            _ => IrOp::And { rd, rn, rm, flags }, // ANDS / TST
+        });
+    }
+
+    // ---- MOVZ / MOVK (move wide immediate) ---------------------------------
+    // sf opc 100101 hw imm16 Rd
+    if (word & 0x1F00_0000) == 0x1200_0000 {
+        let opc = field(word, 29, 0x3);
+        let hw = field(word, 21, 0x3);
+        let imm = field(word, 5, 0xFFFF) as u16;
+        let rd = (word & 0x1F) as RegIndex;
+        if hw > 1 && (word & 0x8000_0000) == 0 {
+            return Some(IrOp::Raw(word)); // 32-bit form has only hw=0,1
+        }
+        let shift = hw * 16;
+        return Some(match opc {
+            2 => IrOp::Movz { rd, imm, shift },
+            3 => IrOp::Movk { rd, imm, shift },
+            _ => IrOp::Raw(word), // MOVN, unallocated
+        });
+    }
+
+    // ---- Bitfield: LSL/LSR/ASR (immediate), SXTB/SXTH/SXTW -----------------
+    // sf opc 100110 N immr imms Rn Rd
+    if (word & 0x1F00_0000) == 0x1300_0000 {
+        let sf = (word & 0x8000_0000) != 0;
+        let opc = field(word, 29, 0x3);
+        // bit 22 (N) must match sf: N=1 for 64-bit forms, N=0 for 32-bit.
+        if ((word & 0x0040_0000) != 0) != sf {
+            return Some(IrOp::Raw(word));
+        }
+        let bits = if sf { 6 } else { 5 };
+        let immr = field(word, 16, (1 << bits) - 1);
+        let imms = field(word, 10, (1 << bits) - 1);
+        let width = if sf { 64 } else { 32 };
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        match opc {
+            0b10 => {
+                // UBFM: LSL #0, LSL #s, LSR #s.
+                if imms == width - 1 && immr == 0 {
+                    return Some(IrOp::LslImm { rd, rn, amount: 0 });
+                }
+                if imms == width - 1 {
+                    return Some(IrOp::LsrImm { rd, rn, amount: immr });
+                }
+                if immr > 0 && imms == immr - 1 {
+                    return Some(IrOp::LslImm { rd, rn, amount: width - immr });
+                }
+            }
+            0b00 => {
+                // SBFM: ASR #s and SXTB/SXTH/SXTW.
+                if imms == width - 1 {
+                    return Some(IrOp::AsrImm { rd, rn, amount: immr });
+                }
+                if immr == 0 && (imms == 7 || imms == 15 || (sf && imms == 31)) {
+                    return Some(IrOp::Sext { rd, rn, width: imms + 1 });
+                }
+            }
+            _ => {}
+        }
+        return Some(IrOp::Raw(word));
+    }
+
+    // ---- Conditional select / add-with-carry -------------------------------
+    // sf op 0 11010 opc Rm cond 0 op2 Rn Rd
+    if (word & 0x1F00_0000) == 0x1A00_0000 {
+        let subop = field(word, 21, 0x7); // bits 23..21
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        let rm = field(word, 16, 0x1F) as RegIndex;
+        let cond = Cond::from_bits(field(word, 12, 0xF));
+
+        if subop == 0b000 && field(word, 10, 0x3F) == 0 {
+            // ADC / SBC.  No Adc/Sbc variant exists in armrun-ir; carry-in
+            // cannot be expressed by AddReg/SubReg, so fall back to Raw.
+            return Some(IrOp::Raw(word));
+        }
+        if subop == 0b100 && (word & 0x0800) == 0 {
+            let op = (word & 0x4000_0000) != 0;
+            let op2 = (word & 0x0400) != 0;
+            if !op && !op2 {
+                return Some(IrOp::Csel { rd, rn, rm, cond });
+            }
+            // CSINC, CSINV, CSNEG.  With Rn=Rm=31 all of them are CSET
+            // (with the inverted condition); other forms have no IR variant.
+            if rn == 31 && rm == 31 {
+                return Some(IrOp::Cset { rd, cond: invert_cond(cond) });
+            }
+        }
+        return Some(IrOp::Raw(word));
+    }
+    None
+}
+
+fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
+    // ---- ADR / ADRP ---------------------------------------------------------
+    if (word & 0x1F00_0000) == 0x1000_0000 && (word & 0x4000_0000) == 0 {
+        let immlo = field(word, 29, 0x3) as u64;
+        let immhi = field(word, 5, 0x7_FFFF) as u64;
+        let imm = sx((immhi << 2) | immlo, 21) as u64;
+        let rd = (word & 0x1F) as RegIndex;
+        let target = if (word & 0x8000_0000) != 0 {
+            (pc & !0xFFF).wrapping_add(imm << 12) // ADRP
+        } else {
+            pc.wrapping_add(imm) // ADR
+        };
+        return Some(IrOp::Adr { rd, target });
+    }
+
+    // ---- LDR / STR (unsigned scaled immediate) -----------------------------
+    // size 111 001 opc imm12 Rn Rt, with V (bit 26) == 0.
+    if (word & 0x3F00_0000) == 0x3900_0000 {
+        let size_bits = field(word, 30, 0x3);
+        let opc = field(word, 22, 0x3);
+        let rt = (word & 0x1F) as RegIndex;
+        let base = field(word, 5, 0x1F) as RegIndex;
+        let disp = (field(word, 10, 0xFFF) << size_bits) as i64;
+        let size = 1u32 << size_bits;
+        return Some(match opc {
+            0 => IrOp::Store { rt, base, disp, size },
+            1 => IrOp::Load { rt, base, disp, size, signed: false },
+            2 if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
+            _ => IrOp::Raw(word),
+        });
+    }
+
+    // ---- LDUR / STUR (unscaled) and pre/post-indexed forms -----------------
+    // size 111 000 opc imm9 Rn Rt; addressing mode in bits 11..10.
+    if (word & 0x3F00_0000) == 0x3800_0000 {
+        let mode = field(word, 10, 0x3);
+        // Pre/post-index writeback cannot be expressed by Load/Store.
+        if mode != 0 {
+            return Some(IrOp::Raw(word));
+        }
+        let size_bits = field(word, 30, 0x3);
+        let opc = field(word, 22, 0x3);
+        let rt = (word & 0x1F) as RegIndex;
+        let base = field(word, 5, 0x1F) as RegIndex;
+        let disp = sx(field(word, 12, 0x1FF) as u64, 9);
+        let size = 1u32 << size_bits;
+        return Some(match opc {
+            0 => IrOp::Store { rt, base, disp, size },
+            1 => IrOp::Load { rt, base, disp, size, signed: false },
+            2 if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
+            _ => IrOp::Raw(word),
+        });
+    }
+
+    // ---- LDP / STP (unsigned offset only; no writeback in the IR) ----------
+    if (word & 0x3E00_0000) == 0x2800_0000 {
+        let mode = field(word, 23, 0x3);
+        if mode != 0b10 {
+            return Some(IrOp::Raw(word));
+        }
+        let opc = field(word, 30, 0x3);
+        // opc=0 -> 32-bit, opc=2 -> 64-bit, opc=1 -> LDPSW (no signed IR form).
+        let scale: i64 = match opc {
+            0 => 4,
+            2 => 8,
+            _ => return Some(IrOp::Raw(word)),
+        };
+        let disp = sx(field(word, 15, 0x7F) as u64, 7) * scale;
+        let rt = (word & 0x1F) as RegIndex;
+        let rt2 = field(word, 10, 0x1F) as RegIndex;
+        let base = field(word, 5, 0x1F) as RegIndex;
+        return Some(if (word & 0x0040_0000) != 0 {
+            IrOp::LoadPair { rt, rt2, base, disp }
+        } else {
+            IrOp::StorePair { rt, rt2, base, disp }
+        });
+    }
+    None
+}
+
+fn decode_neon(word: u32) -> Option<IrOp> {
+    // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
+    // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
+    if (word & 0xDF20_0000) == 0x4E20_0000 {
+        let q = (word & 0x4000_0000) != 0; // bit30, must be 1 for 4S/2D/16B
+        if !q {
+            return Some(IrOp::Raw(word));
+        }
+        let u = (word & 0x2000_0000) != 0;
+        let size = field(word, 22, 0x3);
+        let opcode = field(word, 10, 0x3F);
+        let vd = (word & 0x1F) as u8;
+        let vn = field(word, 5, 0x1F) as u8;
+        let vm = field(word, 16, 0x1F) as u8;
+        // Integer 3-source ops: size encodes the element width
+        // (0=B, 1=H, 2=S, 3=D), so lanes = 16 >> size.
+        let int_lanes = 16u8 >> size;
+        // FP 3-source ops: size[0] selects 4S (0) vs 2D (1) for FADD/FMUL/
+        // FMLA; size[1] switches FADD -> FSUB at the same opcode.
+        let fp_lanes = if (size & 1) == 0 { 4 } else { 2 };
+        return Some(match (u, opcode) {
+            (false, 0x35) if (size & 2) == 0 => {
+                IrOp::NeonAdd { vd, vn, vm, lanes: fp_lanes }
+            } // FADD V.4S / V.2D
+            (false, 0x35) => IrOp::NeonSub { vd, vn, vm, lanes: fp_lanes }, // FSUB
+            (true, 0x37) => IrOp::NeonMul { vd, vn, vm, lanes: fp_lanes },  // FMUL
+            (false, 0x33) => IrOp::NeonFmla { vd, vn, vm, lanes: fp_lanes },// FMLA
+            (false, 0x21) => IrOp::NeonAdd { vd, vn, vm, lanes: int_lanes },// ADD
+            (true, 0x21) => IrOp::NeonSub { vd, vn, vm, lanes: int_lanes }, // SUB
+            (false, 0x27) => IrOp::NeonMul { vd, vn, vm, lanes: int_lanes },// MUL
+            _ => IrOp::Raw(word),
+        });
+    }
+
+    // ---- TBL / TBX: table lookup -------------------------------------------
+    if (word & 0xFFE0_0C00) == 0x4E00_0000 {
+        let tables = (field(word, 13, 0x3) + 1) as u8;
+        let vd = (word & 0x1F) as u8;
+        let vn = field(word, 5, 0x1F) as u8;
+        let vm = field(word, 16, 0x1F) as u8;
+        return Some(IrOp::NeonTbl { vd, vn, vm, tables });
+    }
+
+    // ---- LD1 / ST1 (single structure, no writeback) ------------------------
+    // 0 Q 0 01100 1 L 0 Rm=0 opcode=0111 size Rn Rt
+    for load in [false, true] {
+        let expected = if load { 0x0C40_7000 } else { 0x0C00_7000 };
+        if (word & 0xBFC0_F000) == expected && field(word, 16, 0x1F) == 0 {
+            let q = (word & 0x4000_0000) != 0;
+            let total_bytes = if q { 16 } else { 8 };
+            let vt = (word & 0x1F) as u8;
+            let base = field(word, 5, 0x1F) as RegIndex;
+            return Some(if load {
+                IrOp::NeonLoad { vt, base, disp: 0, size: total_bytes }
+            } else {
+                IrOp::NeonStore { vt, base, disp: 0, size: total_bytes }
+            });
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Lazy NZCV — backwards dead-flag elimination
+// ---------------------------------------------------------------------------
+
+/// (reads flags, writes flags, op exists only to compute flags).
+fn flag_behavior(op: &IrOp) -> (bool, bool, bool) {
+    match op {
+        IrOp::BCond { .. } | IrOp::Csel { .. } | IrOp::Cset { .. } => (true, false, false),
+        IrOp::Cmp { .. } => (false, true, true),
+        IrOp::Mrs { sysreg: SysReg::Nzcv, .. } => (true, false, false),
+        IrOp::Msr { sysreg: SysReg::Nzcv, .. } => (false, true, false),
+        // Raw instructions are treated conservatively: they may read flags
+        // before overwriting them.
+        IrOp::Raw(_) => (true, true, false),
+        _ => {
+            let written = match op {
+                IrOp::AddImm { flags, .. }
+                | IrOp::SubImm { flags, .. }
+                | IrOp::AddReg { flags, .. }
+                | IrOp::SubReg { flags, .. }
+                | IrOp::And { flags, .. }
+                | IrOp::Orr { flags, .. }
+                | IrOp::Eor { flags, .. } => flags.flags_written,
+                _ => false,
+            };
+            (false, written, false)
+        }
+    }
+}
+
+fn clear_flag_written(op: &mut IrOp) {
+    match op {
+        IrOp::AddImm { flags, .. }
+        | IrOp::SubImm { flags, .. }
+        | IrOp::AddReg { flags, .. }
+        | IrOp::SubReg { flags, .. }
+        | IrOp::And { flags, .. }
+        | IrOp::Orr { flags, .. }
+        | IrOp::Eor { flags, .. } => flags.flags_written = false,
+        _ => {}
+    }
+}
+
+/// Backwards flag-liveness pass over one block.
+///
+/// * A flag reader (`B.cond`, `CSEL`, `CSET`, `MRS NZCV`, `Raw`) makes the
+///   incoming flag value live.
+/// * A flag writer kills the incoming value.  If the outgoing value was dead,
+///   its `FlagInfo::flags_written` is cleared (so the JIT can skip computing
+///   NZCV), and a pure `Cmp` is removed entirely.
+///
+/// `pc_map` is filtered in lockstep so entry `i` still describes `ops[i]`.
+/// The decoder fills `pc_map` with `(IR index, guest PC)`; the JIT replaces
+/// the first tuple element with real native offsets.
+pub fn eliminate_dead_flags(ops: &mut Vec<IrOp>, pc_map: &mut Vec<(u32, GuestVaddr)>) {
+    let n = ops.len();
+    if n == 0 {
+        return;
+    }
+    let mut keep = vec![true; n];
+    let mut live = false;
+    for i in (0..n).rev() {
+        let (reads, writes, pure) = flag_behavior(&ops[i]);
+        if reads {
+            live = true;
+        }
+        if writes {
+            if !live {
+                if pure {
+                    keep[i] = false;
+                } else {
+                    clear_flag_written(&mut ops[i]);
+                }
+            }
+            live = false;
+        }
+    }
+
+    if keep.iter().all(|&k| k) {
+        return;
+    }
+    let mut new_ops = Vec::with_capacity(n);
+    let mut new_map = Vec::with_capacity(n);
+    for i in 0..n {
+        if keep[i] {
+            new_ops.push(ops[i].clone());
+            if let Some(entry) = pc_map.get(i) {
+                new_map.push(*entry);
+            }
+        }
+    }
+    *ops = new_ops;
+    if !pc_map.is_empty() {
+        *pc_map = new_map;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Block decoding
+// ---------------------------------------------------------------------------
+
+/// Deterministic, dependency-free 32-byte hash of the decoded guest bytes,
+/// used as the AOT cache key.  Not cryptographic.
+fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    let mut h = [0u8; 32];
+    for (i, b) in bytes.iter().enumerate() {
+        let lane = i & 31;
+        h[lane] = h[lane].rotate_left(3).wrapping_mul(31).wrapping_add(*b).wrapping_add(i as u8);
+    }
+    h
+}
+
+/// Decode a linear superblock of AArch64 code.
+///
+/// Decoding stops after an unconditional control transfer (`B`, `BL`, `BR`,
+/// `BLR`, `RET`, `SVC`, `BRK`, `HLT`) or after `max_insns` instructions.
+/// Conditional branches (`B.cond`, `CBZ`, `TBZ`) fall through, forming a kemu
+/// T1-style superblock.  Trailing partial words (< 4 bytes) are ignored.
+pub fn decode_block(bytes: &[u8], pc: u64, max_insns: usize) -> IrBlock {
+    let mut block = IrBlock {
+        pc_start: pc,
+        ..Default::default()
+    };
+    if max_insns == 0 {
+        return block;
+    }
+
+    let mut offset = 0usize;
+    let mut cur_pc = pc;
+    while offset + 4 <= bytes.len() && block.ops.len() < max_insns {
+        let word = u32::from_le_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]);
+        offset += 4;
+
+        let op = decode_one(word, cur_pc);
+        let terminator = matches!(
+            op,
+            IrOp::Br { .. }
+                | IrOp::Bl { .. }
+                | IrOp::BR { .. }
+                | IrOp::Blr { .. }
+                | IrOp::Ret { .. }
+                | IrOp::Svc { .. }
+                | IrOp::Brk { .. }
+                | IrOp::Hlt { .. }
+        );
+
+        // The native offset is not known yet; store the IR index as a
+        // placeholder so the JIT can remap it when emitting code.
+        block.pc_map.push((block.ops.len() as u32, cur_pc));
+        let page = cur_pc & !0xFFFu64;
+        if !block.guest_pages.contains(&page) {
+            block.guest_pages.push(page);
+        }
+        block.ops.push(op);
+
+        if terminator {
+            break;
+        }
+        cur_pc = cur_pc.wrapping_add(4);
+    }
+
+    eliminate_dead_flags(&mut block.ops, &mut block.pc_map);
+    block.hash = hash_bytes(&bytes[..offset]);
+    block
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const PC: u64 = 0x0000_7F00_0000_1000;
+
+    fn d(w: u32) -> IrOp {
+        decode_one(w, PC)
+    }
+
+    #[test]
+    fn golden_integer_immediate() {
+        assert!(matches!(d(0x91004020), IrOp::AddImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_none()));
+        assert!(matches!(d(0xb1004020), IrOp::AddImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_set(false)));
+        assert!(matches!(d(0xd1004020), IrOp::SubImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_none()));
+        assert!(matches!(d(0xf1004020), IrOp::SubImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_set(true)));
+    }
+
+    #[test]
+    fn golden_integer_register() {
+        assert!(matches!(d(0x8b020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
+        assert!(matches!(d(0xcb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
+        assert!(matches!(d(0xab020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_set(false)));
+        assert!(matches!(d(0xeb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_set(true)));
+        assert!(matches!(d(0xeb02003f), IrOp::Cmp { rn: 1, rm: 2 }));
+        assert!(matches!(d(0x8a020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
+        assert!(matches!(d(0xaa020020), IrOp::Orr { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
+        assert!(matches!(d(0xca020020), IrOp::Eor { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
+        assert!(matches!(d(0xea020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags } if flags == flags_set(false)));
+    }
+
+    #[test]
+    fn golden_move_and_bitfield() {
+        assert!(matches!(d(0xd2824680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 0 }));
+        assert!(matches!(d(0xd2a24680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 16 }));
+        assert!(matches!(d(0xf2d579a0), IrOp::Movk { rd: 0, imm: 0xabcd, shift: 32 }));
+        assert!(matches!(d(0xd37be820), IrOp::LslImm { rd: 0, rn: 1, amount: 5 }));
+        assert!(matches!(d(0xd345fc20), IrOp::LsrImm { rd: 0, rn: 1, amount: 5 }));
+        assert!(matches!(d(0x9345fc20), IrOp::AsrImm { rd: 0, rn: 1, amount: 5 }));
+        assert!(matches!(d(0x93401c20), IrOp::Sext { rd: 0, rn: 1, width: 8 }));
+        assert!(matches!(d(0x93403c20), IrOp::Sext { rd: 0, rn: 1, width: 16 }));
+        assert!(matches!(d(0x93407c20), IrOp::Sext { rd: 0, rn: 1, width: 32 }));
+    }
+
+    #[test]
+    fn golden_cond_select_and_carry() {
+        assert!(matches!(d(0x9a820020), IrOp::Csel { rd: 0, rn: 1, rm: 2, cond: Cond::Eq }));
+        assert!(matches!(d(0x9a9f07e0), IrOp::Cset { rd: 0, cond: Cond::Ne }));
+        assert!(matches!(d(0x9a9f17e0), IrOp::Cset { rd: 0, cond: Cond::Eq }));
+        // CSINV/CSNEG with non-ZR operands have no IrOp variant -> Raw.
+        assert!(matches!(d(0xda820020), IrOp::Raw(0xda820020)));
+        // ADC/SBC have no IrOp variant -> Raw.
+        assert!(matches!(d(0x9a020020), IrOp::Raw(0x9a020020)));
+        assert!(matches!(d(0xda020020), IrOp::Raw(0xda020020)));
+        // General CSINC has no IrOp variant -> Raw.
+        assert!(matches!(d(0x9a820420), IrOp::Raw(0x9a820420)));
+    }
+
+    #[test]
+    fn golden_branches() {
+        assert!(matches!(d(0x14000010), IrOp::Br { target } if target == PC + 64));
+        assert!(matches!(d(0x94000010), IrOp::Bl { target } if target == PC + 64));
+        assert!(matches!(d(0xd61f0020), IrOp::BR { rn: 1 }));
+        assert!(matches!(d(0xd63f0020), IrOp::Blr { rn: 1 }));
+        assert!(matches!(d(0xd65f03c0), IrOp::Ret { rn: 30 }));
+        assert!(matches!(d(0xd65f0020), IrOp::Ret { rn: 1 }));
+        assert!(matches!(d(0xb4000201), IrOp::CBz { rn: 1, target, nonzero: false } if target == PC + 64));
+        assert!(matches!(d(0xb5000201), IrOp::CBz { rn: 1, target, nonzero: true } if target == PC + 64));
+        assert!(matches!(d(0x36180201), IrOp::TBz { rn: 1, bit: 3, target, nonzero: false } if target == PC + 64));
+        assert!(matches!(d(0x37180201), IrOp::TBz { rn: 1, bit: 3, target, nonzero: true } if target == PC + 64));
+        assert!(matches!(d(0xb6400041), IrOp::TBz { rn: 1, bit: 40, target, nonzero: false } if target == PC + 8));
+        assert!(matches!(d(0x54000200), IrOp::BCond { cond: Cond::Eq, target } if target == PC + 64));
+        assert!(matches!(d(0x5400004e), IrOp::BCond { cond: Cond::Al, .. }));
+    }
+
+    #[test]
+    fn golden_memory() {
+        assert!(matches!(d(0xf9400020), IrOp::Load { rt: 0, base: 1, disp: 0, size: 8, signed: false }));
+        assert!(matches!(d(0xb9400420), IrOp::Load { rt: 0, base: 1, disp: 4, size: 4, signed: false }));
+        assert!(matches!(d(0xb9800020), IrOp::Load { rt: 0, base: 1, disp: 0, size: 4, signed: true }));
+        assert!(matches!(d(0x39800020), IrOp::Load { rt: 0, base: 1, disp: 0, size: 1, signed: true }));
+        assert!(matches!(d(0xf9000020), IrOp::Store { rt: 0, base: 1, disp: 0, size: 8 }));
+        assert!(matches!(d(0xf85f8020), IrOp::Load { rt: 0, base: 1, disp: -8, size: 8, signed: false }));
+        assert!(matches!(d(0xf81f8020), IrOp::Store { rt: 0, base: 1, disp: -8, size: 8 }));
+        // Pre/post-indexed writeback has no IR representation.
+        assert!(matches!(d(0xf81f8c20), IrOp::Raw(0xf81f8c20)));
+        assert!(matches!(d(0xf8008420), IrOp::Raw(0xf8008420)));
+        assert!(matches!(d(0xa9400440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 0 }));
+        assert!(matches!(d(0xa9410440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 16 }));
+        assert!(matches!(d(0xa9bf0440), IrOp::Raw(0xa9bf0440)));
+        assert!(matches!(d(0x10000200), IrOp::Adr { rd: 0, target } if target == PC + 64));
+        // adrp x0, #4096: immlo=1, page offset = 0x1000.
+        assert!(matches!(d(0xb0000000), IrOp::Adr { rd: 0, target } if target == (PC & !0xFFF) + 0x1000));
+    }
+
+    #[test]
+    fn golden_atomics_and_system() {
+        assert!(matches!(d(0xc85ffc20), IrOp::Ldxr { rt: 0, base: 1, acquire: true }));
+        assert!(matches!(d(0xc85f7c20), IrOp::Ldxr { rt: 0, base: 1, acquire: false }));
+        assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true }));
+        assert!(matches!(d(0xc8007c41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: false }));
+        assert!(matches!(d(0xc8a07c41), IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }));
+        assert!(matches!(d(0xc8e07c41), IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }));
+        assert!(matches!(d(0xc8a0fc41), IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }));
+        assert!(matches!(d(0xd4024681), IrOp::Svc { imm: 0x1234 }));
+        assert!(matches!(d(0xd53bd040), IrOp::Mrs { rt: 0, sysreg: SysReg::TpidrEl0 }));
+        assert!(matches!(d(0xd53bd060), IrOp::Mrs { rt: 0, sysreg: SysReg::TpidrroEl0 }));
+        assert!(matches!(d(0xd53be040), IrOp::Mrs { rt: 0, sysreg: SysReg::CntvctEl0 }));
+        assert!(matches!(d(0xd53be000), IrOp::Mrs { rt: 0, sysreg: SysReg::CntfrqEl0 }));
+        assert!(matches!(d(0xd53b4200), IrOp::Mrs { rt: 0, sysreg: SysReg::Nzcv }));
+        assert!(matches!(d(0xd53b4400), IrOp::Mrs { rt: 0, sysreg: SysReg::Fpcr }));
+        assert!(matches!(d(0xd53b4420), IrOp::Mrs { rt: 0, sysreg: SysReg::Fpsr }));
+        assert!(matches!(d(0xd51bd040), IrOp::Msr { sysreg: SysReg::TpidrEl0, rn: 0 }));
+        assert!(matches!(d(0xd51b4200), IrOp::Msr { sysreg: SysReg::Nzcv, rn: 0 }));
+        assert!(matches!(d(0xd5033bbf), IrOp::Barrier { kind: BarrierKind::DmbIsh }));
+        assert!(matches!(d(0xd5033abf), IrOp::Barrier { kind: BarrierKind::DmbIshSt }));
+        assert!(matches!(d(0xd50339bf), IrOp::Barrier { kind: BarrierKind::DmbIshLd }));
+        assert!(matches!(d(0xd5033fbf), IrOp::Barrier { kind: BarrierKind::DmbSy }));
+        assert!(matches!(d(0xd5033f9f), IrOp::Barrier { kind: BarrierKind::DsbSy }));
+        assert!(matches!(d(0xd5033b9f), IrOp::Barrier { kind: BarrierKind::DsbSy }));
+        assert!(matches!(d(0xd5033fdf), IrOp::Barrier { kind: BarrierKind::Isb }));
+        assert!(matches!(d(0xd4200000), IrOp::Brk { imm: 0 }));
+        assert!(matches!(d(0xd4400000), IrOp::Hlt { imm: 0 }));
+    }
+
+    #[test]
+    fn golden_neon() {
+        assert!(matches!(d(0x4e22d420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // fadd 4s
+        assert!(matches!(d(0x4e62d420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 2 }));  // fadd 2d
+        assert!(matches!(d(0x4ea2d420), IrOp::NeonSub { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // fsub 4s
+        assert!(matches!(d(0x4ee2d420), IrOp::NeonSub { vd: 0, vn: 1, vm: 2, lanes: 2 }));  // fsub 2d
+        assert!(matches!(d(0x6e22dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // fmul 4s
+        assert!(matches!(d(0x6e62dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 2 }));  // fmul 2d
+        assert!(matches!(d(0x4e22cc20), IrOp::NeonFmla { vd: 0, vn: 1, vm: 2, lanes: 4 })); // fmla 4s
+        assert!(matches!(d(0x4e62cc20), IrOp::NeonFmla { vd: 0, vn: 1, vm: 2, lanes: 2 })); // fmla 2d
+        assert!(matches!(d(0x4ea28420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // add 4s
+        assert!(matches!(d(0x4ee28420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 2 }));  // add 2d
+        assert!(matches!(d(0x4e228420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 16 })); // add 16b
+        assert!(matches!(d(0x6ea28420), IrOp::NeonSub { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // sub 4s
+        assert!(matches!(d(0x6ee28420), IrOp::NeonSub { vd: 0, vn: 1, vm: 2, lanes: 2 }));  // sub 2d
+        assert!(matches!(d(0x6e228420), IrOp::NeonSub { vd: 0, vn: 1, vm: 2, lanes: 16 })); // sub 16b
+        assert!(matches!(d(0x4e229c20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 16 })); // mul 16b
+        assert!(matches!(d(0x4ea29c20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // mul 4s
+        assert!(matches!(d(0x4e020020), IrOp::NeonTbl { vd: 0, vn: 1, vm: 2, tables: 1 }));
+        assert!(matches!(d(0x4e032020), IrOp::NeonTbl { vd: 0, vn: 1, vm: 3, tables: 2 }));
+        assert!(matches!(d(0x4c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16 }));
+        assert!(matches!(d(0x4c407820), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16 }));
+        assert!(matches!(d(0x0c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 8 }));
+        assert!(matches!(d(0x4c007020), IrOp::NeonStore { vt: 0, base: 1, disp: 0, size: 16 }));
+        assert!(matches!(d(0x4cdf7020), IrOp::Raw(0x4cdf7020))); // post-index
+    }
+
+    #[test]
+    fn raw_fallback() {
+        // UDF and other unrecognised words must never fail decoding.
+        assert!(matches!(d(0x0000_0000), IrOp::Raw(0)));
+        assert!(matches!(d(0xffff_ffff), IrOp::Raw(0xffff_ffff)));
+        assert!(matches!(d(0xd503_201f), IrOp::Raw(0xd503_201f))); // NOP
+    }
+
+    #[test]
+    fn flag_dce_removes_dead_cmp_and_clears_dead_writer() {
+        // cmp writes flags, subs overwrites them, b.eq consumes the last ones.
+        // The `cmp` result is dead -> the pure Cmp op is dropped; `subs` is
+        // live -> its flags stay enabled.
+        let bytes = [
+            0x3f, 0x00, 0x02, 0xeb, // cmp x1, x2
+            0x20, 0x40, 0x00, 0xf1, // subs x0, x1, #16
+            0x00, 0x00, 0x00, 0x54, // b.eq +0
+        ];
+        let block = decode_block(&bytes, PC, 16);
+        assert_eq!(block.ops.len(), 2);
+        assert!(matches!(&block.ops[0], IrOp::SubImm { flags, .. } if flags.flags_written));
+        assert!(matches!(&block.ops[1], IrOp::BCond { cond: Cond::Eq, .. }));
+        assert_eq!(block.pc_map.len(), 2);
+        assert_eq!(block.pc_map[0], (1, PC + 4));
+        assert_eq!(block.pc_map[1], (2, PC + 8));
+    }
+
+    #[test]
+    fn flag_dce_clears_dead_adds_flags() {
+        let mut ops = vec![
+            IrOp::AddImm { rd: 0, rn: 1, imm: 1, flags: flags_set(false) },
+            IrOp::SubImm { rd: 2, rn: 3, imm: 2, flags: flags_set(true) },
+            IrOp::Br { target: PC },
+        ];
+        let mut map = vec![(0, PC), (1, PC + 4), (2, PC + 8)];
+        eliminate_dead_flags(&mut ops, &mut map);
+        match &ops[0] {
+            IrOp::AddImm { flags, .. } => assert!(!flags.flags_written),
+            _ => panic!("expected AddImm"),
+        }
+        match &ops[1] {
+            IrOp::SubImm { flags, .. } => assert!(!flags.flags_written),
+            _ => panic!("expected SubImm"),
+        }
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn flag_dce_keeps_live_writer() {
+        let mut ops = vec![
+            IrOp::SubImm { rd: 0, rn: 1, imm: 8, flags: flags_set(true) },
+            IrOp::BCond { cond: Cond::Eq, target: PC },
+        ];
+        let mut map = vec![(0, PC), (1, PC + 4)];
+        eliminate_dead_flags(&mut ops, &mut map);
+        match &ops[0] {
+            IrOp::SubImm { flags, .. } => {
+                assert!(flags.flags_written);
+                assert!(flags.carry_inverted);
+            }
+            _ => panic!("expected SubImm"),
+        }
+    }
+
+    #[test]
+    fn decode_block_superblock_and_terminators() {
+        // A conditional branch is not a terminator; B is.
+        let bytes = [
+            0x00, 0x00, 0x00, 0x54, // b.eq +0 (fall through)
+            0x20, 0x40, 0x00, 0x91, // add x0, x1, #16
+            0x00, 0x00, 0x00, 0x14, // b +0 (terminator)
+            0xff, 0xff, 0xff, 0xff, // must not be decoded
+        ];
+        let block = decode_block(&bytes, PC, 16);
+        assert_eq!(block.ops.len(), 3);
+        assert!(matches!(block.ops[0], IrOp::BCond { .. }));
+        assert!(matches!(block.ops[2], IrOp::Br { target } if target == PC + 8));
+        assert_eq!(block.pc_start, PC);
+        assert_eq!(block.guest_pages, vec![PC & !0xFFF]);
+        assert_eq!(block.hash[0] != 0 || block.hash[1] != 0, true);
+    }
+}
