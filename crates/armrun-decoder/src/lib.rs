@@ -454,6 +454,18 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- MADD / MSUB: rd = ra +/- rn * rm --------------------------------
+    // sf op 0 11011 Rm Ra Rn Rd
+    if (word & 0x1F00_0000) == 0x1B00_0000 {
+        let sf = (word & 0x8000_0000) != 0;
+        let sub = (word & 0x4000_0000) != 0;
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        let ra = field(word, 10, 0x1F) as RegIndex;
+        let rm = field(word, 16, 0x1F) as RegIndex;
+        return Some(IrOp::Madd { rd, rn, rm, ra, sf, sub });
+    }
+
     // ---- Bitfield: LSL/LSR/ASR (immediate), SXTB/SXTH/SXTW -----------------
     // sf opc 100110 N immr imms Rn Rd
     if (word & 0x1F00_0000) == 0x1300_0000 {
@@ -1132,6 +1144,14 @@ mod tests {
         assert!(matches!(
             d(0x721e_013f),
             IrOp::TestImm { rn: 9, imm: 4, wide: false }
+        ));
+    }
+
+    #[test]
+    fn madd_is_decoded() {
+        assert!(matches!(
+            d(0x9b17_6eca),
+            IrOp::Madd { rd: 10, rn: 22, rm: 23, ra: 27, sf: true, sub: false }
         ));
     }
 
