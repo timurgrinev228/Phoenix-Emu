@@ -70,6 +70,14 @@ the guest executable is located from `AppRun` or `usr/bin`; no FUSE mount or
   PLT call. IFUNC resolvers are executed as guest code and their results are
   written back to the GOT. TLS descriptor relocations remain unsupported.
 
+## Preferred near-native path for Android
+
+For Android workloads the cheaper route is to run Bionic/ART/SurfaceFlinger as
+ordinary AArch64 processes under armrun, using the `binder_linux` kernel module
+and `armrun-thunks` for graphics/binder ABI calls. That needs no EL1, software
+MMU, GIC or KVM emulation. This path is **documented here but not implemented**;
+the system-mode KVM work below is a separate, later stage.
+
 ## System-mode KVM emulation (skeleton)
 
 For AArch64 system binaries such as `qemu-system-aarch64`, `open("/dev/kvm")`
