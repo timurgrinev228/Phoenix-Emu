@@ -221,8 +221,12 @@ fn patch_slot_is_branch(code: &[u8], disp_off: usize, kind: u8) -> bool {
 /// block's prologue, then jump to the target block's entry. Without the pops a
 /// chain of blocks would push a fresh 48-byte frame on every jump.
 fn chain_trampoline(entry: usize) -> Result<Arc<cache::CodeBuffer>, JitError> {
+    // Spill the current hot guest registers into CpuState BEFORE unwinding the
+    // host frame. Otherwise the pops below restore the values saved in this
+    // block's prologue and discard results computed inside the block.
+    let mut code = emit::hot_spill_bytes()?;
     // pop r15, r14, r13, r12, rbp, rbx; mov rax, imm64; jmp rax
-    let mut code = vec![0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0x48, 0xb8];
+    code.extend_from_slice(&[0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0x48, 0xb8]);
     code.extend_from_slice(&(entry as u64).to_le_bytes());
     code.extend_from_slice(&[0xff, 0xe0]);
     Ok(Arc::new(cache::CodeBuffer::new(&code)?))
