@@ -175,7 +175,17 @@ extern "C" fn dispatch(ctx: *mut JitContext, target: u64) -> usize {
         // Re-check entries already installed by earlier misses: a block may
         // have been recompiled or removed since then.
         c.reconcile_icache();
-        let Some(h) = reg.by_pc.get(&target) else {
+        // First try the exact 64-bit address, then the standard AArch64
+        // top-byte-ignore form. Both forms must stay full 64-bit — any cast to
+        // u32 here would turn 0x0000_7fff_f7ed_cd58 into 0xf7ed_cd58.
+        let mut found = reg.by_pc.get(&target);
+        if found.is_none() {
+            let untagged = target & 0x00ff_ffff_ffff_ffff;
+            if untagged != target {
+                found = reg.by_pc.get(&untagged);
+            }
+        }
+        let Some(h) = found else {
             return 0;
         };
         let entry = h.entry;
