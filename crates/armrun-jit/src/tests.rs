@@ -2,7 +2,8 @@ use super::*;
 use armrun_ir::{FlagInfo, IrBlock, IrOp};
 
 fn block(ops: Vec<IrOp>) -> IrBlock {
-    IrBlock { pc_start: 0x1000, ops, ..Default::default() }
+    let pc_map = (0..ops.len() as u32).map(|i| (i, 0x1000 + i as u64 * 4)).collect();
+    IrBlock { pc_start: 0x1000, ops, pc_map, ..Default::default() }
 }
 
 fn emit(ops: Vec<IrOp>) -> Vec<u8> {
@@ -98,6 +99,18 @@ fn fallthrough_matches_emitter() {
     let out = emit::emit_block(&b, CpuFeatures::detect()).unwrap();
     assert_eq!(block_fallthrough(&b), 0x1008);
     assert_eq!(block_fallthrough(&b), out.fallthrough_pc);
+}
+
+#[test]
+fn pc_map_drift_does_not_corrupt_bl_return_address() {
+    // Flag DCE may remove the op at 0x1004; BL must still return to 0x100c,
+    // not 0x1008 (which would be a one-op drift).
+    let mut b = block(vec![IrOp::Adr { rd: 0, target: 0x2000 }, IrOp::Bl { target: 0x3000 }]);
+    b.pc_map = vec![(0, 0x1000), (1, 0x1008)];
+    let out = emit::emit_block(&b, CpuFeatures::detect()).unwrap();
+    assert_eq!(out.fallthrough_pc, 0x100c);
+    let ret = (b.pc_map[1].1 + 4).to_le_bytes();
+    assert!(out.code.windows(8).any(|w| w == ret.as_slice()), "BL return PC not emitted");
 }
 
 #[test]
