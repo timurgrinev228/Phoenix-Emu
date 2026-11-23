@@ -625,6 +625,28 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
+            IrOp::Madd { rd, rn, rm, ra, sf, sub } => {
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                let acc = self.load_reg(&mut a, *ra, rcx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                a.mov(rcx, acc)?;
+                if *sf {
+                    a.imul_2(rax, rdx)?;
+                } else {
+                    a.imul_2(eax, edx)?;
+                }
+                if *sub {
+                    a.sub(rax, rcx)?;
+                } else {
+                    a.add(rax, rcx)?;
+                }
+                if !*sf {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::AddRegShift { rd, rn, rm, amount, asr, sub } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
