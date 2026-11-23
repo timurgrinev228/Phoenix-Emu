@@ -93,11 +93,62 @@ const NSIG: usize = 65;
 static GUEST_HANDLERS: [AtomicU64; NSIG] = [const { AtomicU64::new(0) }; NSIG];
 static GUEST_HANDLER_FLAGS: [AtomicU64; NSIG] = [const { AtomicU64::new(0) }; NSIG];
 
+// Restorer address installed by the guest's libc together with a handler.
+// AArch64 kernels put it in X30 when invoking a handler so that a plain `ret`
+// lands in `rt_sigreturn`; the synthetic frame must do the same.
+static GUEST_RESTORER: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn set_guest_restorer(addr: u64) {
+    if addr != 0 {
+        GUEST_RESTORER.store(addr, Ordering::Release);
+    }
+}
+
+#[inline]
+pub fn guest_restorer() -> u64 {
+    GUEST_RESTORER.load(Ordering::Acquire)
+}
+
+// Disposition replaced by the most recent `set_guest_handler`. The host
+// `KernelSigAction` visible to us contains *our* handler and a forced
+// SA_SIGINFO, so `translate_host_sigaction` cannot reconstruct the guest's
+// `oldact` from it; it needs the previous guest disposition instead.
+static LAST_REPLACED_HANDLER: AtomicU64 = AtomicU64::new(0);
+static LAST_REPLACED_FLAGS: AtomicU64 = AtomicU64::new(0);
+
+// Set when `translate_guest_sigaction` sees an all-zero guest action (the
+// dispatcher passes a zeroed struct for a query-only rt_sigaction). Cleared by
+// `set_guest_handler`, which only runs on the install path.
+static GUEST_ACTION_QUERY: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn note_guest_action(is_query: bool) {
+    GUEST_ACTION_QUERY.store(is_query as u64, Ordering::Release);
+}
+
+#[inline]
+pub fn guest_action_is_query() -> bool {
+    GUEST_ACTION_QUERY.load(Ordering::Acquire) != 0
+}
+
+#[inline]
+pub fn last_replaced_guest_action() -> (u64, u64) {
+    (
+        LAST_REPLACED_HANDLER.load(Ordering::Acquire),
+        LAST_REPLACED_FLAGS.load(Ordering::Acquire),
+    )
+}
+
 #[inline]
 pub fn set_guest_handler(signum: usize, handler: u64, flags: u64) -> bool {
     if signum == 0 || signum >= NSIG {
         return false;
     }
+    // Snapshot before overwriting: the guest-facing oldact is built from these.
+    GUEST_ACTION_QUERY.store(0, Ordering::Release);
+    LAST_REPLACED_HANDLER.store(GUEST_HANDLERS[signum].load(Ordering::Acquire), Ordering::Release);
+    LAST_REPLACED_FLAGS.store(GUEST_HANDLER_FLAGS[signum].load(Ordering::Acquire), Ordering::Release);
     GUEST_HANDLER_FLAGS[signum].store(flags, Ordering::Release);
     GUEST_HANDLERS[signum].store(handler, Ordering::Release);
     true
