@@ -35,6 +35,16 @@ fn flags_none() -> FlagInfo {
     FlagInfo::default()
 }
 
+/// Architectural register number used by the IR for SP in instructions where
+/// encoding 31 means the stack pointer (ADD/SUB and memory base registers).
+/// The JIT lowers it to `rbp` / `gs:[CpuState::sp]`.
+pub const REG_SP: RegIndex = 32;
+
+#[inline]
+fn sp_operand(r: RegIndex) -> RegIndex {
+    if r == 31 { REG_SP } else { r }
+}
+
 /// Flags produced by an instruction that sets NZCV.
 #[inline]
 fn flags_set(carry_inverted: bool) -> FlagInfo {
@@ -68,22 +78,35 @@ fn decode_sysreg(encoded: u16) -> SysReg {
 /// compute their absolute guest target.  Unknown instructions yield
 /// `IrOp::Raw(word)`.
 /// Expand the AArch64 logical-immediate bitmask encoding (N:immr:imms).
-fn bitmask_immediate(n: u32, immr: u32, imms: u32) -> Option<u64> {
-    let combined = (n << 6) | imms;
-    if combined == 0 || combined == 0x7f {
+///
+/// Mirrors `DecodeBitMasks`: `len` is the highest set bit of `N:NOT(imms)`,
+/// `s`/`r` are masked to `len` bits, and the element is replicated to the
+/// operand width (32 or 64), not truncated to the element width.
+fn bitmask_immediate(sf: bool, n: u32, immr: u32, imms: u32) -> Option<u64> {
+    if !sf && n != 0 {
+        return None; // N=1 is undefined for the 32-bit form
+    }
+    let combined = (n << 6) | ((!imms) & 0x3F); // N:NOT(imms), 7 bits
+    if combined == 0 {
         return None;
     }
-    let len = 63 - (combined as u64).leading_zeros();
+    let len = 31 - combined.leading_zeros(); // 0..=6
+    if len < 1 {
+        return None;
+    }
     let esize = 1usize << len;
-    let levels = (1u64 << (esize - len as usize)) - 1;
+    let levels = (1u64 << len) - 1;
     let s = (imms as u64) & levels;
+    if s == levels {
+        return None; // all-ones pattern is reserved for logical immediates
+    }
     let r = (immr as u64) & levels;
-    let welem = if s == 63 { u64::MAX } else { (1u64 << (s + 1)) - 1 };
+    let ones = if s == 63 { u64::MAX } else { (1u64 << (s + 1)) - 1 };
     let elem_mask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
     let telem = if r == 0 {
-        welem
+        ones & elem_mask
     } else {
-        ((welem >> r) | (welem << (esize as u64 - r))) & elem_mask
+        ((ones >> r) | (ones << (esize as u64 - r))) & elem_mask
     };
     let mut value = telem;
     let mut width = esize;
@@ -91,7 +114,7 @@ fn bitmask_immediate(n: u32, immr: u32, imms: u32) -> Option<u64> {
         value |= value << width;
         width *= 2;
     }
-    Some(value & elem_mask)
+    Some(if sf { value } else { value & 0xFFFF_FFFF })
 }
 
 pub fn decode_one(word: u32, pc: u64) -> IrOp {
@@ -162,12 +185,19 @@ fn decode_system(word: u32) -> Option<IrOp> {
     if cr == 0xD503_30DF {
         return Some(IrOp::Barrier { kind: BarrierKind::Isb });
     }
+    // NOP, DC ZVA, IC/TLBI/AT and other system hints need no emulation on the
+    // host: x86 cache maintenance is a no-op for user-mode semantics.
+    if (word & 0xFFF0_0000) == 0xD500_0000 {
+        return Some(IrOp::Nop);
+    }
     None
 }
 
 fn decode_branch(word: u32, pc: u64) -> Option<IrOp> {
-    // B / BL: imm26 << 2, sign-extended.
-    if (word & 0x7E00_0000) == 0x1400_0000 {
+    // B / BL: imm26 << 2, sign-extended. Bits 25..0 are the immediate, so the
+    // opcode mask must stop at bit 26; otherwise negative displacements (bit
+    // 25 set, e.g. `bl` to an earlier basic block) decode as Raw.
+    if (word & 0x7C00_0000) == 0x1400_0000 {
         let imm = sx((word & 0x03FF_FFFF) as u64, 26) * 4;
         let target = pc.wrapping_add(imm as u64);
         return Some(if (word & 0x8000_0000) != 0 {
@@ -226,7 +256,7 @@ fn decode_exclusive(word: u32) -> Option<IrOp> {
         return None;
     }
     let rt = (word & 0x1F) as RegIndex;
-    let base = field(word, 5, 0x1F) as RegIndex;
+    let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
     let rs = field(word, 16, 0x1F) as RegIndex;
     let o2 = (word & 0x0080_0000) != 0; // bit 23
     let l = (word & 0x0040_0000) != 0; // bit 22
@@ -260,10 +290,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             return Some(IrOp::Raw(word)); // sh=2,3 are unallocated
         }
         let imm = (field(word, 10, 0xFFF) as u64) << (sh * 12);
-        let rd = (word & 0x1F) as RegIndex;
-        let rn = field(word, 5, 0x1F) as RegIndex;
         let sub = (word & 0x4000_0000) != 0;
         let setflags = (word & 0x2000_0000) != 0;
+        // ADD/SUB (immediate) encode SP, not XZR, in Rn. Rd is SP only when S=0;
+        // with S=1 the alias is CMP, whose Rd must be discarded like XZR.
+        let rd_raw = (word & 0x1F) as RegIndex;
+        let rd = if rd_raw == 31 && !setflags { REG_SP } else { rd_raw };
+        let rn = sp_operand(field(word, 5, 0x1F) as RegIndex);
         let flags = if setflags { flags_set(sub) } else { flags_none() };
         return Some(if sub {
             IrOp::SubImm { rd, rn, imm, flags }
@@ -276,10 +309,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     // sf op S 01011 shift [0|1] Rm imm6|option+imm3 Rn Rd
     if (word & 0x1F00_0000) == 0x0B00_0000 {
         let rm = field(word, 16, 0x1F) as RegIndex;
-        let rn = field(word, 5, 0x1F) as RegIndex;
-        let rd = (word & 0x1F) as RegIndex;
+        let rn = sp_operand(field(word, 5, 0x1F) as RegIndex);
+        let rd_raw = (word & 0x1F) as RegIndex;
         let sub = (word & 0x4000_0000) != 0;
         let setflags = (word & 0x2000_0000) != 0;
+        let rd = if rd_raw == 31 && !setflags { REG_SP } else { rd_raw };
         let extended = (word & 0x0020_0000) != 0;
 
         if !extended {
@@ -297,8 +331,14 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     IrOp::AddReg { rd, rn, rm, flags }
                 });
             }
+            // LSL by an immediate amount: `add x2, x19, x2, lsl #3`.
+            if shift == 0 && !setflags && imm6 < 64 {
+                return Some(IrOp::AddRegShift { rd, rn, rm, amount: imm6, sub });
+            }
         } else {
-            // Accept UXTX #0 (option=0b011, imm3=0) as a plain register op.
+            // ADD/SUB (extended register). UXTX #0 is the plain alias; the
+            // other forms shift the extended operand by imm3 and may sign-
+            // extend a 32-bit W register (SXTW) -- common in glibc startup.
             let option = field(word, 13, 0x7);
             let imm3 = field(word, 10, 0x7);
             if option == 0b011 && imm3 == 0 {
@@ -309,8 +349,35 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     IrOp::AddReg { rd, rn, rm, flags }
                 });
             }
+            if (word & 0x8000_0000) != 0 && !setflags && imm3 <= 4 {
+                let narrow = option == 0b010 || option == 0b110;
+                if narrow || option == 0b011 || option == 0b111 {
+                    return Some(IrOp::AddExt {
+                        rd,
+                        rn,
+                        rm,
+                        // SXTX on a 64-bit operand is the identity; only SXTW
+                        // needs an actual sign extension of the 32-bit value.
+                        signed: option == 0b110,
+                        amount: imm3,
+                        sub,
+                    });
+                }
+            }
         }
         return Some(IrOp::Raw(word));
+    }
+
+    // ---- CCMP/CCMN (immediate) ---------------------------------------------
+    // sf op 1 010100 Rn imm5 cond 0 nzcv ; bit4=0 selects the immediate form.
+    if (word & 0x7FE0_0010) == 0x7A40_0000 {
+        return Some(IrOp::CcmpImm {
+            rn: field(word, 5, 0x1F) as RegIndex,
+            imm: field(word, 16, 0x1F) as u64,
+            nzcv: field(word, 0, 0xF),
+            cond: Cond::from_bits(field(word, 12, 0xF)),
+            wide: (word & 0x8000_0000) != 0,
+        });
     }
 
     // ---- Logical (shifted register): AND/ORR/EOR/ANDS ----------------------
@@ -343,7 +410,8 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             let n = (word >> 22) & 1;
             let immr = field(word, 16, 0x3F);
             let imms = field(word, 10, 0x3F);
-            if let Some(imm) = bitmask_immediate(n, immr, imms) {
+            let sf = (word & 0x8000_0000) != 0;
+            if let Some(imm) = bitmask_immediate(sf, n, immr, imms) {
                 let rd = (word & 0x1F) as RegIndex; // 31 = SP for logical ops
                 let rn = field(word, 5, 0x1F) as RegIndex;
                 return Some(IrOp::AndImm { rd, rn, imm });
@@ -364,9 +432,15 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         }
         let shift = hw * 16;
         return Some(match opc {
+            0 => {
+                // MOVN: NOT of the shifted 16-bit immediate.
+                let value = !((imm as u64) << shift);
+                let wide = (word & 0x8000_0000) != 0;
+                IrOp::Movn { rd, imm: if wide { value } else { value & 0xFFFF_FFFF } }
+            }
             2 => IrOp::Movz { rd, imm, shift },
             3 => IrOp::Movk { rd, imm, shift },
-            _ => IrOp::Raw(word), // MOVN, unallocated
+            _ => IrOp::Raw(word), // unallocated
         });
     }
 
@@ -445,7 +519,8 @@ fn decode_integer(word: u32) -> Option<IrOp> {
 
 fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
     // ---- ADR / ADRP ---------------------------------------------------------
-    if (word & 0x1F00_0000) == 0x1000_0000 && (word & 0x4000_0000) == 0 {
+    // ADR/ADRP: bits 30..29 are part of immlo, so bit 30 must not be tested.
+    if (word & 0x1F00_0000) == 0x1000_0000 {
         let immlo = field(word, 29, 0x3) as u64;
         let immhi = field(word, 5, 0x7_FFFF) as u64;
         let imm = sx((immhi << 2) | immlo, 21) as u64;
@@ -464,7 +539,7 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         let size_bits = field(word, 30, 0x3);
         let opc = field(word, 22, 0x3);
         let rt = (word & 0x1F) as RegIndex;
-        let base = field(word, 5, 0x1F) as RegIndex;
+        let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
         let disp = (field(word, 10, 0xFFF) << size_bits) as i64;
         let size = 1u32 << size_bits;
         return Some(match opc {
@@ -483,13 +558,42 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
             return Some(IrOp::Raw(word)); // pre-index writeback not yet in the IR
         }
         let size_bits = field(word, 30, 0x3);
+        if mode == 2 {
+            // Register offset: option/S encode LSL, UXTW, SXTW or SXTX plus
+            // an optional shift by the access size.
+            let option = field(word, 13, 0x7);
+            let s = (word & 0x1000) != 0;
+            let (extend, amount) = match option {
+                3 => (0u8, if s { size_bits } else { 0 }),
+                2 => (1, if s { size_bits } else { 0 }),
+                6 => (2, if s { size_bits } else { 0 }),
+                7 => (3, if s { size_bits } else { 0 }),
+                _ => return Some(IrOp::Raw(word)),
+            };
+            let rt = (word & 0x1F) as RegIndex;
+            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+            let index = field(word, 16, 0x1F) as RegIndex;
+            let size = 1u32 << size_bits;
+            let opc = field(word, 22, 0x3);
+            return Some(match opc {
+                0 => IrOp::StoreRegOff { rt, base, index, size, extend, amount },
+                1 => IrOp::LoadRegOff { rt, base, index, size, signed: false, extend, amount },
+                2 if size_bits < 3 => IrOp::LoadRegOff {
+                    rt, base, index, size, signed: true, extend, amount,
+                },
+                _ => IrOp::Raw(word),
+            });
+        }
         let opc = field(word, 22, 0x3);
         let rt = (word & 0x1F) as RegIndex;
-        let base = field(word, 5, 0x1F) as RegIndex;
+        let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+        // The imm9 of a single-register post/pre-indexed access is already a
+        // byte offset; only LDP/STP scale their imm7 by the register width.
         let disp = sx(field(word, 12, 0x1FF) as u64, 9);
         let size = 1u32 << size_bits;
         return Some(match (opc, mode) {
             (0, 0) => IrOp::Store { rt, base, disp, size },
+            (0, 1) => IrOp::StorePost { rt, base, disp, size },
             (1, 0) => IrOp::Load { rt, base, disp, size, signed: false },
             (2, 0) if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
             (1, 1) => IrOp::LoadPost { rt, base, disp, size, signed: false },
@@ -498,11 +602,56 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         });
     }
 
-    // ---- LDP / STP (unsigned offset only; no writeback in the IR) ----------
+    // ---- vector LDP / STP (128-bit pairs, with writeback) ------------------
+    // Offset/pre-index live under 0x2D..., post-index under 0x2C... .
+    let top = word & 0x3F00_0000;
+    if top == 0x2D00_0000 || top == 0x2C00_0000 {
+        let size = field(word, 30, 0x3);
+        let mode = field(word, 23, 0x3);
+        if size == 2 && (mode == 1 || mode == 2 || mode == 3) {
+            let disp = sx(field(word, 15, 0x7F) as u64, 7) * 16;
+            let vt = (word & 0x1F) as u8;
+            let vt2 = field(word, 10, 0x1F) as u8;
+            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+            let load = (word & 0x0040_0000) != 0;
+            let mode = match mode { 1 => 2, 3 => 1, _ => 0 }; // post=2, pre=1
+            return Some(if load {
+                IrOp::NeonLoadPair { vt, vt2, base, disp, mode }
+            } else {
+                IrOp::NeonStorePair { vt, vt2, base, disp, mode }
+            });
+        }
+        return Some(IrOp::Raw(word));
+    }
+
+    // ---- vector LDR / STR (unsigned scaled immediate, V == 1) ---------------
+    if (word & 0x3F00_0000) == 0x3D00_0000 {
+        let size_bits = field(word, 30, 0x3);
+        let opc = field(word, 22, 0x3);
+        // SIMD size field: 00 = 16-byte Q register, 01 = 8-byte D register.
+        // opc 2 = STR, opc 3 = LDR (the scalar forms use 0/1).
+        let bytes = match size_bits { 0 => 16u32, 1 => 8u32, _ => 0 };
+        if bytes != 0 && opc >= 2 {
+            let vt = (word & 0x1F) as u8;
+            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+            let disp = (field(word, 10, 0xFFF) * bytes as u32) as i64;
+            return Some(if opc == 2 {
+                IrOp::NeonStore { vt, base, disp, size: bytes }
+            } else {
+                IrOp::NeonLoad { vt, base, disp, size: bytes }
+            });
+        }
+        return Some(IrOp::Raw(word));
+    }
+
+    // ---- LDP / STP (signed offset, pre-index and post-index) ----------------
+    // Addressing mode lives in bits 24..23: 01 post-index, 10 signed offset,
+    // 11 pre-index. `stp x29,x30,[sp,#-48]!` / `ldp x29,x30,[sp],#48` are the
+    // standard AArch64 prologue/epilogue and must write SP back.
     if (word & 0x3E00_0000) == 0x2800_0000 {
         let mode = field(word, 23, 0x3);
-        if mode != 0b10 {
-            return Some(IrOp::Raw(word));
+        if mode == 0 {
+            return Some(IrOp::Raw(word)); // LDNP/STNP: no writeback semantics
         }
         let opc = field(word, 30, 0x3);
         // opc=0 -> 32-bit, opc=2 -> 64-bit, opc=1 -> LDPSW (no signed IR form).
@@ -514,11 +663,16 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         let disp = sx(field(word, 15, 0x7F) as u64, 7) * scale;
         let rt = (word & 0x1F) as RegIndex;
         let rt2 = field(word, 10, 0x1F) as RegIndex;
-        let base = field(word, 5, 0x1F) as RegIndex;
-        return Some(if (word & 0x0040_0000) != 0 {
-            IrOp::LoadPair { rt, rt2, base, disp }
-        } else {
-            IrOp::StorePair { rt, rt2, base, disp }
+        let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+        let load = (word & 0x0040_0000) != 0;
+        return Some(match (mode, load) {
+            (0b01, false) => IrOp::StorePairPost { rt, rt2, base, disp },
+            (0b01, true) => IrOp::LoadPairPost { rt, rt2, base, disp },
+            (0b10, false) => IrOp::StorePair { rt, rt2, base, disp },
+            (0b10, true) => IrOp::LoadPair { rt, rt2, base, disp },
+            (0b11, false) => IrOp::StorePairPre { rt, rt2, base, disp },
+            (0b11, true) => IrOp::LoadPairPre { rt, rt2, base, disp },
+            _ => IrOp::Raw(word),
         });
     }
     None
@@ -558,6 +712,22 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- DUP / UMOV between a vector and a general-purpose register --------
+    // 4E010C20 = dup v0.16b, w1 ; 4E051C81 = mov x1, v0.d[0]. These appear in
+    // glibc's memset and are pure byte/word moves, not real FP arithmetic.
+    if (word & 0xFFE0_FC00) == 0x4E00_0C00 && field(word, 16, 0x1F) == 1 {
+        return Some(IrOp::NeonDup {
+            vd: (word & 0x1F) as u8,
+            rn: field(word, 5, 0x1F) as RegIndex,
+        });
+    }
+    if (word & 0xFFE0_FC00) == 0x4E00_1C00 && field(word, 16, 0x1F) == 5 {
+        return Some(IrOp::NeonMovFrom {
+            rt: (word & 0x1F) as RegIndex,
+            vn: field(word, 5, 0x1F) as u8,
+        });
+    }
+
     // ---- TBL / TBX: table lookup -------------------------------------------
     if (word & 0xFFE0_0C00) == 0x4E00_0000 {
         let tables = (field(word, 13, 0x3) + 1) as u8;
@@ -575,7 +745,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             let q = (word & 0x4000_0000) != 0;
             let total_bytes = if q { 16 } else { 8 };
             let vt = (word & 0x1F) as u8;
-            let base = field(word, 5, 0x1F) as RegIndex;
+            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
             return Some(if load {
                 IrOp::NeonLoad { vt, base, disp: 0, size: total_bytes }
             } else {
@@ -775,6 +945,23 @@ mod tests {
     }
 
     #[test]
+    fn add_sub_uses_sp_for_encoding_31() {
+        // `mov x0, sp` is add x0, sp, #0: X0 must receive the stack pointer,
+        // not zero. Startup code relies on this to find its ELF aux vector.
+        assert!(matches!(d(0x910003e0), IrOp::AddImm { rd: 0, rn: 32, imm: 0, .. }));
+        assert!(matches!(d(0xd10043ff), IrOp::SubImm { rd: 32, rn: 32, imm: 16, .. }));
+        assert!(matches!(d(0x910003ff), IrOp::AddImm { rd: 32, rn: 32, imm: 0, .. }));
+        // With S=1, Rd=31 is the zero register (CMP), not SP; the result is
+        // discarded by the emitter while Rn still refers to SP.
+        assert!(matches!(d(0xf10043ff), IrOp::SubImm { rd: 31, rn: 32, imm: 16, .. }));
+        assert!(matches!(d(0x8b2163e2), IrOp::AddReg { rd: 2, rn: 32, rm: 1, .. }));
+        assert!(matches!(
+            d(0x8b020e62),
+            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, sub: false }
+        ));
+    }
+
+    #[test]
     fn golden_integer_register() {
         assert!(matches!(d(0x8b020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
         assert!(matches!(d(0xcb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
@@ -792,6 +979,7 @@ mod tests {
         assert!(matches!(d(0xd2824680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 0 }));
         assert!(matches!(d(0xd2a24680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 16 }));
         assert!(matches!(d(0xf2d579a0), IrOp::Movk { rd: 0, imm: 0xabcd, shift: 32 }));
+        assert!(matches!(d(0x928018f6), IrOp::Movn { rd: 22, imm } if imm == (-200i64) as u64));
         assert!(matches!(d(0xd37be820), IrOp::LslImm { rd: 0, rn: 1, amount: 5 }));
         assert!(matches!(d(0xd345fc20), IrOp::LsrImm { rd: 0, rn: 1, amount: 5 }));
         assert!(matches!(d(0x9345fc20), IrOp::AsrImm { rd: 0, rn: 1, amount: 5 }));
@@ -842,13 +1030,55 @@ mod tests {
         assert!(matches!(d(0xf81f8020), IrOp::Store { rt: 0, base: 1, disp: -8, size: 8 }));
         // Pre/post-indexed writeback has no IR representation.
         assert!(matches!(d(0xf81f8c20), IrOp::Raw(0xf81f8c20)));
-        assert!(matches!(d(0xf8008420), IrOp::Raw(0xf8008420)));
+        assert!(matches!(d(0xf8008420), IrOp::StorePost { rt: 0, base: 1, disp: 8, size: 8 }));
         assert!(matches!(d(0xa9400440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 0 }));
         assert!(matches!(d(0xa9410440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 16 }));
-        assert!(matches!(d(0xa9bf0440), IrOp::Raw(0xa9bf0440)));
+        assert!(matches!(d(0xa9bf0440), IrOp::StorePairPre { rt: 0, rt2: 1, base: 2, disp: -16 }));
         assert!(matches!(d(0x10000200), IrOp::Adr { rd: 0, target } if target == PC + 64));
         // adrp x0, #4096: immlo=1, page offset = 0x1000.
         assert!(matches!(d(0xb0000000), IrOp::Adr { rd: 0, target } if target == (PC & !0xFFF) + 0x1000));
+        // ADRP with immlo != 0 (bit 30 set) is still a valid ADRP.
+        assert!(matches!(d(0xf0000074), IrOp::Adr { rd: 20, .. }));
+    }
+
+    #[test]
+    fn pair_writeback_and_extended_add() {
+        // Prologue/epilogue of __libc_start_main: SP is encoding 31 in the
+        // instruction but must be the SP sentinel in the IR.
+        assert!(matches!(
+            d(0xa9bd7bfd),
+            IrOp::StorePairPre { rt: 29, rt2: 30, base: 32, disp: -48 }
+        ));
+        assert!(matches!(
+            d(0xa8c37bfd),
+            IrOp::LoadPairPost { rt: 29, rt2: 30, base: 32, disp: 48 }
+        ));
+        assert!(matches!(d(0xa90153f3), IrOp::StorePair { base: 32, disp: 16, .. }));
+        // Negative BL: bit 25 belongs to the immediate, not the opcode.
+        assert!(matches!(d(0x97ffff61), IrOp::Bl { target } if target == PC.wrapping_sub(636)));
+        // add x2, x2, w1, sxtw #3
+        assert!(matches!(
+            d(0x8b21cc42),
+            IrOp::AddExt { rd: 2, rn: 2, rm: 1, signed: true, amount: 3, sub: false }
+        ));
+    }
+
+    #[test]
+    fn vector_memory_forms() {
+        assert!(matches!(d(0x3d800000), IrOp::NeonStore { vt: 0, base: 0, disp: 0, size: 16 }));
+        assert!(matches!(d(0xad010060), IrOp::NeonStorePair { mode: 0, .. }));
+        assert!(matches!(d(0xadbf0460), IrOp::NeonStorePair { mode: 1, .. }));
+        assert!(matches!(d(0xac810460), IrOp::NeonStorePair { mode: 2, .. }));
+        assert!(matches!(d(0xd503201f), IrOp::Nop));
+        assert!(matches!(d(0x7a402820), IrOp::CcmpImm { cond: Cond::Cs, nzcv: 0, .. }));
+        assert!(matches!(
+            d(0xf8627a63),
+            IrOp::LoadRegOff { rt: 3, base: 19, index: 2, size: 8, extend: 0, amount: 3, .. }
+        ));
+        assert!(matches!(
+            d(0xf8337881),
+            IrOp::StoreRegOff { rt: 1, base: 4, index: 19, size: 8, extend: 0, amount: 3 }
+        ));
     }
 
     #[test]
@@ -913,7 +1143,7 @@ mod tests {
         // UDF and other unrecognised words must never fail decoding.
         assert!(matches!(d(0x0000_0000), IrOp::Raw(0)));
         assert!(matches!(d(0xffff_ffff), IrOp::Raw(0xffff_ffff)));
-        assert!(matches!(d(0xd503_201f), IrOp::Raw(0xd503_201f))); // NOP
+        assert!(matches!(d(0xd503_201f), IrOp::Nop)); // NOP is a real no-op
     }
 
     #[test]
