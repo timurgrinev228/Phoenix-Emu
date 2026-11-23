@@ -67,6 +67,33 @@ fn decode_sysreg(encoded: u16) -> SysReg {
 /// PC-relative instructions (`B`, `BL`, `ADR`, `ADRP`, `CBZ`, …) use `pc` to
 /// compute their absolute guest target.  Unknown instructions yield
 /// `IrOp::Raw(word)`.
+/// Expand the AArch64 logical-immediate bitmask encoding (N:immr:imms).
+fn bitmask_immediate(n: u32, immr: u32, imms: u32) -> Option<u64> {
+    let combined = (n << 6) | imms;
+    if combined == 0 || combined == 0x7f {
+        return None;
+    }
+    let len = 63 - (combined as u64).leading_zeros();
+    let esize = 1usize << len;
+    let levels = (1u64 << (esize - len as usize)) - 1;
+    let s = (imms as u64) & levels;
+    let r = (immr as u64) & levels;
+    let welem = if s == 63 { u64::MAX } else { (1u64 << (s + 1)) - 1 };
+    let elem_mask = if esize == 64 { u64::MAX } else { (1u64 << esize) - 1 };
+    let telem = if r == 0 {
+        welem
+    } else {
+        ((welem >> r) | (welem << (esize as u64 - r))) & elem_mask
+    };
+    let mut value = telem;
+    let mut width = esize;
+    while width < 64 {
+        value |= value << width;
+        width *= 2;
+    }
+    Some(value & elem_mask)
+}
+
 pub fn decode_one(word: u32, pc: u64) -> IrOp {
     if let Some(op) = decode_system(word) {
         return op;
@@ -306,6 +333,23 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             2 => IrOp::Eor { rd, rn, rm, flags },
             _ => IrOp::And { rd, rn, rm, flags }, // ANDS / TST
         });
+    }
+
+    // ---- Logical (immediate): AND/ORR/EOR/ANDS ------------------------------
+    // sf opc 100100 N immr imms Rn Rd
+    if (word & 0x1F80_0000) == 0x1200_0000 {
+        let opc = field(word, 29, 0x3);
+        if opc == 0 {
+            let n = (word >> 22) & 1;
+            let immr = field(word, 16, 0x3F);
+            let imms = field(word, 10, 0x3F);
+            if let Some(imm) = bitmask_immediate(n, immr, imms) {
+                let rd = (word & 0x1F) as RegIndex; // 31 = SP for logical ops
+                let rn = field(word, 5, 0x1F) as RegIndex;
+                return Some(IrOp::AndImm { rd, rn, imm });
+            }
+        }
+        return Some(IrOp::Raw(word));
     }
 
     // ---- MOVZ / MOVK (move wide immediate) ---------------------------------
