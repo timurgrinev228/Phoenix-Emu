@@ -12,6 +12,8 @@ use core::arch::asm;
 
 // ---- x86-64 host syscall numbers (from asm/unistd_64.h) -------------------
 pub const SYS_READ: u64 = 0;
+/// x86-64 `uname`; AArch64 guest number is 160.
+pub const SYS_UNAME: u64 = 63;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_CLOSE: u64 = 3;
