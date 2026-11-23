@@ -233,15 +233,17 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
     Ok(())
 }
 
-fn run_image(mut state: CpuState, image: &LoadedImage) -> i32 {
+fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
+    let state_ptr = Box::into_raw(state_box);
+    let state = unsafe { &mut *state_ptr };
     unsafe {
         if let Err(e) = set_gs_base(&state) {
             eprintln!("armrun: arch_prctl(ARCH_SET_GS) failed: {e:?}");
             return 1;
         }
     }
-    set_current_context(&mut state as *mut CpuState);
+    set_current_context(state_ptr);
 
     let callbacks = HostCallbacks {
         lookup_pc,
@@ -255,28 +257,34 @@ fn run_image(mut state: CpuState, image: &LoadedImage) -> i32 {
         return 1;
     }
 
-    let mut jit = Jit::new();
-    jit.set_syscall_handler(syscall_shim);
+    // Own the JIT through a raw pointer: signal callbacks also hold this
+    // address, so keeping a second Rust reference in scope would be aliasing
+    // undefined behaviour.
+    let jit_ptr = Box::into_raw(Box::new(Jit::new()));
     unsafe {
-        JIT_PTR = &mut jit as *mut Jit;
-        CTX_PTR = &mut state as *mut CpuState;
+        JIT_PTR = jit_ptr;
+        CTX_PTR = state_ptr;
+        (*jit_ptr).set_syscall_handler(syscall_shim);
     }
 
     let mut budget: u64 = 0;
+    let mut code = 0;
     loop {
         if state.pc == 0 {
-            return 0;
+            break;
         }
+        let jit = unsafe { &mut *JIT_PTR };
         if jit.lookup(state.pc).is_none() {
-            if let Err(e) = compile_at(&mut jit, image, state.pc) {
+            if let Err(e) = compile_at(jit, image, state.pc) {
                 eprintln!("armrun: {e}");
-                return 1;
+                break;
             }
         }
         let at = state.pc;
         trace!("block {at:#x}: enter");
-        let reason = jit.enter(&mut state);
-        trace!("block {at:#x}: exit {reason:?} (next pc {:#x})", state.pc);
+        let reason = jit.enter(state);
+        let next_pc = state.pc;
+        trace!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
         match reason {
             ExitReason::BlockEnd(pc) => state.pc = pc,
             ExitReason::Svc { .. } => {
@@ -287,28 +295,32 @@ fn run_image(mut state: CpuState, image: &LoadedImage) -> i32 {
             ExitReason::Miss(pc) => state.pc = pc,
             ExitReason::Unsupported(op) => {
                 eprintln!("armrun: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
-                return 1;
+                code = 1;
+                break;
             }
             ExitReason::Brk(imm) => {
                 eprintln!("armrun: guest BRK #{imm} at {:#x}", state.pc);
-                return 1;
+                code = 1;
+                break;
             }
             ExitReason::Hlt(imm) => {
                 if imm == 0xA11C {
                     // thunk stub: handled by the ABI bridge in a later phase
                     state.pc += 4;
                 } else {
-                    return 0;
+                    break;
                 }
             }
-            ExitReason::Stop => return 0,
+            ExitReason::Stop => break,
         }
         budget += 1;
         if budget > 500_000_000 {
             eprintln!("armrun: execution budget exhausted");
-            return 1;
+            code = 1;
+            break;
         }
     }
+    code
 }
 
 // ---------------------------------------------------------------------------
@@ -402,7 +414,7 @@ fn main() {
         }
     };
 
-    let state = image.cpu_state();
+    let state = Box::new(image.cpu_state());
     let code = run_image(state, &image);
     std::process::exit(code);
 }
