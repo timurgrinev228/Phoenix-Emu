@@ -71,10 +71,10 @@ fn guest_exit_status_reaches_the_host() {
     let path = dir.join("exit42.elf");
     std::fs::write(&path, minimal_exit_elf()).expect("write ELF");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_armrun"))
+    let status = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .arg(&path)
         .status()
-        .expect("run armrun");
+        .expect("run phoenix-emu");
 
     assert_eq!(status.code(), Some(42), "guest exit(42) must reach the host");
     std::fs::remove_dir_all(&dir).ok();
@@ -84,10 +84,10 @@ fn guest_exit_status_reaches_the_host() {
 fn separator_preserves_guest_flags() {
     let dir = temp_dir("separator");
     let script = echo_args_script(&dir);
-    let out = Command::new(env!("CARGO_BIN_EXE_armrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .args(["--quiet", script.to_str().unwrap(), "--", "--trace", "value"])
         .output()
-        .expect("run armrun");
+        .expect("run phoenix-emu");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "--trace\nvalue\n");
     std::fs::remove_dir_all(&dir).ok();
@@ -97,10 +97,10 @@ fn separator_preserves_guest_flags() {
 fn native_fallback_keeps_flags_after_target() {
     let dir = temp_dir("flags");
     let script = echo_args_script(&dir);
-    let out = Command::new(env!("CARGO_BIN_EXE_armrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .args(["--quiet", script.to_str().unwrap(), "--no-sandbox", "x"])
         .output()
-        .expect("run armrun");
+        .expect("run phoenix-emu");
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "--no-sandbox\nx\n");
     std::fs::remove_dir_all(&dir).ok();
@@ -110,17 +110,17 @@ fn native_fallback_keeps_flags_after_target() {
 fn quiet_toggles_trace() {
     let dir = temp_dir("quiet");
     let script = echo_args_script(&dir);
-    let quiet = Command::new(env!("CARGO_BIN_EXE_armrun"))
+    let quiet = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .args(["--quiet", script.to_str().unwrap()])
         .output()
-        .expect("run armrun");
+        .expect("run phoenix-emu");
     assert!(quiet.status.success());
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains("[trace]"));
 
-    let loud = Command::new(env!("CARGO_BIN_EXE_armrun"))
+    let loud = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .args(["--quiet", "--trace", script.to_str().unwrap()])
         .output()
-        .expect("run armrun");
+        .expect("run phoenix-emu");
     assert!(loud.status.success());
     assert!(String::from_utf8_lossy(&loud.stderr).contains("[trace]"));
     std::fs::remove_dir_all(&dir).ok();
@@ -128,10 +128,10 @@ fn quiet_toggles_trace() {
 
 #[test]
 fn unknown_option_before_target_is_rejected() {
-    let out = Command::new(env!("CARGO_BIN_EXE_armrun"))
+    let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .args(["--bogus", "/bin/true"])
         .output()
-        .expect("run armrun");
+        .expect("run phoenix-emu");
     assert_eq!(out.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option: --bogus"));
 }
