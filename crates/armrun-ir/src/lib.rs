@@ -193,19 +193,19 @@ pub enum IrOp {
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
-    And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
+    And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool, invert_rm: bool },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
     /// rd == 31 means the stack pointer (SP), not the zero register.
     AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
     /// TST (ANDS with Rd == XZR): write flags, discard the result.
     /// `wide` selects the 64-bit form; the 32-bit form zeroes-extends first.
     TestImm { rn: RegIndex, imm: u64, wide: bool },
-    Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
+    Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool, invert_rm: bool },
     /// ORR/EOR with an expanded AArch64 bitmask immediate.
     OrrImm { rd: RegIndex, rn: RegIndex, imm: u64, sf: bool, eor: bool },
     /// CSINC/CSINV/CSNEG: select rn on true, otherwise rm+1 / ~rm / -rm.
     CsInc { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond, kind: u8 },
-    Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
+    Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool, invert_rm: bool },
     Movn { rd: RegIndex, imm: u64, wide: bool },
     Movz { rd: RegIndex, imm: u16, shift: u32, wide: bool },
     Movk { rd: RegIndex, imm: u16, shift: u32, wide: bool },
@@ -213,6 +213,8 @@ pub enum IrOp {
     Uxt { rd: RegIndex, rn: RegIndex, width: u32 },
     /// BFM/BFXIL/BFI: insert `width` low bits of rn at bit `lsb` of rd.
     Bfi { rd: RegIndex, rn: RegIndex, lsb: u32, width: u32, sf: bool },
+    /// UBFM: unsigned bitfield move (UBFIZ when imms < immr, UBFX otherwise).
+    Ubfm { rd: RegIndex, rn: RegIndex, immr: u32, imms: u32, wide: bool },
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
@@ -277,10 +279,30 @@ pub enum IrOp {
 
     // ---- NEON (subset; see armrun-jit) ----
     NeonAdd { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// NEON bitwise EOR/AND/ORR on 128-bit vectors.
+    NeonBitwise { vd: u8, vn: u8, vm: u8, op: u8 },
+    /// Vector compare-equal: Vd = (Vn == Vm) ? 0xff.. : 0.
+    NeonCmeq { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// Vector compare-equal against zero: Vd = (Vn == 0) ? 0xff.. : 0.
+    NeonCmeqZero { vd: u8, vn: u8, lanes: u8 },
+    /// NEON unsigned maximum across vector pairs (UMAXP).
+    NeonUmaxp { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// NEON unsigned minimum across vector pairs (UMINP).
+    NeonUminp { vd: u8, vn: u8, vm: u8, lanes: u8 },
     NeonSub { vd: u8, vn: u8, vm: u8, lanes: u8 },
     NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8 },
     NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8 },
     NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8 },
+    /// NEON EXT: concatenate vn:vm bytes and extract 16 bytes starting at lsb.
+    NeonExt { vd: u8, vn: u8, vm: u8, lsb: u32 },
+    /// EXT Vd.16B, Vn.16B, Vm.16B, #imm4 — extract bytes from Vn:Vm.
+    NeonExtImm { vd: u8, vn: u8, vm: u8, imm4: u8 },
+    /// NEON UZP1/UZP2: deinterleave even/odd elements of two vectors.
+    NeonUzp { vd: u8, vn: u8, vm: u8, part2: bool, size: u32 },
+    /// Bitwise NOT: ARM MNV alias of ORN with zero register.
+    Mvn { rd: RegIndex, rn: RegIndex, wide: bool },
+    /// FMOV Xd, Dn: move 64-bit FP register bits to a GPR.
+    FmovToGpr { rd: RegIndex, vn: u8, wide: bool },
     /// Vector pair load/store. `mode`: 0 = signed offset, 1 = pre-index,
     /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
     NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8 },
