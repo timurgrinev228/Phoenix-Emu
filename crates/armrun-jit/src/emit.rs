@@ -1395,6 +1395,10 @@ impl Emitter {
         a.mov(rdx, r14)?;
         self.call_helper(a, CTX_NEON_FN)?;
         self.reload_all_const(a)?;
+        // The default NEON helper is a no-op. Leaving the block here would
+        // silently continue with stale vector state, so make it an explicit
+        // unsupported exit rather than a wrong result.
+        self.exit_with(a, exit::UNSUPPORTED, 0x8000_0000 | code as u64)?;
         Ok(())
     }
 
