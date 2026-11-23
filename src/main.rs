@@ -283,7 +283,8 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
         let ctx = &mut *CTX_PTR.load(Ordering::Acquire);
         match jit.enter(ctx) {
             ExitReason::Stop | ExitReason::Hlt(_) | ExitReason::Brk(_) => break,
-            ExitReason::Svc { .. } => ctx.pc += 4,
+            // The JIT publishes the post-SVC PC in CpuState.pc.
+            ExitReason::Svc { .. } => {}
             ExitReason::BlockEnd(pc) => ctx.pc = pc,
             ExitReason::Miss(pc) => {
                 eprintln!("phoenix-emu: signal resume: no block at guest PC {pc:#x}");
@@ -433,7 +434,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 steps += 1;
                 match reason {
                     ExitReason::BlockEnd(pc) => state.pc = pc,
-                    ExitReason::Svc { .. } => state.pc += 4,
+                    ExitReason::Svc { .. } => {} // JIT set the post-SVC PC
                     ExitReason::Miss(0) => break, // returned through the zero LR
                     ExitReason::Miss(pc) => state.pc = pc,
                     other => {
@@ -484,11 +485,10 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                     pending_chain = Some(at);
                 }
             }
-            ExitReason::Svc { .. } => {
-                if state.pc == at {
-                    state.pc += 4;
-                }
-            }
+            // The JIT writes the post-SVC instruction address into CpuState.pc;
+            // incrementing from the block start here used to re-enter a block
+            // in the middle after a syscall.
+            ExitReason::Svc { .. } => {}
             ExitReason::Miss(pc) => {
                 state.pc = pc;
                 if pc != at {
