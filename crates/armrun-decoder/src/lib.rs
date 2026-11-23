@@ -397,7 +397,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let n = (word & 0x0020_0000) != 0;
         let shift = field(word, 22, 0x3);
         let imm6 = field(word, 10, 0x3F);
-        if n || (shift != 0 && shift != 1) || imm6 != 0 {
+        if (shift != 0 && shift != 1) || imm6 != 0 {
             // LSR #0 is the plain register form; other shifts are Raw.
             return Some(IrOp::Raw(word));
         }
@@ -406,11 +406,12 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let rm = field(word, 16, 0x1F) as RegIndex;
         let flags = if opc == 3 { flags_set(false) } else { flags_none() };
         let wide = (word & 0x8000_0000) != 0;
+        // N == 1 inverts the second operand: BIC/ORN/EON/BICS.
         return Some(match opc {
-            0 => IrOp::And { rd, rn, rm, flags, wide },
-            1 => IrOp::Orr { rd, rn, rm, flags, wide },
-            2 => IrOp::Eor { rd, rn, rm, flags, wide },
-            _ => IrOp::And { rd, rn, rm, flags, wide }, // ANDS / TST
+            0 => IrOp::And { rd, rn, rm, flags, wide, invert_rm: n },
+            1 => IrOp::Orr { rd, rn, rm, flags, wide, invert_rm: n },
+            2 => IrOp::Eor { rd, rn, rm, flags, wide, invert_rm: n },
+            _ => IrOp::And { rd, rn, rm, flags, wide, invert_rm: n }, // ANDS / BICS
         });
     }
 
@@ -509,6 +510,8 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 if immr == 0 && (imms == 7 || imms == 15 || (sf && imms == 31)) {
                     return Some(IrOp::Uxt { rd, rn, width: imms + 1 });
                 }
+                // General UBFM: UBFIZ (imms < immr) or UBFX (imms >= immr).
+                return Some(IrOp::Ubfm { rd, rn, immr, imms, wide: sf });
             }
             0b00 => {
                 // SBFM: ASR #s and SXTB/SXTH/SXTW.
@@ -688,20 +691,24 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
     if (word & 0x3F00_0000) == 0x3D00_0000 {
         let size_bits = field(word, 30, 0x3);
         let opc = field(word, 22, 0x3);
-        // SIMD size field: 00 = 16-byte Q register, 01 = 8-byte D register.
-        // opc 2 = STR, opc 3 = LDR (the scalar forms use 0/1).
-        let bytes = match size_bits { 0 => 16u32, 1 => 8u32, _ => 0 };
-        if bytes != 0 && opc >= 2 {
-            let vt = (word & 0x1F) as u8;
-            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
-            let disp = (field(word, 10, 0xFFF) * bytes as u32) as i64;
-            return Some(if opc == 2 {
-                IrOp::NeonStore { vt, base, disp, size: bytes }
-            } else {
-                IrOp::NeonLoad { vt, base, disp, size: bytes }
-            });
-        }
-        return Some(IrOp::Raw(word));
+        // Full AArch64 table for FP/SIMD LDR/STR unsigned scaled immediate.
+        // (size, opc): 0/0-1 -> B, 0/2-3 -> Q, 1 -> H, 2 -> S, 3 -> D.
+        let (bytes, load) = match (size_bits, opc) {
+            (0, 0) => (1u32, false), (0, 1) => (1u32, true),
+            (0, 2) => (16u32, false), (0, 3) => (16u32, true),
+            (1, 0) => (2u32, false), (1, 1) => (2u32, true),
+            (2, 0) => (4u32, false), (2, 1) => (4u32, true),
+            (3, 0) => (8u32, false), (3, 1) => (8u32, true),
+            _ => return Some(IrOp::Raw(word)),
+        };
+        let vt = (word & 0x1F) as u8;
+        let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+        let disp = (field(word, 10, 0xFFF) * bytes) as i64;
+        return Some(if load {
+            IrOp::NeonLoad { vt, base, disp, size: bytes }
+        } else {
+            IrOp::NeonStore { vt, base, disp, size: bytes }
+        });
     }
 
     // ---- LDP / STP (signed offset, pre-index and post-index) ----------------
@@ -783,6 +790,15 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (false, 0x21) => IrOp::NeonAdd { vd, vn, vm, lanes: int_lanes },// ADD
             (true, 0x21) => IrOp::NeonSub { vd, vn, vm, lanes: int_lanes }, // SUB
             (false, 0x27) => IrOp::NeonMul { vd, vn, vm, lanes: int_lanes },// MUL
+            (true, 0x23) => IrOp::NeonCmeq { vd, vn, vm, lanes: int_lanes },// CMEQ reg
+            // Vector bitwise AND/ORR/EOR/BSL (three-source misc).
+            (false, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 0 }, // AND
+            (false, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 1 }, // ORR
+            (true, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 2 },  // EOR
+            (true, 0x07) if size == 1 => IrOp::NeonBitwise { vd, vn, vm, op: 3 },  // BSL
+            (true, 0x29) if (size & 2) != 0 => IrOp::NeonUminp {
+                vd, vn, vm, lanes: if (size & 1) == 0 { 16 } else { 8 },
+            }, // UMINP
             _ => IrOp::Raw(word),
         });
     }
@@ -800,6 +816,69 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         return Some(IrOp::NeonMovFrom {
             rt: (word & 0x1F) as RegIndex,
             vn: field(word, 5, 0x1F) as u8,
+        });
+    }
+
+    // ---- CMEQ Vd.<T>, Vn.<T>, #0 (two-register misc) ------------------------
+    if (word & 0xDF3F_FC00) == 0x4E20_9800 {
+        return Some(IrOp::NeonCmeqZero {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            lanes: 16u8 >> field(word, 22, 0x3),
+        });
+    }
+
+    // ---- NEON bitwise EOR/AND/ORR/VBIC (vector 16B/8B) ---------------------
+    // 0 Q 0 11100 Rm 00011 Rn Rd  (01110 with op codes in bits 12..11)
+    if (word & 0xFF20_0000) == 0x2E00_0000 && (word & 0x0000_FC00) == 0x0000_1C00 {
+        let op = field(word, 12, 0x3);
+        return Some(IrOp::NeonBitwise {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            op: op as u8,
+        });
+    }
+
+    // ---- FMOV Xd, Dn / Wd, Sn (move FP register bits to GPR) ---------------
+    if (word & 0xFFFF_FC00) == 0x9E66_0000 || (word & 0xFFFF_FC00) == 0x9E26_0000 {
+        return Some(IrOp::FmovToGpr {
+            rd: (word & 0x1F) as RegIndex,
+            vn: field(word, 5, 0x1F) as u8,
+            wide: (word & 0xFFFF_FC00) == 0x9E66_0000,
+        });
+    }
+
+    // ---- MVN Wd/Wn or Xd/Xn: ORN with zero register ------------------------
+    if (word & 0xFFE0_FC00) == 0x2A20_0000 || (word & 0xFFE0_FC00) == 0xAA20_0000 {
+        return Some(IrOp::Mvn {
+            rd: (word & 0x1F) as RegIndex,
+            rn: field(word, 5, 0x1F) as RegIndex,
+            wide: (word & 0x8000_0000) != 0,
+        });
+    }
+
+    // ---- UZP1 / UZP2: deinterleave even/odd elements ------------------------
+    // 0 Q 001110 sz 0 Rm 00 0 Rn Rd  (sz selects element width: 0=B,1=H,2=W,3=D)
+    if (word & 0xFF20_0000) == 0x4E00_0000
+        && (word & 0x0010_0000) != 0
+        && (word & 0x2000_0000) == 0 {
+        return Some(IrOp::NeonUzp {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            part2: (word & 0x2000) != 0,
+            size: field(word, 22, 0x3),
+        });
+    }
+
+    // ---- EXT Vd.16B, Vn.16B, Vm.16B, #imm4 ---------------------------------
+    if (word & 0xFFE0_8400) == 0x6E00_0000 {
+        return Some(IrOp::NeonExtImm {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            imm4: field(word, 11, 0xF) as u8,
         });
     }
 
