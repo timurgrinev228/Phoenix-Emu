@@ -12,8 +12,9 @@ use armrun_sys::{
 };
 use std::ffi::c_void;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Debug)]
 struct Options {
@@ -21,15 +22,33 @@ struct Options {
     ram_mb: usize,
     target: PathBuf,
     args: Vec<String>,
+    quiet: bool,
+}
+
+/// Detailed translator output goes to stderr unless --quiet is given.
+static VERBOSE: AtomicBool = AtomicBool::new(true);
+
+macro_rules! trace {
+    ($($arg:tt)*) => {
+        if VERBOSE.load(Ordering::Relaxed) {
+            eprintln!("[trace] {}", format_args!($($arg)*));
+        }
+    };
 }
 
 fn parse_args() -> Result<Options, String> {
     let mut raw = std::env::args().skip(1);
     let mut cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut ram_mb = 4096usize;
+    let mut quiet = false;
     let mut positional = Vec::<String>::new();
 
     while let Some(arg) = raw.next() {
+        // Everything after `--` belongs to the guest, even flags.
+        if arg == "--" {
+            positional.extend(raw);
+            break;
+        }
         match arg.as_str() {
             "--cores" => {
                 cores = raw.next().ok_or("--cores requires a value")?.parse()
@@ -39,6 +58,8 @@ fn parse_args() -> Result<Options, String> {
                 ram_mb = raw.next().ok_or("--ram requires a value")?.parse()
                     .map_err(|_| "invalid --ram value")?;
             }
+            "--quiet" | "-q" => quiet = true,
+            "--trace" | "-v" => quiet = false,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -54,7 +75,7 @@ fn parse_args() -> Result<Options, String> {
     }
     let target = PathBuf::from(&positional[0]);
     let args = positional[1..].to_vec();
-    Ok(Options { cores, ram_mb, target, args })
+    Ok(Options { cores, ram_mb, target, args, quiet })
 }
 
 fn print_help() {
@@ -65,6 +86,7 @@ fn print_help() {
     println!("Options:");
     println!("  --cores N   Limit guest CPUs via cgroups v2 + sched_setaffinity");
     println!("  --ram M     Memory limit in MiB (cgroups v2 memory.max)");
+    println!("  --quiet     Suppress the detailed translator trace on stderr");
     println!("  -h, --help  Show this help");
 }
 
@@ -165,7 +187,17 @@ unsafe fn libc_write_raw(fd: usize, buf: *const u8, len: usize) -> isize {
 pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
     // SAFETY: the dispatcher only touches the CpuState handed to it by the
     // generated block, which outlives the call.
-    unsafe { dispatch(ctx, nr) }
+    unsafe {
+        let state = &*ctx;
+        let args = [
+            state.x[0], state.x[1], state.x[2], state.x[3], state.x[4], state.x[5],
+        ];
+        trace!("syscall #{nr}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})",
+               args[0], args[1], args[2], args[3], args[4], args[5]);
+        let result = dispatch(ctx, nr);
+        trace!("syscall #{nr} -> {result}");
+        result
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -190,7 +222,13 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
         return Err(format!("cannot fetch guest code at {pc:#x}"));
     }
     let block = decode_block(&bytes, pc, 64);
+    trace!("decode {pc:#x}: {} instruction(s)", block.ops.len());
+    for (index, op) in block.ops.iter().enumerate() {
+        trace!("  {index:02} {pc:#x} {op:?}");
+    }
     let compiled = jit.compile(&block).map_err(|e| format!("emit failed: {e:?}"))?;
+    let key = compiled.key.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    trace!("emit   {pc:#x}: {} host bytes, key {key}", compiled.code.len());
     record_block(compiled.entry_addr() as u64, compiled.code.len(), pc);
     Ok(())
 }
@@ -236,7 +274,10 @@ fn run_image(mut state: CpuState, image: &LoadedImage) -> i32 {
             }
         }
         let at = state.pc;
-        match jit.enter(&mut state) {
+        trace!("block {at:#x}: enter");
+        let reason = jit.enter(&mut state);
+        trace!("block {at:#x}: exit {reason:?} (next pc {:#x})", state.pc);
+        match reason {
             ExitReason::BlockEnd(pc) => state.pc = pc,
             ExitReason::Svc { .. } => {
                 if state.pc == at {
@@ -341,6 +382,17 @@ fn main() {
         opts.target.clone()
     };
 
+    VERBOSE.store(!opts.quiet, Ordering::Relaxed);
+
+    // Ordinary binaries are executed natively with their arguments intact.
+    if !is_aarch64_elf(&target) {
+        trace!("native exec: {} {:?}", target.display(), opts.args);
+        let error = std::process::Command::new(&target).args(&opts.args).exec();
+        eprintln!("armrun: cannot execute {}: {error}", target.display());
+        std::process::exit(1);
+    }
+
+    trace!("guest: {} {:?}", target.display(), opts.args);
     let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     let image = match try_load_elf(&target, &opts.args_string(), &envp, opts.cores, opts.ram_mb) {
         Ok(i) => i,
