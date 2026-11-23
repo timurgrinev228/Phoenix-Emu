@@ -41,9 +41,9 @@ const DT_JMPREL: u64 = 23;
 const PT_INTERP: u32 = 3;
 const R_AARCH64_ABS64: u64 = 0x101;
 const R_AARCH64_COPY: u64 = 0x400;
-const R_AARCH64_GLOB_DAT: u64 = 0x402;
+const R_AARCH64_GLOB_DAT: u64 = 0x401;
 const R_AARCH64_RELATIVE: u64 = 0x403;
-const R_AARCH64_JUMP_SLOT: u64 = 0x404;
+const R_AARCH64_JUMP_SLOT: u64 = 0x402;
 const R_AARCH64_IRELATIVE: u64 = 0x408;
 
 /// Errors produced by the ELF loader.
