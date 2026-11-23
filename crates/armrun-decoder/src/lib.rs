@@ -320,7 +320,9 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             let shift = field(word, 22, 0x3);
             let imm6 = field(word, 10, 0x3F);
             // The IR has no shifted-operand form; only the plain alias.
-            if shift == 0 && imm6 == 0 {
+            if (shift == 0 || shift == 1) && imm6 == 0 {
+                // LSR #0 is the same as the plain register form.
+                let _ = shift;
                 if setflags && rd == 31 {
                     return Some(IrOp::Cmp { rn, rm }); // CMP (shifted register)
                 }
@@ -389,7 +391,8 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let n = (word & 0x0020_0000) != 0;
         let shift = field(word, 22, 0x3);
         let imm6 = field(word, 10, 0x3F);
-        if n || shift != 0 || imm6 != 0 {
+        if n || (shift != 0 && shift != 1) || imm6 != 0 {
+            // LSR #0 is the plain register form; other shifts are Raw.
             return Some(IrOp::Raw(word));
         }
         let rd = (word & 0x1F) as RegIndex;
@@ -408,7 +411,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     // sf opc 100100 N immr imms Rn Rd
     if (word & 0x1F80_0000) == 0x1200_0000 {
         let opc = field(word, 29, 0x3);
-        if opc == 0 || opc == 3 {
+        if opc <= 3 {
             let n = (word >> 22) & 1;
             let immr = field(word, 16, 0x3F);
             let imms = field(word, 10, 0x3F);
@@ -423,6 +426,9 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                         return Some(IrOp::TestImm { rn, imm, wide: sf });
                     }
                     return Some(IrOp::Raw(word));
+                }
+                if opc == 1 || opc == 2 {
+                    return Some(IrOp::OrrImm { rd, rn, imm, sf, eor: opc == 2 });
                 }
                 return Some(IrOp::AndImm { rd, rn, imm });
             }
@@ -794,17 +800,33 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     if (word & 0x3F00_0000) == 0x3C00_0000 {
         let size_bits = field(word, 30, 0x3);
         let opc = field(word, 22, 0x3);
-        if size_bits == 3 && opc <= 1 {
-            let disp = sx(field(word, 12, 0x1FF) as u64, 9);
-            let vt = (word & 0x1F) as u8;
-            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
-            return Some(if opc == 0 {
-                IrOp::NeonStore { vt, base, disp, size: 8 }
-            } else {
-                IrOp::NeonLoad { vt, base, disp, size: 8 }
-            });
+        let vt = (word & 0x1F) as u8;
+        let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+        // Register offset form: str q0, [x0, x3] = 0x3ca36800 (S=1).
+        if (word & 0x0020_0000) != 0 {
+            let rm = field(word, 16, 0x1F) as RegIndex;
+            let option = field(word, 13, 0x7);
+            let s = (word & 0x1000) != 0;
+            if size_bits == 0 && opc >= 2 {
+                let scale = if s { 4 } else { 0 };
+                return Some(IrOp::NeonStoreReg { vt, base, index: rm, lsl: scale, store: opc == 2 });
+            }
+            let _ = option;
+            return Some(IrOp::Raw(word));
         }
-        return Some(IrOp::Raw(word));
+        let (size, load) = if size_bits == 3 && opc <= 1 {
+            (8u32, opc == 1)
+        } else if size_bits == 0 && opc >= 2 {
+            (16u32, opc == 3)
+        } else {
+            return Some(IrOp::Raw(word));
+        };
+        let disp = sx(field(word, 12, 0x1FF) as u64, 9);
+        return Some(if load {
+            IrOp::NeonLoad { vt, base, disp, size }
+        } else {
+            IrOp::NeonStore { vt, base, disp, size }
+        });
     }
 
     // ---- LD1 / ST1 (single structure, no writeback) ------------------------
@@ -1144,6 +1166,28 @@ mod tests {
         assert!(matches!(
             d(0x721e_013f),
             IrOp::TestImm { rn: 9, imm: 4, wide: false }
+        ));
+    }
+
+    #[test]
+    fn orr_immediate_is_decoded() {
+        assert!(matches!(
+            d(0x3200_0281),
+            IrOp::OrrImm { rd: 1, rn: 20, imm: 1, sf: false, eor: false }
+        ));
+    }
+
+    #[test]
+    fn vector_register_offset_store_is_decoded() {
+        // str q0, [x0, x3] = 0x3ca36800
+        assert!(matches!(
+            d(0x3ca3_6800),
+            IrOp::NeonStoreReg { vt: 0, base: 0, index: 3, lsl: 0, store: true }
+        ));
+        // stur q0, [x5, #-16] = 0x3c9f00a0
+        assert!(matches!(
+            d(0x3c9f_00a0),
+            IrOp::NeonStore { vt: 0, base: 5, disp: -16, size: 16 }
         ));
     }
 
