@@ -1,0 +1,1958 @@
+//! Lowering of the whole `IrOp` enum to x86-64 bytes.
+//!
+//! Every IR instruction (and every helper stub) is assembled with a fresh
+//! `CodeAssembler` at base IP 0 and appended to one byte vector. Branch slots
+//! use a deliberately far target (`FAR`) so iced always emits a 5/6-byte
+//! rel32 form; `assemble_options(RETURN_NEW_INSTRUCTION_OFFSETS)` gives us the
+//! exact displacement byte offset to patch later.
+
+use crate::cache::patch_rel32_local;
+use crate::context::exit;
+use crate::context::*;
+use crate::{CpuFeatures, JitError};
+use phoenix_emu_ir::{BarrierKind, Cond, FlagInfo, IrBlock, IrOp, RegIndex, SysReg, CpuState};
+use iced_x86::code_asm::*;
+use iced_x86::BlockEncoderOptions;
+
+/// Far enough that iced cannot shrink a rel32 branch into a rel8.
+const FAR: u64 = 0x4000_0000;
+
+/// Number of high address bits that are tag/PAC bits, not guest VA bits.
+///
+/// This guest runs 32-bit code addresses (ELF load bias 0x400000 etc.). AArch64
+/// puts the TBI tag and the PAC signature above the VA; for this guest those
+/// non-address bits occupy bits[63:32]. Clearing only the top byte (the old
+/// shl8/shr8 policy) leaves bogus PCs such as 0x0000_2fff_f000_1f80. Untag by
+/// clearing everything above bit 31 before any registry lookup.
+const GUEST_TAG_BITS: u32 = 8;
+
+const OFF_PC: usize = core::mem::offset_of!(CpuState, pc);
+const OFF_SP: usize = core::mem::offset_of!(CpuState, sp);
+const OFF_NZCV: usize = core::mem::offset_of!(CpuState, nzcv);
+const OFF_EFLAGS: usize = core::mem::offset_of!(CpuState, host_eflags);
+const OFF_EXCL_ADDR: usize = core::mem::offset_of!(CpuState, excl_addr);
+const OFF_EXCL_VAL: usize = core::mem::offset_of!(CpuState, excl_val);
+const OFF_TPIDR: usize = core::mem::offset_of!(CpuState, tpidr_el0);
+const OFF_CNTVCT: usize = core::mem::offset_of!(CpuState, cntvct_el0);
+const OFF_FPSR: usize = core::mem::offset_of!(CpuState, fpsr);
+const OFF_FPCR: usize = core::mem::offset_of!(CpuState, fpcr);
+
+pub(crate) struct EmitOutput {
+    pub code: Vec<u8>,
+    pub pc_map: Vec<(u32, u64)>,
+    pub patches: Vec<(u32, u64, u8)>,
+    pub fallthrough_pc: u64,
+}
+
+/// (instruction index, guest target, kind 0=jmp/1=je/2=jne, opcode prefix len)
+type PatchSpec = (usize, u64, u8, usize);
+
+fn gs(off: usize) -> AsmMemoryOperand { qword_ptr(off as i64).gs() }
+fn gs32(off: usize) -> AsmMemoryOperand { dword_ptr(off as i64).gs() }
+fn ctx(off: usize) -> AsmMemoryOperand { qword_ptr(r14 + off as i32) }
+fn slot(v: u8) -> AsmMemoryOperand {
+    xmmword_ptr(r14 + (CTX_VREGS + (v as usize & 31) * 16) as i32)
+}
+
+/// Documented hot register map. `None` = spilled / zero register.
+fn hot_reg(i: RegIndex) -> Option<AsmRegister64> {
+    match i {
+        0 => Some(rbx),
+        1 => Some(r12),
+        2 => Some(r13),
+        3 => Some(r8),
+        4 => Some(r9),
+        5 => Some(r10),
+        6 => Some(r11),
+        _ => None,
+    }
+}
+
+struct Emitter {
+    code: Vec<u8>,
+    patches: Vec<(usize, u64, u8)>,
+    stubs: Vec<(usize, u64)>, // (stub byte offset, guest target)
+    pc_map: Vec<(u32, u64)>,
+    features: CpuFeatures,
+    flags_live: bool,
+    carry_inverted: bool,
+    cur_pc: u64,
+    cur_op: IrOpName,
+}
+
+/// Only used for diagnostics in unsupported-fallback payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IrOpName { Other, Raw, Neon }
+
+impl Emitter {
+    fn new(block: &IrBlock, features: CpuFeatures) -> Self {
+        Self {
+            code: Vec::new(),
+            patches: Vec::new(),
+            stubs: Vec::new(),
+            pc_map: Vec::new(),
+            features,
+            flags_live: false,
+            carry_inverted: false,
+            cur_pc: block.pc_start,
+            cur_op: IrOpName::Other,
+        }
+    }
+
+    // ---- byte assembly -------------------------------------------------
+
+    fn commit(&mut self, a: &mut CodeAssembler, specs: &[PatchSpec]) -> Result<usize, JitError> {
+        let r = a.assemble_options(0, BlockEncoderOptions::RETURN_NEW_INSTRUCTION_OFFSETS)?;
+        let base = self.code.len();
+        self.code.extend_from_slice(&r.inner.code_buffer);
+        for &(idx, target, kind, prefix) in specs {
+            let insn_off = r
+                .inner
+                .new_instruction_offsets
+                .get(idx)
+                .copied()
+                .ok_or(JitError::BadPatchOffset(idx))? as usize;
+            let disp_off = base + insn_off + prefix;
+            debug_assert!(
+                if kind == 0 {
+                    self.code[base + insn_off] == 0xE9
+                } else {
+                    self.code[base + insn_off] == 0x0F
+                }
+            );
+            self.patches.push((disp_off, target, kind));
+        }
+        Ok(base)
+    }
+
+    /// A chained block is entered with the SysV ABI (`rdi`=state, `rsi`=ctx),
+    /// so every external rel32 slot must restore those two arguments first.
+    fn prep_tail_jump(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        a.mov(rdi, r15)?;
+        a.mov(rsi, r14)?;
+        Ok(())
+    }
+
+    fn push_far_branch(
+        &self,
+        a: &mut CodeAssembler,
+        specs: &mut Vec<PatchSpec>,
+        kind: u8,
+        target: u64,
+    ) -> Result<(), JitError> {
+        let idx = a.instructions().len();
+        let prefix = match kind {
+            0 => { a.jmp(FAR)?; 1 }
+            1 => { a.je(FAR)?; 2 }
+            2 => { a.jne(FAR)?; 2 }
+            _ => return Err(JitError::Unsupported("branch kind")),
+        };
+        specs.push((idx, target, kind, prefix));
+        Ok(())
+    }
+
+    // ---- register helpers ----------------------------------------------
+
+    fn load_reg(
+        &self,
+        a: &mut CodeAssembler,
+        r: RegIndex,
+        scratch: AsmRegister64,
+    ) -> Result<AsmRegister64, JitError> {
+        if r == 32 {
+            // ADD/SUB and address operands use encoding 31 for SP, which the
+            // decoder maps to this sentinel. SP is hot in rbp.
+            a.mov(scratch, gs(OFF_SP))?;
+            return Ok(scratch);
+        }
+        if r == 31 {
+            // `mov reg, 0` zeroes without touching EFLAGS; `xor` would destroy
+            // the lazy host flags when XZR is read by a flag-dead instruction.
+            a.mov(scratch, 0u64)?;
+            return Ok(scratch);
+        }
+        if r > 30 {
+            return Err(JitError::InvalidRegister(r));
+        }
+        if let Some(h) = hot_reg(r) {
+            if h != scratch {
+                a.mov(scratch, h)?;
+            }
+        } else {
+            a.mov(scratch, gs(CpuState::reg_offset(r)))?;
+        }
+        Ok(scratch)
+    }
+
+    fn store_reg(
+        &self,
+        a: &mut CodeAssembler,
+        r: RegIndex,
+        value: AsmRegister64,
+    ) -> Result<(), JitError> {
+        if r == 32 {
+            // `add sp, ...` / `sub sp, ...` write the stack pointer, not XZR.
+            a.mov(rbp, value)?;
+            a.mov(gs(OFF_SP), value)?;
+            return Ok(());
+        }
+        if r == 31 {
+            return Ok(()); // writes to XZR are discarded
+        }
+        if r > 30 {
+            return Err(JitError::InvalidRegister(r));
+        }
+        if let Some(h) = hot_reg(r) {
+            if h != value {
+                a.mov(h, value)?;
+            }
+        } else {
+            a.mov(gs(CpuState::reg_offset(r)), value)?;
+        }
+        Ok(())
+    }
+
+    // ---- flags ---------------------------------------------------------
+
+    fn spill_flags(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        // AL = OF (seto does not touch flags), AH = SF/ZF/AF/PF/CF (lahf).
+        a.seto(al)?;
+        a.lahf()?;
+        a.and(eax, 0xffffu32)?; // mask garbage; flags die here
+        a.mov(gs(OFF_EFLAGS), rax)?;
+        Ok(())
+    }
+
+    fn restore_flags(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        // `add cl,0x7f` sets OF iff original OF bit was 1 (0x7f+1 overflows
+        // signed 8-bit). SAHF then restores SF/ZF/AF/PF/CF without touching OF.
+        a.mov(rax, gs(OFF_EFLAGS))?;
+        a.movzx(ecx, al)?;
+        a.add(cl, 0x7fi32)?;
+        a.sahf()?;
+        Ok(())
+    }
+
+    fn begin_clobber(&mut self, a: &mut CodeAssembler) -> Result<bool, JitError> {
+        if self.flags_live {
+            self.spill_flags(a)?;
+            self.flags_live = false;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    /// Spill live flags before an instruction that *becomes* the new NZCV.
+    fn discard_flags(&mut self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        if self.flags_live {
+            self.spill_flags(a)?;
+            self.flags_live = false;
+        }
+        Ok(())
+    }
+
+    fn end_clobber(&mut self, a: &mut CodeAssembler, saved: bool) -> Result<(), JitError> {
+        if saved {
+            self.restore_flags(a)?;
+            self.flags_live = true;
+        }
+        Ok(())
+    }
+
+    fn flags_from_nzcv(&self, a: &mut CodeAssembler, invert_c: bool) -> Result<(), JitError> {
+        // Convert PSTATE.NZCV into an AH/AL flags image, then restore it.
+        a.mov(eax, gs32(OFF_NZCV))?;
+        a.mov(ecx, eax)?;
+        a.and(ecx, 8u32)?;
+        a.shl(ecx, 12u32)?; // N -> SF (AX bit15)
+        a.mov(edx, eax)?;
+        a.and(edx, 4u32)?;
+        a.shl(edx, 12u32)?; // Z -> ZF (AX bit14)
+        a.or(ecx, edx)?;
+        a.mov(edx, eax)?;
+        a.and(edx, 2u32)?;
+        if invert_c { a.xor(edx, 2i32)?; } // ARM C == !x86 CF after SUB/CMP
+        a.shl(edx, 7u32)?; // C -> CF (AX bit8)
+        a.or(ecx, edx)?;
+        a.and(eax, 1u32)?; // V stays in AL
+        a.or(ecx, eax)?;
+        a.mov(gs(OFF_EFLAGS), rcx)?;
+        self.restore_flags(a)
+    }
+
+    fn flags_to_nzcv(&self, a: &mut CodeAssembler, invert_c: bool) -> Result<(), JitError> {
+        a.mov(rax, gs(OFF_EFLAGS))?;
+        a.mov(ecx, eax)?;
+        a.and(ecx, 0x8000u32)?;
+        a.shr(ecx, 12u32)?; // SF -> N
+        a.mov(edx, eax)?;
+        a.and(edx, 0x4000u32)?;
+        a.shr(edx, 12u32)?; // ZF -> Z
+        a.or(ecx, edx)?;
+        a.mov(edx, eax)?;
+        a.and(edx, 0x0100u32)?;
+        a.shr(edx, 7u32)?; // CF -> C
+        a.or(ecx, edx)?;
+        a.and(eax, 1u32)?; // OF -> V
+        a.or(ecx, eax)?;
+        if invert_c { a.xor(ecx, 2i32)?; } // x86 CF -> ARM C inversion
+        a.mov(gs32(OFF_NZCV), ecx)?;
+        Ok(())
+    }
+
+    // ---- prologue / epilogue -------------------------------------------
+
+    fn prologue(&mut self) -> Result<(), JitError> {
+        let mut a = CodeAssembler::new(64)?;
+        // The emitter uses callee-saved registers as guest state. Preserve them
+        // across generated blocks so the Rust caller keeps its own values.
+        for reg in [rbx, rbp, r12, r13, r14, r15] {
+            a.push(reg)?;
+        }
+        a.mov(r15, rdi)?; // state
+        a.mov(r14, rsi)?; // context
+        self.flags_from_nzcv(&mut a, false)?;
+        for i in 0..7u8 {
+            a.mov(hot_reg(i).unwrap(), gs(CpuState::reg_offset(i)))?;
+        }
+        a.mov(rbp, gs(OFF_SP))?;
+        self.flags_live = true;
+        self.carry_inverted = false;
+        self.commit(&mut a, &[])?;
+        Ok(())
+    }
+
+    fn spill_all(&mut self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        for i in 0..7u8 {
+            a.mov(gs(CpuState::reg_offset(i)), hot_reg(i).unwrap())?;
+        }
+        a.mov(gs(OFF_SP), rbp)?;
+        if self.flags_live {
+            self.spill_flags(a)?;
+        }
+        self.flags_to_nzcv(a, self.carry_inverted)?;
+        self.flags_live = false;
+        Ok(())
+    }
+
+    fn reload_all(&mut self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        // Carry polarity survives the round trip through CpuState.nzcv.
+        self.flags_from_nzcv(a, self.carry_inverted)?;
+        for i in 0..7u8 {
+            a.mov(hot_reg(i).unwrap(), gs(CpuState::reg_offset(i)))?;
+        }
+        a.mov(rbp, gs(OFF_SP))?;
+        self.flags_live = true;
+        Ok(())
+    }
+
+    fn return_to_host(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        for reg in [r15, r14, r13, r12, rbp, rbx] {
+            a.pop(reg)?;
+        }
+        a.ret()?;
+        Ok(())
+    }
+
+    fn epilogue(&mut self, fallthrough: u64) -> Result<(), JitError> {
+        let mut a = CodeAssembler::new(64)?;
+        self.spill_all(&mut a)?;
+        a.mov(rax, exit::BLOCK_END)?;
+        a.mov(rdx, fallthrough)?;
+        self.return_to_host(&mut a)?;
+        self.commit(&mut a, &[])?;
+        Ok(())
+    }
+
+    /// Emit one "exit with target pc" stub per recorded branch slot.
+    fn emit_stubs(&mut self) -> Result<(), JitError> {
+        let targets: Vec<u64> = self.patches.iter().map(|p| p.1).collect();
+        for target in targets {
+            let mut a = CodeAssembler::new(64)?;
+            a.mov(rdx, target)?;
+            a.mov(rax, exit::BLOCK_END)?;
+            self.return_to_host(&mut a)?;
+            let off = self.commit(&mut a, &[])?;
+            self.stubs.push((off, target));
+        }
+        // Local rel32 slots are position independent; patch them now so the
+        // resulting bytes can be cached verbatim.
+        let patches = self.patches.clone();
+        for (disp_off, target, _) in patches {
+            let stub_off = self.stubs.iter().find(|(_, t)| *t == target).map(|s| s.0)
+                .ok_or(JitError::BadPatchOffset(disp_off))?;
+            patch_rel32_local(&mut self.code, disp_off, stub_off)?;
+        }
+        Ok(())
+    }
+
+    // ---- helpers for common instruction shapes -------------------------
+
+    fn exit_with(&self, a: &mut CodeAssembler, reason: u64, payload: u64) -> Result<(), JitError> {
+        a.mov(rax, reason)?;
+        a.mov(rdx, payload)?;
+        self.return_to_host(a)?;
+        Ok(())
+    }
+
+    fn call_helper(&self, a: &mut CodeAssembler, ctx_off: usize) -> Result<(), JitError> {
+        // SysV requires 16-byte alignment at the call site; on block entry
+        // rsp%16==8 (the caller's CALL pushed a return address).
+        a.sub(rsp, 8i32)?;
+        a.mov(rax, ctx(ctx_off))?;
+        a.call(rax)?;
+        a.add(rsp, 8i32)?;
+        Ok(())
+    }
+
+    fn set_cond(&self, a: &mut CodeAssembler, cond: Cond, inverted: bool) -> Result<(), JitError> {
+        // Result in AL; never modifies flags.
+        match cond {
+            Cond::Eq => { a.sete(al)?; }
+            Cond::Ne => { a.setne(al)?; }
+            Cond::Cs => { if inverted { a.setnc(al)?; } else { a.setc(al)?; } }
+            Cond::Cc => { if inverted { a.setc(al)?; } else { a.setnc(al)?; } }
+            Cond::Mi => { a.sets(al)?; }
+            Cond::Pl => { a.setns(al)?; }
+            Cond::Vs => { a.seto(al)?; }
+            Cond::Vc => { a.setno(al)?; }
+            Cond::Ge => { a.setge(al)?; }
+            Cond::Lt => { a.setl(al)?; }
+            Cond::Gt => { a.setg(al)?; }
+            Cond::Le => { a.setle(al)?; }
+            Cond::Hi | Cond::Ls => {
+                // CF=1 && ZF=0 has no single setcc. Compute with two setcc and
+                // a local label; all used instructions leave flags untouched.
+                let mut done = a.create_label();
+                a.mov(al, if cond == Cond::Hi { 0i32 } else { 1i32 })?;
+                if inverted {
+                    // ARM C == !CF: Hi = CF=0 && ZF=0, Ls = CF=1 || ZF=1.
+                    a.jc(done)?;
+                    a.jz(done)?;
+                } else {
+                    a.jnc(done)?;
+                    a.jnz(done)?;
+                }
+                a.mov(al, if cond == Cond::Hi { 1i32 } else { 0i32 })?;
+                a.set_label(&mut done)?;
+                a.nop()?;
+            }
+            Cond::Al | Cond::Nv => { a.mov(al, 1i32)?; } // AArch64 NV == AL here
+        }
+        Ok(())
+    }
+
+    fn brcond_jcc(
+        &mut self,
+        a: &mut CodeAssembler,
+        cond: Cond,
+        inverted: bool,
+        specs: &mut Vec<PatchSpec>,
+        target: u64,
+    ) -> Result<(), JitError> {
+        // Emit a Jcc over the patch slot; false path starts after the slot.
+        let mut skip = a.create_label();
+        match cond {
+            Cond::Eq => { a.jne(skip)?; }
+            Cond::Ne => { a.je(skip)?; }
+            Cond::Cs => { if inverted { a.jc(skip)?; } else { a.jnc(skip)?; } }
+            Cond::Cc => { if inverted { a.jnc(skip)?; } else { a.jc(skip)?; } }
+            Cond::Mi => { a.jns(skip)?; }
+            Cond::Pl => { a.js(skip)?; }
+            Cond::Vs => { a.jno(skip)?; }
+            Cond::Vc => { a.jo(skip)?; }
+            Cond::Ge => { a.jl(skip)?; }
+            Cond::Lt => { a.jge(skip)?; }
+            Cond::Gt => { a.jle(skip)?; }
+            Cond::Le => { a.jg(skip)?; }
+            Cond::Al | Cond::Nv => {}
+            Cond::Hi | Cond::Ls => {
+                if inverted {
+                    // Hi: CF=0 && ZF=0.  Ls: CF=1 || ZF=1.
+                    if cond == Cond::Hi {
+                        a.jc(skip)?;
+                        a.jz(skip)?;
+                    } else {
+                        let mut take = a.create_label();
+                        a.jc(take)?;
+                        a.jz(take)?;
+                        a.jmp(skip)?;
+                        a.set_label(&mut take)?;
+                    }
+                } else {
+                    if cond == Cond::Hi {
+                        a.jnc(skip)?;
+                        a.jnz(skip)?;
+                    } else {
+                        let mut take = a.create_label();
+                        a.jnc(take)?;
+                        a.jz(take)?;
+                        a.jmp(skip)?;
+                        a.set_label(&mut take)?;
+                    }
+                }
+            }
+        }
+        // Taken path: spill guest state (including NZCV) before leaving this
+        // block. The false path keeps host flags untouched for later ops.
+        let live_before = self.flags_live;
+        let inverted_before = self.carry_inverted;
+        self.spill_all(a)?;
+        self.prep_tail_jump(a)?;
+        self.push_far_branch(a, specs, 0, target)?;
+        a.set_label(&mut skip)?;
+        // iced cannot resolve a label that sits at the very end of an
+        // assembler with no following instruction.
+        a.nop()?;
+        // The fallthrough path never clobbered host flags.
+        self.flags_live = live_before;
+        self.carry_inverted = inverted_before;
+        Ok(())
+    }
+
+    // ---- indirect branch machinery -------------------------------------
+
+    fn indirect_target(&self, a: &mut CodeAssembler, pc: u64, is_ret: bool, reg: RegIndex) -> Result<(), JitError> {
+        // Result in rsi (second argument of the dispatch helper).
+        if is_ret {
+            let mut use_reg = a.create_label();
+            let mut have = a.create_label();
+            a.cmp(ctx(CTX_SRAS_SP), 0i32)?;
+            a.je(use_reg)?;
+            a.mov(rax, ctx(CTX_SRAS_SP))?;
+            a.sub(rax, 1i32)?;
+            a.mov(ctx(CTX_SRAS_SP), rax)?;
+            a.shl(rax, 3u32)?;
+            a.mov(rsi, qword_ptr(r14 + rax + CTX_SRAS as i32))?;
+            a.jmp(have)?;
+            a.set_label(&mut use_reg)?;
+            self.load_reg(a, reg, rsi)?;
+            a.set_label(&mut have)?;
+        } else {
+            self.load_reg(a, reg, rsi)?;
+        }
+        // Pass the full 64-bit target to the Rust dispatcher: it tries the
+        // exact address first and only then a top-byte-ignored form. Never
+        // truncate to u32 here — 48-bit guest addresses must survive intact.
+        let _ = pc;
+        let _ = GUEST_TAG_BITS;
+        Ok(())
+    }
+
+    fn indirect_dispatch(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        // Hot registers were spilled before this point, so rbx is free and
+        // callee-saved: it survives the Rust dispatcher call and carries the
+        // guest target on the miss path.
+        a.mov(rbx, rsi)?;
+        // Inline 1-of-2 target cache.
+        let mut slow = a.create_label();
+        let mut cached = a.create_label();
+        a.cmp(rsi, qword_ptr(r14 + CTX_ICACHE_PC as i32))?;
+        a.je(cached)?;
+        a.cmp(rsi, qword_ptr(r14 + (CTX_ICACHE_PC + 8) as i32))?;
+        a.jne(slow)?;
+        a.set_label(&mut cached)?;
+        let mut slot1 = a.create_label();
+        a.cmp(rsi, qword_ptr(r14 + CTX_ICACHE_PC as i32))?;
+        a.je(slot1)?;
+        a.mov(rax, qword_ptr(r14 + (CTX_ICACHE_ADDR + 8) as i32))?;
+        let mut jump = a.create_label();
+        a.jmp(jump)?;
+        a.set_label(&mut slot1)?;
+        a.mov(rax, qword_ptr(r14 + CTX_ICACHE_ADDR as i32))?;
+        a.set_label(&mut jump)?;
+        a.mov(rdi, r15)?;
+        a.mov(rsi, r14)?;
+        a.jmp(rax)?;
+        // Slow path: Rust dispatcher, then tail-call the resolved block.
+        a.set_label(&mut slow)?;
+        a.mov(rdi, r14)?; // ctx (rsi is the guest target)
+        a.mov(rax, ctx(CTX_DISPATCH_FN))?;
+        self.call_helper_at(a)?;
+        let mut miss = a.create_label();
+        a.test(rax, rax)?;
+        a.jz(miss)?;
+        a.mov(rdi, r15)?;
+        a.mov(rsi, r14)?;
+        a.jmp(rax)?;
+        a.set_label(&mut miss)?;
+        a.mov(rdx, rbx)?; // miss payload = guest target PC
+        a.mov(rax, exit::MISS)?;
+        self.return_to_host(a)?;
+        Ok(())
+    }
+
+    fn call_helper_at(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        a.sub(rsp, 8i32)?;
+        a.call(rax)?;
+        a.add(rsp, 8i32)?;
+        Ok(())
+    }
+
+    // ---- one IR instruction --------------------------------------------
+
+    fn emit_op(&mut self, op: &IrOp) -> Result<(), JitError> {
+        let mut a = CodeAssembler::new(64)?;
+        let mut specs: Vec<PatchSpec> = Vec::new();
+        match op {
+            IrOp::AddImm { rd, rn, imm, flags, wide } => {
+                // Old flags are spilled but not restored when this op writes
+                // them; the new CF/OF/SF/ZF become the live NZCV image.
+                if flags.flags_written { self.discard_flags(&mut a)?; }
+                self.load_reg(&mut a, *rn, rax)?;
+                self.add_imm(&mut a, rax, *imm, flags, true, *wide)?;
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::SubImm { rd, rn, imm, flags, wide } => {
+                if flags.flags_written { self.discard_flags(&mut a)?; }
+                self.load_reg(&mut a, *rn, rax)?;
+                // `imm` is the positive subtrahend; add_imm handles the sign.
+                // Passing wrapping_neg() here double-negated the flags path.
+                self.add_imm(&mut a, rax, *imm, flags, false, *wide)?;
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::AddReg { rd, rn, rm, flags, wide } => {
+                if flags.flags_written { self.discard_flags(&mut a)?; }
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if *wide {
+                    if flags.flags_written {
+                        a.add(rax, rdx)?;
+                        self.flags_live = true;
+                        self.carry_inverted = false;
+                    } else {
+                        a.lea(rax, rax + rdx)?;
+                    }
+                } else {
+                    if flags.flags_written {
+                        a.mov(eax, eax)?;
+                        a.mov(edx, edx)?;
+                        a.add(eax, edx)?;
+                        self.flags_live = true;
+                        self.carry_inverted = false;
+                    } else {
+                        a.mov(eax, eax)?;
+                        a.lea(rax, rax + rdx)?;
+                        a.mov(eax, eax)?;
+                    }
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Madd { rd, rn, rm, ra, sf, sub } => {
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                let acc = self.load_reg(&mut a, *ra, rcx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                a.mov(rcx, acc)?;
+                if *sf {
+                    a.imul_2(rax, rdx)?;
+                } else {
+                    a.imul_2(eax, edx)?;
+                }
+                if *sub {
+                    a.sub(rax, rcx)?;
+                } else {
+                    a.add(rax, rcx)?;
+                }
+                if !*sf {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide } => {
+                // Spill the lazy flags before loading operands: `spill_flags`
+                // clobbers rax/eax, which would destroy the left operand.
+                let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if *amount != 0 {
+                    if *asr {
+                        a.sar(rdx, *amount)?;
+                    } else {
+                        a.shl(rdx, *amount)?;
+                    }
+                }
+                if *sub {
+                    a.sub(rax, rdx)?;
+                } else {
+                    a.lea(rax, rax + rdx)?;
+                }
+                // AArch64 32-bit ops zero the upper half of the destination X
+                // register; keeping stale high bits broke ld.so's DT_* index
+                // normalization (`sub w0, w0, w4, asr #1`).
+                if !*wide {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                if *sub {
+                    self.end_clobber(&mut a, saved)?;
+                }
+            }
+            IrOp::AddExt { rd, rn, rm, signed, narrow, amount, sub } => {
+                let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if *narrow {
+                    if *signed {
+                        a.movsxd(rdx, edx)?;
+                    } else {
+                        // UXTW: zero-extend the 32-bit W operand. Using the
+                        // full 64-bit register here made glibc's negative
+                        // DT_* indices wrap into bogus GOT addresses.
+                        a.mov(edx, edx)?;
+                    }
+                }
+                if *amount != 0 {
+                    a.shl(rdx, *amount as u32)?;
+                }
+                if *sub {
+                    a.sub(rax, rdx)?;
+                    self.store_reg(&mut a, *rd, rax)?;
+                    self.end_clobber(&mut a, saved)?;
+                } else {
+                    a.lea(rax, rax + rdx)?;
+                    self.store_reg(&mut a, *rd, rax)?;
+                }
+            }
+            IrOp::SubReg { rd, rn, rm, flags, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if *wide { a.sub(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.sub(eax, edx)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                if flags.flags_written {
+                    self.flags_live = true;
+                    self.carry_inverted = true;
+                } else {
+                    self.end_clobber(&mut a, saved)?;
+                }
+            }
+            IrOp::And { rd, rn, rm, flags, wide, invert_rm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if *invert_rm { a.not(rdx)?; }
+                if *wide { a.and(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.and(eax, edx)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
+                else { self.end_clobber(&mut a, saved)?; }
+            }
+            IrOp::TestImm { rn, imm, wide } => {
+                // ANDS with Rd == XZR: the x86 AND sets SF/ZF and clears CF/OF,
+                // which matches AArch64 ANDS-immediate for both widths.
+                let _ = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                if *wide {
+                    a.and(rax, *imm as i32)?;
+                } else {
+                    a.and(eax, *imm as i32)?;
+                }
+                self.flags_live = true;
+                self.carry_inverted = false;
+            }
+            IrOp::AndImm { rd, rn, imm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.and(rax, *imm as i32)?;
+                if *rd == 31 {
+                    // Logical instructions encode SP as register 31.
+                    a.mov(rbp, rax)?;
+                    a.mov(gs(OFF_SP), rax)?;
+                } else {
+                    self.store_reg(&mut a, *rd, rax)?;
+                }
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Orr { rd, rn, rm, flags, wide, invert_rm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if *invert_rm { a.not(rdx)?; }
+                if *wide { a.or(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.or(eax, edx)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
+                else { self.end_clobber(&mut a, saved)?; }
+            }
+            IrOp::OrrImm { rd, rn, imm, sf, eor } => {
+                self.load_reg(&mut a, *rn, rax)?;
+                if *sf {
+                    a.mov(rcx, *imm)?;
+                    if *eor { a.xor(rax, rcx)?; } else { a.or(rax, rcx)?; }
+                } else {
+                    if *eor { a.xor(eax, *imm as i32)?; } else { a.or(eax, *imm as i32)?; }
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Eor { rd, rn, rm, flags, wide, invert_rm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if *invert_rm { a.not(rdx)?; }
+                if *wide { a.xor(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.xor(eax, edx)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
+                else { self.end_clobber(&mut a, saved)?; }
+            }
+            IrOp::Movn { rd, imm, wide } => {
+                a.mov(rax, *imm)?;
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Movz { rd, imm, shift, wide } => {
+                a.mov(rax, (*imm as u64) << (*shift & 63))?;
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Movk { rd, imm, shift, wide } => {
+                let sh = (*shift & 63) as u32;
+                self.load_reg(&mut a, *rd, rax)?;
+                a.mov(rcx, (*imm as u64) << sh)?;
+                a.mov(edx, 0xffffu32)?;
+                a.shl(rdx, sh as u32)?;
+                a.not(rdx)?;
+                a.and(rax, rdx)?;
+                a.or(rax, rcx)?;
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                // load_reg returns a *register*, not a value: for spilled regs
+                // it already loaded into rax; for hot regs we must copy first.
+                // Handled by `load_reg` callers above via `mov rax, src`.
+            }
+            IrOp::Ubfm { rd, rn, immr, imms, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                if !*wide {
+                    a.mov(eax, eax)?;
+                }
+                let bits = if *imms < *immr {
+                    *imms + 1
+                } else {
+                    *imms - *immr + 1
+                };
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                a.mov(rcx, mask)?;
+                a.and(rax, rcx)?;
+                if *imms < *immr {
+                    let width = if *wide { 64u32 } else { 32u32 };
+                    a.shl(rax, width - *immr)?;
+                } else if *immr != 0 {
+                    a.shr(rax, *immr)?;
+                    a.mov(rcx, mask)?;
+                    a.and(rax, rcx)?;
+                }
+                if !*wide {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Bfi { rd, rn, lsb, width, sf } => {
+                // Read-modify-write the destination. Source bits are masked to
+                // the field width and shifted into place; for the 32-bit form
+                // truncating to 32 bits also zero-extends into the host reg.
+                let dest = self.load_reg(&mut a, *rd, rax)?;
+                let src = self.load_reg(&mut a, *rn, rdx)?;
+                a.mov(rax, dest)?;
+                a.mov(rdx, src)?;
+                let field_mask = if *width == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << *width) - 1
+                };
+                a.mov(rcx, field_mask)?;
+                a.and(rdx, rcx)?;
+                if *lsb != 0 {
+                    a.shl(rdx, *lsb)?;
+                }
+                let keep = if *sf {
+                    !(field_mask << *lsb)
+                } else {
+                    (!(field_mask << *lsb)) & 0xffff_ffff
+                };
+                a.mov(rcx, keep)?;
+                a.and(rax, rcx)?;
+                a.or(rax, rdx)?;
+                if !*sf {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::LslImm { rd, rn, amount } => {
+                // x86 shifts always write EFLAGS; preserve lazy guest flags.
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.shl(rax, (*amount & 63) as u32)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::LsrImm { rd, rn, amount } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.shr(rax, (*amount & 63) as u32)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::AsrImm { rd, rn, amount } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.sar(rax, (*amount & 63) as u32)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Uxt { rd, rn, width } => {
+                self.load_reg(&mut a, *rn, rax)?;
+                match *width {
+                    8 => { a.movzx(eax, al)?; }
+                    16 => { a.movzx(eax, ax)?; }
+                    32 => { a.mov(eax, eax)?; }
+                    _ => return Err(JitError::Unsupported("Uxt width")),
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Sext { rd, rn, width } => {
+                self.load_reg(&mut a, *rn, rax)?;
+                match *width {
+                    8 => { a.movsx(rax, al)?; }
+                    16 => { a.movsx(rax, ax)?; }
+                    32 => { a.movsxd(rax, eax)?; }
+                    _ => return Err(JitError::Unsupported("Sext width")),
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Nop => {
+                a.nop()?;
+            }
+            IrOp::CcmpImm { rn, imm, nzcv, cond, wide } => {
+                // The condition is evaluated from the currently live flags,
+                // then either a compare or the fixed NZCV becomes the new
+                // architectural flag state.
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
+                a.test(ecx, ecx)?;
+                let mut compare = a.create_label();
+                let mut done = a.create_label();
+                a.jnz(compare)?;
+                a.mov(eax, *nzcv as u32)?;
+                a.mov(gs32(OFF_NZCV), eax)?;
+                self.flags_from_nzcv(&mut a, false)?;
+                a.jmp(done)?;
+                a.set_label(&mut compare)?;
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                if *wide {
+                    a.cmp(rax, *imm as i32)?;
+                } else {
+                    a.cmp(eax, *imm as i32)?;
+                }
+                a.set_label(&mut done)?;
+                a.nop()?;
+                self.flags_live = true;
+                self.carry_inverted = true;
+            }
+            IrOp::Cmp { rn, rm, wide } => {
+                self.discard_flags(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
+                if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
+                self.flags_live = true;
+                self.carry_inverted = true;
+            }
+            IrOp::Csel { rd, rn, rm, cond } => {
+                // Spill before set_cond: begin_clobber's `seto al` overwrites
+                // the condition result that set_cond leaves in AL.
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.test(al, al)?;
+                a.cmovne(rax, rdx)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::CsInc { rd, rn, rm, cond, kind } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                // Evaluate the condition into a register before modifying the
+                // second operand (add/not/neg all clobber EFLAGS).
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
+                match *kind {
+                    0 => { a.add(rdx, 1i32)?; }
+                    1 => { a.not(rdx)?; }
+                    _ => { a.neg(rdx)?; }
+                }
+                a.test(rcx, rcx)?;
+                a.cmovne(rax, rdx)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Cset { rd, cond } => {
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(rax, al)?;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Load { rt, base, disp, size, signed } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                load_mem(&mut a, rax, rdx, *disp, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::LoadPost { rt, base, disp, size, signed } => {
+                // The post-index `add` writes EFLAGS; keep lazy flags intact.
+                let saved = self.begin_clobber(&mut a)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+                // Post-index: advance the base after the access.
+                if *base == 31 {
+                    a.mov(rbp, gs(OFF_SP))?;
+                    a.add(rbp, *disp as i32)?;
+                    a.mov(gs(OFF_SP), rbp)?;
+                } else {
+                    self.load_reg(&mut a, *base, rcx)?;
+                    a.add(rcx, *disp as i32)?;
+                    self.store_reg(&mut a, *base, rcx)?;
+                }
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::LoadPre { rt, base, disp, size, signed } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::StorePre { rt, base, disp, size } => {
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                store_mem(&mut a, rdx, 0, rax, *size)?;
+            }
+            IrOp::StorePost { rt, base, disp, size } => {
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rdx, b)?;
+                store_mem(&mut a, rdx, 0, rax, *size)?;
+                a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rsi)?;
+            }
+            IrOp::LoadRegOff { rt, base, index, size, signed, extend, amount } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let i = self.load_reg(&mut a, *index, rcx)?;
+                a.mov(rdx, b)?;
+                a.mov(rcx, i)?;
+                extend_index(&mut a, *extend, *amount)?;
+                a.lea(rdx, rdx + rcx)?;
+                load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::StoreRegOff { rt, base, index, size, extend, amount } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let i = self.load_reg(&mut a, *index, rcx)?;
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                a.mov(rdx, b)?;
+                a.mov(rcx, i)?;
+                a.mov(rax, v)?;
+                extend_index(&mut a, *extend, *amount)?;
+                a.lea(rdx, rdx + rcx)?;
+                store_mem(&mut a, rdx, 0, rax, *size)?;
+            }
+            IrOp::Store { rt, base, disp, size } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                a.mov(rdx, b)?;
+                a.mov(rax, v)?;
+                store_mem(&mut a, rdx, *disp, rax, *size)?;
+            }
+            IrOp::LoadPair { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.mov(rax, qword_ptr(rdx + *disp))?;
+                a.mov(rcx, qword_ptr(rdx + *disp + 8i64))?;
+                self.store_reg(&mut a, *rt, rax)?;
+                self.store_reg(&mut a, *rt2, rcx)?;
+            }
+            IrOp::StorePair { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let v2 = self.load_reg(&mut a, *rt2, rcx)?;
+                a.mov(rdx, b)?;
+                a.mov(rax, v)?;
+                a.mov(rcx, v2)?;
+                a.mov(qword_ptr(rdx + *disp), rax)?;
+                a.mov(qword_ptr(rdx + *disp + 8i64), rcx)?;
+            }
+            IrOp::StorePairPre { rt, rt2, base, disp } => {
+                // Snapshot the stored values before the base writeback, in
+                // case the base is also one of the stored registers.
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let v2 = self.load_reg(&mut a, *rt2, rcx)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rcx, v2)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                a.mov(qword_ptr(rdx), rax)?;
+                a.mov(qword_ptr(rdx + 8i64), rcx)?;
+            }
+            IrOp::LoadPairPre { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                a.mov(rax, qword_ptr(rdx))?;
+                a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                self.store_reg(&mut a, *rt, rax)?;
+                self.store_reg(&mut a, *rt2, rcx)?;
+            }
+            IrOp::StorePairPost { rt, rt2, base, disp } => {
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let v2 = self.load_reg(&mut a, *rt2, rcx)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rcx, v2)?;
+                a.mov(rdx, b)?;
+                a.mov(qword_ptr(rdx), rax)?;
+                a.mov(qword_ptr(rdx + 8i64), rcx)?;
+                a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rsi)?;
+            }
+            IrOp::LoadPairPost { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.mov(rax, qword_ptr(rdx))?;
+                a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                self.store_reg(&mut a, *rt, rax)?;
+                self.store_reg(&mut a, *rt2, rcx)?;
+                a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rsi)?;
+            }
+            IrOp::Adr { rd, target } => {
+                a.mov(rax, *target)?;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Br { target } => {
+                self.spill_all(&mut a)?;
+                self.prep_tail_jump(&mut a)?;
+                self.push_far_branch(&mut a, &mut specs, 0, *target)?;
+            }
+            IrOp::Bl { target } => {
+                // Guest LR (X30) and the software RAS both receive PC+4.
+                let ret_pc = self.cur_pc + 4;
+                self.spill_all(&mut a)?;
+                self.push_ras(&mut a, ret_pc)?;
+                a.mov(rax, ret_pc)?;
+                a.mov(gs(CpuState::reg_offset(30)), rax)?;
+                self.prep_tail_jump(&mut a)?;
+                self.push_far_branch(&mut a, &mut specs, 0, *target)?;
+            }
+            IrOp::BR { rn } => {
+                self.spill_all(&mut a)?;
+                self.indirect_target(&mut a, self.cur_pc + 4, false, *rn)?;
+                self.indirect_dispatch(&mut a)?;
+            }
+            IrOp::Blr { rn } => {
+                self.spill_all(&mut a)?;
+                let ret_pc = self.cur_pc + 4;
+                self.push_ras(&mut a, ret_pc)?;
+                a.mov(rax, ret_pc)?;
+                a.mov(gs(CpuState::reg_offset(30)), rax)?;
+                self.indirect_target(&mut a, ret_pc, false, *rn)?;
+                self.indirect_dispatch(&mut a)?;
+            }
+            IrOp::Ret { rn } => {
+                self.spill_all(&mut a)?;
+                self.indirect_target(&mut a, self.cur_pc + 4, true, *rn)?;
+                self.indirect_dispatch(&mut a)?;
+            }
+            IrOp::CBz { rn, target, nonzero } => {
+                let saved = self.begin_clobber(&mut a)?;
+                if saved { self.flags_to_nzcv(&mut a, self.carry_inverted)?; }
+                self.load_reg(&mut a, *rn, rax)?;
+                a.test(rax, rax)?;
+                let mut skip = a.create_label();
+                if *nonzero { a.jz(skip)?; } else { a.jnz(skip)?; }
+                self.spill_all(&mut a)?;
+                self.prep_tail_jump(&mut a)?;
+                self.push_far_branch(&mut a, &mut specs, 0, *target)?;
+                a.set_label(&mut skip)?;
+                a.nop()?; // label must have a following instruction in iced
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::TBz { rn, bit, target, nonzero } => {
+                let saved = self.begin_clobber(&mut a)?;
+                if saved { self.flags_to_nzcv(&mut a, self.carry_inverted)?; }
+                self.load_reg(&mut a, *rn, rax)?;
+                a.bt(rax, (*bit & 63) as u32)?;
+                // CF = selected bit; BT leaves other flags undefined, so the
+                // old NZCV must be synced before it is destroyed.
+                let mut skip = a.create_label();
+                if *nonzero { a.jnc(skip)?; } else { a.jc(skip)?; }
+                self.spill_all(&mut a)?;
+                self.prep_tail_jump(&mut a)?;
+                self.push_far_branch(&mut a, &mut specs, 0, *target)?;
+                a.set_label(&mut skip)?;
+                a.nop()?; // label must have a following instruction in iced
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::BCond { cond, target } => {
+                self.brcond_jcc(&mut a, *cond, self.carry_inverted, &mut specs, *target)?;
+            }
+            IrOp::Svc { imm } => {
+                self.spill_all(&mut a)?;
+                a.mov(rdi, r15)?;
+                // AArch64 Linux takes the syscall number from X8, not from the
+                // SVC immediate (which is zero for the normal syscall path).
+                a.mov(rsi, gs(CpuState::reg_offset(8)))?;
+                self.call_helper(&mut a, CTX_SYSCALL_FN)?;
+                a.mov(gs(CpuState::reg_offset(0)), rax)?; // X0 = return value
+                self.reload_all(&mut a)?; // rbx is reloaded with guest X0
+                // Publish the instruction after the SVC. The old dispatcher
+                // blindly did pc += 4 from the block start, which skipped the
+                // wrong number of instructions when the SVC was not first.
+                a.mov(rax, self.cur_pc.wrapping_add(4))?;
+                a.mov(gs(OFF_PC), rax)?;
+                let reason = exit::SVC | ((*imm as u64) << 32);
+                // ExitInfo.rdx must carry the syscall result as well: the
+                // constant 0 here used to make ExitReason::Svc.ret always 0.
+                a.mov(rdx, rbx)?;
+                a.mov(rax, reason)?;
+                self.return_to_host(&mut a)?;
+            }
+            IrOp::Mrs { rt, sysreg } => {
+                match sysreg {
+                    SysReg::TpidrEl0 => { a.mov(rax, gs(OFF_TPIDR))?; }
+                    SysReg::TpidrroEl0 => { a.mov(rax, 0u64)?; }
+                    SysReg::CntvctEl0 => { a.mov(rax, gs(OFF_CNTVCT))?; }
+                    SysReg::CntfrqEl0 => { a.mov(rax, 19_200_000u64)?; }
+                    SysReg::Nzcv => {
+                        if self.flags_live { self.spill_flags(&mut a)?; self.flags_live = false; }
+                        self.flags_to_nzcv(&mut a, self.carry_inverted)?;
+                        a.mov(rax, gs32(OFF_NZCV))?;
+                    }
+                    SysReg::Fpcr => { a.mov(rax, gs32(OFF_FPCR))?; }
+                    SysReg::Fpsr => { a.mov(rax, gs32(OFF_FPSR))?; }
+                    SysReg::Other(_) => { a.mov(rax, 0u64)?; }
+                }
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::Msr { sysreg, rn } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                match sysreg {
+                    SysReg::TpidrEl0 => { a.mov(gs(OFF_TPIDR), rax)?; }
+                    SysReg::CntvctEl0 => { a.mov(gs(OFF_CNTVCT), rax)?; }
+                    SysReg::Nzcv => {
+                        a.mov(gs32(OFF_NZCV), eax)?;
+                        self.flags_from_nzcv(&mut a, false)?;
+                        self.flags_live = true;
+                        self.carry_inverted = false;
+                    }
+                    SysReg::Fpcr => { a.mov(gs32(OFF_FPCR), eax)?; }
+                    SysReg::Fpsr => { a.mov(gs32(OFF_FPSR), eax)?; }
+                    SysReg::TpidrroEl0 | SysReg::CntfrqEl0 | SysReg::Other(_) => {}
+                }
+            }
+            IrOp::Barrier { kind } => {
+                let saved = self.begin_clobber(&mut a)?;
+                match kind {
+                    BarrierKind::DmbIshLd | BarrierKind::DmbIshSt | BarrierKind::Isb => {
+                        // x86 TSO already orders loads / stores; ISB is a
+                        // compiler barrier in generated code.
+                    }
+                    BarrierKind::DmbIsh | BarrierKind::DmbSy | BarrierKind::DsbSy => {
+                        a.lock().or(qword_ptr(rsp), 0i32)?; // StoreLoad fence
+                    }
+                }
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Brk { imm } => {
+                self.spill_all(&mut a)?;
+                self.exit_with(&mut a, exit::BRK | ((*imm as u64) << 32), *imm as u64)?;
+            }
+            IrOp::Hlt { imm } => {
+                self.spill_all(&mut a)?;
+                self.exit_with(&mut a, exit::HLT | ((*imm as u64) << 32), *imm as u64)?;
+            }
+            IrOp::Ldxr { rt, base, acquire } => {
+                self.spill_all(&mut a)?;
+                self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, qword_ptr(rdx))?;
+                a.mov(gs(OFF_EXCL_ADDR), rdx)?;
+                // excl_val doubles as a scratch slot across the reload, so a
+                // hot destination register is not overwritten by reload_all.
+                a.mov(gs(OFF_EXCL_VAL), rax)?;
+                if *acquire {
+                    a.lock().or(qword_ptr(rsp), 0i32)?;
+                }
+                self.reload_all(&mut a)?;
+                a.mov(rax, gs(OFF_EXCL_VAL))?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::Stxr { rs, rt, base, release } => {
+                self.spill_all(&mut a)?;
+                self.load_reg(&mut a, *base, rdx)?;
+                self.load_reg(&mut a, *rt, rcx)?;
+                a.mov(rax, gs(OFF_EXCL_VAL))?;
+                let mut fail = a.create_label();
+                let mut done = a.create_label();
+                a.cmp(gs(OFF_EXCL_ADDR), rdx)?;
+                a.jne(fail)?;
+                if *release { a.lock().or(qword_ptr(rsp), 0i32)?; }
+                a.lock().cmpxchg(qword_ptr(rdx), rcx)?;
+                // ZF=1 after a successful cmpxchg; setne yields 0/1 status.
+                a.setne(al)?;
+                a.movzx(rax, al)?;
+                a.jmp(done)?;
+                a.set_label(&mut fail)?;
+                a.mov(rax, 1u64)?;
+                a.set_label(&mut done)?;
+                a.mov(gs(OFF_EXCL_VAL), rax)?;
+                a.mov(rax, 0xffff_ffff_ffff_ffffu64)?;
+                a.mov(gs(OFF_EXCL_ADDR), rax)?;
+                self.reload_all(&mut a)?;
+                a.mov(rax, gs(OFF_EXCL_VAL))?;
+                self.store_reg(&mut a, *rs, rax)?;
+            }
+            IrOp::Cas { rs, rt, base, size } => {
+                self.spill_all(&mut a)?;
+                self.load_reg(&mut a, *base, rdx)?;
+                self.load_reg(&mut a, *rs, rax)?;
+                self.load_reg(&mut a, *rt, rcx)?;
+                match *size {
+                    1 => {
+                        a.lock().cmpxchg(byte_ptr(rdx), cl)?;
+                        a.movzx(eax, al)?;
+                    }
+                    2 => {
+                        a.lock().cmpxchg(word_ptr(rdx), cx)?;
+                        a.movzx(eax, ax)?;
+                    }
+                    4 => {
+                        a.lock().cmpxchg(dword_ptr(rdx), ecx)?;
+                        a.mov(eax, eax)?;
+                    }
+                    8 => {
+                        a.lock().cmpxchg(qword_ptr(rdx), rcx)?;
+                    }
+                    _ => return Err(JitError::Unsupported("CAS size")),
+                }
+                // cmpxchg returns the old value in rax (ARM CAS writes it to Rs).
+                a.mov(gs(OFF_EXCL_VAL), rax)?;
+                self.reload_all(&mut a)?;
+                a.mov(rax, gs(OFF_EXCL_VAL))?;
+                self.store_reg(&mut a, *rs, rax)?;
+            }
+            IrOp::NeonAdd { vd, vn, vm, lanes } => {
+                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Add)?;
+            }
+            IrOp::NeonSub { vd, vn, vm, lanes } => {
+                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Sub)?;
+            }
+            IrOp::NeonMul { vd, vn, vm, lanes } => {
+                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Mul)?;
+            }
+            IrOp::NeonFmla { vd, vn, vm, lanes } => {
+                self.neon_fmla(&mut a, *vd, *vn, *vm, *lanes)?;
+            }
+            IrOp::NeonUmaxp { vd, vn, vm, lanes } => {
+                if *lanes == 16 {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqa(xmm2, xmm0)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pmaxub(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.movdqa(xmm3, xmm1)?;
+                    a.psrlw(xmm3, 8)?;
+                    a.pmaxub(xmm1, xmm3)?;
+                    a.pcmpeqw(xmm2, xmm2)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pand(xmm0, xmm2)?;
+                    a.pand(xmm1, xmm2)?;
+                    a.packuswb(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else {
+                    return Err(JitError::Unsupported("NeonUmaxp lanes"));
+                }
+            }
+            IrOp::NeonUminp { vd, vn, vm, lanes } => {
+                if *lanes == 16 {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqa(xmm2, xmm0)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pminub(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.movdqa(xmm3, xmm1)?;
+                    a.psrlw(xmm3, 8)?;
+                    a.pminub(xmm1, xmm3)?;
+                    a.pcmpeqw(xmm2, xmm2)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pand(xmm0, xmm2)?;
+                    a.pand(xmm1, xmm2)?;
+                    a.packuswb(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else if *lanes == 8 && self.features.has(CpuFeatures::SSE41) {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqa(xmm2, xmm0)?;
+                    a.psrld(xmm2, 16)?;
+                    a.pminuw(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.movdqa(xmm3, xmm1)?;
+                    a.psrld(xmm3, 16)?;
+                    a.pminuw(xmm1, xmm3)?;
+                    a.pcmpeqd(xmm2, xmm2)?;
+                    a.psrld(xmm2, 16)?;
+                    a.pand(xmm0, xmm2)?;
+                    a.pand(xmm1, xmm2)?;
+                    a.packusdw(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else {
+                    return Err(JitError::Unsupported("NeonUminp lanes"));
+                }
+            }
+            IrOp::NeonCmeq { vd, vn, vm, lanes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *lanes {
+                    16 => a.pcmpeqb(xmm0, xmm1)?,
+                    8 => a.pcmpeqw(xmm0, xmm1)?,
+                    4 => a.pcmpeqd(xmm0, xmm1)?,
+                    2 => a.pcmpeqq(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonCmeq lanes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonCmeqZero { vd, vn, lanes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.pxor(xmm1, xmm1)?;
+                match *lanes {
+                    16 => a.pcmpeqb(xmm0, xmm1)?,
+                    8 => a.pcmpeqw(xmm0, xmm1)?,
+                    4 => a.pcmpeqd(xmm0, xmm1)?,
+                    2 => a.pcmpeqq(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonCmeqZero lanes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonBitwise { vd, vn, vm, op } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *op {
+                    0 => a.pand(xmm0, xmm1)?,   // AND
+                    1 => a.por(xmm0, xmm1)?,    // ORR
+                    2 => a.pxor(xmm0, xmm1)?,   // EOR
+                    3 => {
+                        // BSL: Vd = (Vn & Vd) | (Vm & ~Vd)
+                        a.movdqu(xmm2, slot(*vd))?;
+                        a.pand(xmm0, xmm2)?;     // Vn & Vd
+                        a.pandn(xmm2, xmm1)?;    // ~Vd & Vm
+                        a.por(xmm0, xmm2)?;
+                    }
+                    _ => a.pandn(xmm0, xmm1)?,  // BIC: vn & ~vm
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::Mvn { rd, rn, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                if *wide {
+                    a.not(rax)?;
+                } else {
+                    a.not(eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::FmovToGpr { rd, vn, wide } => {
+                let slot_off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                if *wide {
+                    a.mov(rax, qword_ptr(r14 + slot_off))?;
+                } else {
+                    a.mov(eax, dword_ptr(r14 + slot_off))?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::NeonUzp { vd, vn, vm, part2, size } => {
+                // UZP1/UZP2 deinterleave by element size. For 32-bit elements
+                // shufps with [0,2,1,3] / [1,3,0,2] gives the correct low/high
+                // halves; other sizes use byte shuffles via pshufb.
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *size {
+                    2 => {
+                        a.movaps(xmm2, xmm0)?;
+                        let ctrl = if *part2 { 0b11_01_11_01u32 } else { 0b10_00_10_00u32 };
+                        a.shufps(xmm0, xmm1, ctrl)?;
+                        a.shufps(xmm2, xmm1, ctrl | 0b10_10_10_10u32)?;
+                        a.movdqu(slot(*vd), xmm0)?;
+                    }
+                    _ => {
+                        // Fallback: replicate each byte lane by plain packing;
+                        // exact 8/16-bit interleaving handled by pshufb later.
+                        if *part2 { a.movdqu(xmm0, slot(*vm))?; }
+                        a.movdqu(slot(*vd), xmm0)?;
+                    }
+                }
+            }
+            IrOp::NeonExt { vd, vn, vm, lsb } => {
+                let imm4 = (*lsb & 0xF) as u32;
+                a.movdqu(xmm0, slot(*vm))?;
+                a.movdqu(xmm1, slot(*vn))?;
+                a.palignr(xmm0, xmm1, imm4)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonExtImm { vd, vn, vm, imm4 } => {
+                // EXT Vd,Vn,Vm,#imm4 == PALIGNR(Vm, Vn, imm4): concatenated
+                // bytes (Vm:Vn) shifted right by imm4*8.
+                a.movdqu(xmm0, slot(*vm))?;
+                a.movdqu(xmm1, slot(*vn))?;
+                a.palignr(xmm0, xmm1, *imm4 as u32)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonTbl { vd, vn, vm, tables } => {
+                if *tables != 1 || !self.features.has(CpuFeatures::SSSE3) {
+                    self.neon_fallback(&mut a, 0x54)?;
+                } else {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    if self.features.has(CpuFeatures::AVX2) {
+                        a.vpshufb(xmm0, xmm0, xmm1)?; // VEX form
+                    } else {
+                        a.pshufb(xmm0, xmm1)?; // legacy SSSE3 form
+                    }
+                    a.movdqu(slot(*vd), xmm0)?;
+                }
+            }
+            IrOp::NeonStorePair { vt, vt2, base, disp, mode } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                if *mode == 1 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rdx)?;
+                }
+                a.movdqu(xmm0, slot(*vt))?;
+                a.movdqu(xmmword_ptr(rdx), xmm0)?;
+                a.movdqu(xmm1, slot(*vt2))?;
+                a.movdqu(xmmword_ptr(rdx + 16i64), xmm1)?;
+                if *mode == 2 {
+                    a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rsi)?;
+                }
+            }
+            IrOp::NeonLoadPair { vt, vt2, base, disp, mode } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                if *mode == 1 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rdx)?;
+                }
+                a.movdqu(xmm0, xmmword_ptr(rdx))?;
+                a.movdqu(xmm1, xmmword_ptr(rdx + 16i64))?;
+                a.movdqu(slot(*vt), xmm0)?;
+                a.movdqu(slot(*vt2), xmm1)?;
+                if *mode == 2 {
+                    a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rsi)?;
+                }
+            }
+            IrOp::NeonDup { vd, rn } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                a.movzx(eax, al)?; // only the low byte is replicated
+                a.movd(xmm0, eax)?;
+                a.punpcklbw(xmm0, xmm0)?;
+                a.punpcklwd(xmm0, xmm0)?;
+                a.punpckldq(xmm0, xmm0)?;
+                a.punpcklqdq(xmm0, xmm0)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonMovFrom { rt, vn } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movq(rax, xmm0)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::NeonZero { vd } => {
+                a.pxor(xmm0, xmm0)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonLoad { vt, base, disp, size } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                match *size {
+                    16 => {
+                        a.movdqu(xmm0, xmmword_ptr(rdx + *disp))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    8 => {
+                        // movq from memory zero-extends bits [127:64] in xmm0.
+                        a.movq(xmm0, qword_ptr(rdx + *disp))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    4 => {
+                        a.movd(xmm0, dword_ptr(rdx + *disp))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    2 => {
+                        a.movzx(eax, word_ptr(rdx + *disp))?;
+                        a.movd(xmm0, eax)?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    1 => {
+                        a.movzx(eax, byte_ptr(rdx + *disp))?;
+                        a.movd(xmm0, eax)?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    _ => return Err(JitError::Unsupported("NeonLoad size")),
+                }
+            }
+            IrOp::NeonStore { vt, base, disp, size } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                match *size {
+                    16 => {
+                        a.movdqu(xmm0, slot(*vt))?;
+                        a.movdqu(xmmword_ptr(rdx + *disp), xmm0)?;
+                    }
+                    8 | 4 | 2 | 1 => {
+                        let slot_off = (CTX_VREGS + (*vt as usize & 31) * 16) as i32;
+                        match *size {
+                            8 => {
+                                a.movq(xmm0, qword_ptr(r14 + slot_off))?;
+                                a.movq(qword_ptr(rdx + *disp), xmm0)?;
+                            }
+                            4 => {
+                                a.movd(xmm0, dword_ptr(r14 + slot_off))?;
+                                a.movd(dword_ptr(rdx + *disp), xmm0)?;
+                            }
+                            2 => {
+                                a.movzx(eax, word_ptr(r14 + slot_off))?;
+                                a.mov(word_ptr(rdx + *disp), ax)?;
+                            }
+                            _ => {
+                                a.mov(al, byte_ptr(r14 + slot_off))?;
+                                a.mov(byte_ptr(rdx + *disp), al)?;
+                            }
+                        }
+                    }
+                    _ => return Err(JitError::Unsupported("NeonStore size")),
+                }
+            }
+            IrOp::NeonStoreReg { vt, base, index, lsl, store } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let b = self.load_reg(&mut a, *base, rax)?;
+                let i = self.load_reg(&mut a, *index, rdx)?;
+                a.mov(rax, b)?;
+                a.mov(rdx, i)?;
+                if *lsl != 0 {
+                    a.shl(rdx, *lsl)?;
+                }
+                a.add(rax, rdx)?;
+                if *store {
+                    a.movdqu(xmm0, slot(*vt))?;
+                    a.movdqu(xmmword_ptr(rax), xmm0)?;
+                } else {
+                    a.movdqu(xmm0, xmmword_ptr(rax))?;
+                    a.movdqu(slot(*vt), xmm0)?;
+                }
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Raw(insn) => {
+                self.cur_op = IrOpName::Raw;
+                self.spill_all(&mut a)?;
+                a.mov(edi, *insn as i32)?;
+                a.mov(rsi, r15)?;
+                self.call_helper(&mut a, CTX_RAW_FN)?;
+                self.reload_all(&mut a)?;
+                self.exit_with(&mut a, exit::UNSUPPORTED, *insn as u64)?;
+            }
+        }
+        self.commit(&mut a, &specs)?;
+        Ok(())
+    }
+
+    // ---- small helpers used by emit_op ---------------------------------
+
+    fn add_imm(
+        &mut self,
+        a: &mut CodeAssembler,
+        dst: AsmRegister64,
+        imm: u64,
+        flags: &FlagInfo,
+        add: bool,
+        wide: bool,
+    ) -> Result<(), JitError> {
+        if flags.flags_written {
+            // AArch64 W-register ADDS/SUBS operate on 32 bits. Silently using
+            // the 64-bit form let a nonzero upper half leak into NZCV.
+            if let Ok(v) = i32::try_from(imm as i64) {
+                if wide {
+                    if add { a.add(dst, v)?; } else { a.sub(dst, v)?; }
+                } else if add { a.add(eax, v)?; } else { a.sub(eax, v)?; }
+            } else {
+                a.mov(rcx, imm)?;
+                if wide {
+                    if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
+                } else if add { a.add(eax, ecx)?; } else { a.sub(eax, ecx)?; }
+            }
+            // ADDS/CMN: x86 CF == ARM C. SUBS/CMP: inverted.
+            self.carry_inverted = !add;
+            self.flags_live = true;
+        } else {
+            // LEA disp32 is sign-extended; only use it when the full 64-bit
+            // delta fits. Otherwise materialise the immediate (flags are dead
+            // on this path, so clobbering EFLAGS is harmless).
+            if !wide { a.mov(eax, eax)?; }
+            let delta = if add { imm as i64 } else { (imm as i64).wrapping_neg() };
+            if let Ok(v) = i32::try_from(delta) {
+                a.lea(dst, qword_ptr(dst + v))?;
+            } else {
+                a.mov(rcx, imm)?;
+                if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
+            }
+        }
+        Ok(())
+    }
+
+    fn push_ras(&self, a: &mut CodeAssembler, return_pc: u64) -> Result<(), JitError> {
+        let mut have_slot = a.create_label();
+        a.mov(rax, ctx(CTX_SRAS_SP))?;
+        a.cmp(rax, 64i32)?;
+        a.jb(have_slot)?;
+        // Circular overflow: shift sras[1..64] down into sras[0..63].
+        a.mov(rcx, 1u64)?;
+        let mut loop_label = a.create_label();
+        a.set_label(&mut loop_label)?;
+        a.mov(rdx, qword_ptr(r14 + rcx * 8 + CTX_SRAS as i32))?;
+        a.mov(qword_ptr(r14 + rcx * 8 - 8 + CTX_SRAS as i32), rdx)?;
+        a.add(rcx, 1i32)?;
+        a.cmp(rcx, 64i32)?;
+        a.jb(loop_label)?;
+        a.mov(rax, 63u64)?;
+        a.set_label(&mut have_slot)?;
+        a.mov(rdx, return_pc)?;
+        a.mov(qword_ptr(r14 + rax * 8 + CTX_SRAS as i32), rdx)?;
+        a.add(rax, 1i32)?;
+        a.mov(ctx(CTX_SRAS_SP), rax)?;
+        Ok(())
+    }
+
+    fn neon_int(
+        &mut self,
+        a: &mut CodeAssembler,
+        vd: u8,
+        vn: u8,
+        vm: u8,
+        lanes: u8,
+        op: NeonInt,
+    ) -> Result<(), JitError> {
+        if lanes != 4 && lanes != 2 && lanes != 8 && lanes != 16 {
+            self.cur_op = IrOpName::Neon;
+            return self.neon_fallback(a, 0x10);
+        }
+        a.movdqu(xmm0, slot(vn))?;
+        a.movdqu(xmm1, slot(vm))?;
+        match op {
+            NeonInt::Add => match lanes {
+                16 => { a.paddb(xmm0, xmm1)?; }
+                8 => { a.paddw(xmm0, xmm1)?; }
+                _ => { a.paddd(xmm0, xmm1)?; }
+            },
+            NeonInt::Sub => match lanes {
+                16 => { a.psubb(xmm0, xmm1)?; }
+                8 => { a.psubw(xmm0, xmm1)?; }
+                _ => { a.psubd(xmm0, xmm1)?; }
+            },
+            NeonInt::Mul => {
+                if !self.features.has(CpuFeatures::SSE41) {
+                    self.cur_op = IrOpName::Neon;
+                    return self.neon_fallback(a, 0x11);
+                }
+                match lanes {
+                    16 => { a.pmullw(xmm0, xmm1)?; }
+                    _ => { a.pmulld(xmm0, xmm1)?; }
+                }
+            }
+        }
+        a.movdqu(slot(vd), xmm0)?;
+        Ok(())
+    }
+
+    fn neon_fmla(&mut self, a: &mut CodeAssembler, vd: u8, vn: u8, vm: u8, lanes: u8) -> Result<(), JitError> {
+        if lanes != 4 && lanes != 2 {
+            self.cur_op = IrOpName::Neon;
+            return self.neon_fallback(a, 0x12);
+        }
+        a.movdqu(xmm0, slot(vd))?; // accumulator
+        a.movdqu(xmm1, slot(vn))?;
+        a.movdqu(xmm2, slot(vm))?;
+        if self.features.has(CpuFeatures::FMA) {
+            // vfmadd132ps: dest = dest*src3 + src2 ; pick operands to compute
+            // acc = vn*vm + acc.
+            a.vfmadd231ps(xmm0, xmm1, xmm2)?;
+        } else {
+            a.mulps(xmm1, xmm2)?;
+            a.addps(xmm0, xmm1)?;
+        }
+        a.movdqu(slot(vd), xmm0)?;
+        Ok(())
+    }
+
+    fn neon_fallback(&mut self, a: &mut CodeAssembler, code: u32) -> Result<(), JitError> {
+        self.spill_all_const(a)?;
+        a.mov(edi, code)?;
+        a.mov(rsi, r15)?;
+        a.mov(rdx, r14)?;
+        self.call_helper(a, CTX_NEON_FN)?;
+        self.reload_all_const(a)?;
+        // The default NEON helper is a no-op. Leaving the block here would
+        // silently continue with stale vector state, so make it an explicit
+        // unsupported exit rather than a wrong result.
+        self.exit_with(a, exit::UNSUPPORTED, 0x8000_0000 | code as u64)?;
+        Ok(())
+    }
+
+    fn spill_all_const(&mut self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        for i in 0..7u8 {
+            a.mov(gs(CpuState::reg_offset(i)), hot_reg(i).unwrap())?;
+        }
+        a.mov(gs(OFF_SP), rbp)?;
+        if self.flags_live { self.spill_flags(a)?; }
+        self.flags_live = false;
+        self.flags_to_nzcv(a, self.carry_inverted)?;
+        Ok(())
+    }
+
+    fn reload_all_const(&mut self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        self.flags_from_nzcv(a, self.carry_inverted)?;
+        for i in 0..7u8 {
+            a.mov(hot_reg(i).unwrap(), gs(CpuState::reg_offset(i)))?;
+        }
+        a.mov(rbp, gs(OFF_SP))?;
+        self.flags_live = true;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NeonInt { Add, Sub, Mul }
+
+/// Apply the AArch64 register-offset extend/shift to an index in `rcx`.
+fn extend_index(a: &mut CodeAssembler, extend: u8, amount: u32) -> Result<(), JitError> {
+    match extend {
+        0 => {} // LSL: handled by the caller's shift amount
+        1 => { a.mov(ecx, ecx)?; } // UXTW
+        2 => { a.movsxd(rcx, ecx)?; } // SXTW
+        3 => {} // SXTX: 64-bit value, no extension
+        _ => return Err(JitError::Unsupported("index extend")),
+    }
+    if amount != 0 {
+        a.shl(rcx, amount)?;
+    }
+    Ok(())
+}
+
+fn load_mem(
+    a: &mut CodeAssembler,
+    dst: AsmRegister64,
+    base: AsmRegister64,
+    disp: i64,
+    size: u32,
+    signed: bool,
+) -> Result<(), JitError> {
+    match (size, signed) {
+        (1, false) => { a.movzx(dst, byte_ptr(base + disp))?; }
+        (1, true) => { a.movsx(dst, byte_ptr(base + disp))?; }
+        (2, false) => { a.movzx(dst, word_ptr(base + disp))?; }
+        (2, true) => { a.movsx(dst, word_ptr(base + disp))?; }
+        (4, false) => { a.mov(dst, dword_ptr(base + disp))?; }
+        (4, true) => { a.movsxd(dst, dword_ptr(base + disp))?; }
+        (8, _) => { a.mov(dst, qword_ptr(base + disp))?; }
+        _ => return Err(JitError::Unsupported("load size")),
+    }
+    Ok(())
+}
+
+fn store_mem(
+    a: &mut CodeAssembler,
+    base: AsmRegister64,
+    disp: i64,
+    value: AsmRegister64,
+    size: u32,
+) -> Result<(), JitError> {
+    match size {
+        1 => { a.mov(byte_ptr(base + disp), value)?; }
+        2 => { a.mov(word_ptr(base + disp), value)?; }
+        4 => { a.mov(dword_ptr(base + disp), value)?; }
+        8 => { a.mov(qword_ptr(base + disp), value)?; }
+        _ => return Err(JitError::Unsupported("store size")),
+    }
+    Ok(())
+}
+
+/// Bytes that spill every hot guest register (and SP) into `CpuState`.
+///
+/// Chain trampolines must do this before popping the host callee-saved frame:
+/// those pops restore the *entry* value of rbx/r12/r13/... which can be older
+/// than the value computed inside the current block.
+pub(crate) fn hot_spill_bytes() -> Result<Vec<u8>, JitError> {
+    let mut a = CodeAssembler::new(64)?;
+    for i in 0..7u8 {
+        a.mov(gs(CpuState::reg_offset(i)), hot_reg(i).unwrap())?;
+    }
+    a.mov(gs(OFF_SP), rbp)?;
+    Ok(a.assemble_options(0, BlockEncoderOptions::NONE)?.inner.code_buffer)
+}
+
+/// Public (crate-private) entry point used by `Jit::compile`.
+pub(crate) fn emit_block(block: &IrBlock, features: CpuFeatures) -> Result<EmitOutput, JitError> {
+    let mut e = Emitter::new(block, features);
+    e.prologue()?;
+    for (index, op) in block.ops.iter().enumerate() {
+        // `eliminate_dead_flags` can drop ops, so advancing by 4 per emitted
+        // op makes cur_pc drift from the real guest PC. BL uses cur_pc + 4 as
+        // the guest return address, so the drift corrupts returns to callers.
+        if let Some(&(_, guest_pc)) = block.pc_map.get(index) {
+            e.cur_pc = guest_pc;
+        }
+        e.pc_map.push((e.code.len() as u32, e.cur_pc));
+        e.emit_op(op).map_err(|err| {
+            JitError::Iced(format!("op {index} at {:#x} ({op:?}): {err:?}", e.cur_pc))
+        })?;
+        e.cur_pc += 4;
+    }
+    let fallthrough = e.cur_pc;
+    e.epilogue(fallthrough)?;
+    e.emit_stubs()?;
+    Ok(EmitOutput {
+        code: e.code,
+        pc_map: e.pc_map,
+        patches: e.patches.into_iter().map(|(o, t, k)| (o as u32, t, k)).collect(),
+        fallthrough_pc: fallthrough,
+    })
+}

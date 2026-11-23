@@ -1,0 +1,22 @@
+[package]
+name = "phoenix-emu-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+phoenix-emu-ir = { path = "../phoenix-emu-ir" }
+goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "alloc"] }
+# The `Kind::new_v4` / `CompressionAction` / `into_filesystem_reader` API used by
+# the AppImage reader does not exist in backhand 0.6 (that release only has the
+# old `Filesystem::from_reader` and an unconditional C-backed xz2 dependency).
+# 0.25.x is the first release line with that API. Default features are off so
+# the C-backed `xz`/`zstd` backends are never linked; XZ and Zstd are decoded
+# in `appimage.rs` with lzma-rs and ruzstd. The two enabled features are pure
+# Rust (flate2/zlib-rs for gzip, lz4_flex for lz4).
+backhand = { version = "0.25.5", default-features = false, features = ["gzip", "lz4", "error-strings"] }
+lzma-rs = "0.3"
+ruzstd = "0.7"
+rustix = { version = "1", features = ["fs", "process", "thread", "mm", "param"] }
+blake3 = { version = "1", features = ["pure"] }

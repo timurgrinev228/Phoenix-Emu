@@ -11,24 +11,24 @@ name = "phoenix-emu"
 path = "src/main.rs"
 
 [dependencies]
-armrun-ir = { path = "crates/armrun-ir" }
-armrun-decoder = { path = "crates/armrun-decoder" }
-armrun-jit = { path = "crates/armrun-jit" }
-armrun-loader = { path = "crates/armrun-loader" }
-armrun-sys = { path = "crates/armrun-sys" }
-armrun-thunks = { path = "crates/armrun-thunks" }
-armrun-kvm = { path = "crates/armrun-kvm" }
+phoenix-emu-ir = { path = "crates/phoenix-emu-ir" }
+phoenix-emu-decoder = { path = "crates/phoenix-emu-decoder" }
+phoenix-emu-jit = { path = "crates/phoenix-emu-jit" }
+phoenix-emu-loader = { path = "crates/phoenix-emu-loader" }
+phoenix-emu-sys = { path = "crates/phoenix-emu-sys" }
+phoenix-emu-thunks = { path = "crates/phoenix-emu-thunks" }
+phoenix-emu-kvm = { path = "crates/phoenix-emu-kvm" }
 
 [workspace]
 resolver = "2"
 members = [
-    "crates/armrun-ir",
-    "crates/armrun-decoder",
-    "crates/armrun-jit",
-    "crates/armrun-loader",
-    "crates/armrun-sys",
-    "crates/armrun-thunks",
-    "crates/armrun-kvm",
+    "crates/phoenix-emu-ir",
+    "crates/phoenix-emu-decoder",
+    "crates/phoenix-emu-jit",
+    "crates/phoenix-emu-loader",
+    "crates/phoenix-emu-sys",
+    "crates/phoenix-emu-thunks",
+    "crates/phoenix-emu-kvm",
 ]
 
 [workspace.package]
