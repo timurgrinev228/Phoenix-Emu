@@ -552,10 +552,18 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 return Some(IrOp::Csel { rd, rn, rm, cond });
             }
             // CSINC, CSINV, CSNEG.  With Rn=Rm=31 all of them are CSET
-            // (with the inverted condition); other forms have no IR variant.
+            // (with the inverted condition); other forms select a modified
+            // second operand.
             if rn == 31 && rm == 31 {
                 return Some(IrOp::Cset { rd, cond: invert_cond(cond) });
             }
+            let op = (word & 0x4000_0000) != 0; // bit 30
+            let kind = match (op, op2) {
+                (false, true) => 0, // CSINC: rm + 1
+                (true, false) => 1, // CSINV: ~rm
+                _ => 2,             // CSNEG: -rm
+            };
+            return Some(IrOp::CsInc { rd, rn, rm, cond, kind });
         }
         return Some(IrOp::Raw(word));
     }
@@ -1093,13 +1101,17 @@ mod tests {
         assert!(matches!(d(0x9a820020), IrOp::Csel { rd: 0, rn: 1, rm: 2, cond: Cond::Eq }));
         assert!(matches!(d(0x9a9f07e0), IrOp::Cset { rd: 0, cond: Cond::Ne }));
         assert!(matches!(d(0x9a9f17e0), IrOp::Cset { rd: 0, cond: Cond::Eq }));
-        // CSINV/CSNEG with non-ZR operands have no IrOp variant -> Raw.
-        assert!(matches!(d(0xda820020), IrOp::Raw(0xda820020)));
+        assert!(matches!(
+            d(0xda820020),
+            IrOp::CsInc { rd: 0, rn: 1, rm: 2, cond: Cond::Eq, kind: 1 }
+        ));
         // ADC/SBC have no IrOp variant -> Raw.
         assert!(matches!(d(0x9a020020), IrOp::Raw(0x9a020020)));
         assert!(matches!(d(0xda020020), IrOp::Raw(0xda020020)));
-        // General CSINC has no IrOp variant -> Raw.
-        assert!(matches!(d(0x9a820420), IrOp::Raw(0x9a820420)));
+        assert!(matches!(
+            d(0x9a820420),
+            IrOp::CsInc { rd: 0, rn: 1, rm: 2, cond: Cond::Eq, kind: 0 }
+        ));
     }
 
     #[test]
@@ -1169,6 +1181,15 @@ mod tests {
         assert!(matches!(
             d(0x721e_013f),
             IrOp::TestImm { rn: 9, imm: 4, wide: false }
+        ));
+    }
+
+    #[test]
+    fn csinc_is_decoded() {
+        // 0x1a9f0515 = csinc w21, w8, wzr, eq
+        assert!(matches!(
+            d(0x1a9f_0515),
+            IrOp::CsInc { rd: 21, rn: 8, rm: 31, cond: Cond::Eq, kind: 0 }
         ));
     }
 
