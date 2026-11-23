@@ -88,3 +88,79 @@ fn block_key_is_stable() {
     b.hash = [0u8; 32];
     assert_eq!(aot::block_key(&b), aot::block_key(&b));
 }
+
+#[test]
+fn fallthrough_matches_emitter() {
+    let b = block(vec![
+        IrOp::Adr { rd: 0, target: 0x2000 },
+        IrOp::Adr { rd: 1, target: 0x3000 },
+    ]);
+    let out = emit::emit_block(&b, CpuFeatures::detect()).unwrap();
+    assert_eq!(block_fallthrough(&b), 0x1008);
+    assert_eq!(block_fallthrough(&b), out.fallthrough_pc);
+}
+
+#[test]
+fn cache_compatibility_gates_pc_and_features() {
+    let b = block(vec![IrOp::Adr { rd: 0, target: 0x2000 }]);
+    let features = CpuFeatures::detect();
+    let mut c = aot::CachedBlock {
+        version: aot::FORMAT_VERSION,
+        key: aot::block_key(&b),
+        features: features.bits(),
+        pc_start: b.pc_start,
+        code: vec![0x90; 32],
+        pc_map: vec![],
+        patches: vec![],
+    };
+    assert!(cache_compatible(&c, &b, features));
+    c.pc_start += 4;
+    assert!(!cache_compatible(&c, &b, features), "same key, different PC must not reuse code");
+    c.pc_start = b.pc_start;
+    c.features ^= CpuFeatures::SSE2;
+    assert!(!cache_compatible(&c, &b, features), "feature mismatch must force recompile");
+    c.features = features.bits();
+    c.key[0] ^= 1;
+    assert!(!cache_compatible(&c, &b, features), "key mismatch must force recompile");
+}
+
+#[test]
+fn patch_slot_opcode_validation() {
+    let mut code = vec![0x90u8; 32];
+    code[9] = 0xE9;
+    assert!(patch_slot_is_branch(&code, 10, 0));
+    assert!(!patch_slot_is_branch(&code, 10, 1));
+    assert!(!patch_slot_is_branch(&code, 10, 2));
+    code[8] = 0x0F;
+    code[9] = 0x84;
+    assert!(patch_slot_is_branch(&code, 10, 1));
+    assert!(!patch_slot_is_branch(&code, 10, 2));
+    code[9] = 0x85;
+    assert!(patch_slot_is_branch(&code, 10, 2));
+    assert!(!patch_slot_is_branch(&code, 10, 3));
+    assert!(!patch_slot_is_branch(&code, 31, 0));
+    assert!(!patch_slot_is_branch(&code, 1, 1));
+}
+
+#[test]
+fn decode_exit_maps_all_reasons() {
+    use context::exit::{BLOCK_END, BRK, HLT, MISS, STOP, SVC, UNSUPPORTED};
+    let d = |reason, payload| decode_exit(context::ExitInfo { reason, payload });
+    assert_eq!(d(BLOCK_END, 0x2000), ExitReason::BlockEnd(0x2000));
+    assert_eq!(d(SVC | (7u64 << 32), 0), ExitReason::Svc { imm: 7, ret: 0 });
+    assert_eq!(d(BRK | (0x1234u64 << 32), 0x1234), ExitReason::Brk(0x1234));
+    assert_eq!(d(HLT | (0x5678u64 << 32), 0x5678), ExitReason::Hlt(0x5678));
+    assert_eq!(d(UNSUPPORTED, 0xDEAD_BEEF), ExitReason::Unsupported(0xDEAD_BEEF));
+    assert_eq!(d(MISS, 0x3000), ExitReason::Miss(0x3000));
+    assert_eq!(d(STOP, 0), ExitReason::Stop);
+    assert_eq!(d(0xFFFF_FFFF_FFFF_FFFF, 0), ExitReason::Stop);
+}
+
+#[test]
+fn cpu_features_bits_roundtrip() {
+    let f = CpuFeatures::from_bits(CpuFeatures::SSE2 | CpuFeatures::FMA);
+    assert_eq!(f.bits(), CpuFeatures::SSE2 | CpuFeatures::FMA);
+    assert!(f.has(CpuFeatures::SSE2));
+    assert!(!f.has(CpuFeatures::AVX2));
+    assert!(!CpuFeatures::from_bits(0).has(CpuFeatures::SSE2));
+}
