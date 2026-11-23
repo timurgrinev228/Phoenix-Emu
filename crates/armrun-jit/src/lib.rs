@@ -211,6 +211,17 @@ fn patch_slot_is_branch(code: &[u8], disp_off: usize, kind: u8) -> bool {
     }
 }
 
+/// Build a chain trampoline: undo the callee-saved pushes made by the source
+/// block's prologue, then jump to the target block's entry. Without the pops a
+/// chain of blocks would push a fresh 48-byte frame on every jump.
+fn chain_trampoline(entry: usize) -> Result<Arc<cache::CodeBuffer>, JitError> {
+    // pop r15, r14, r13, r12, rbp, rbx; mov rax, imm64; jmp rax
+    let mut code = vec![0x41, 0x5f, 0x41, 0x5e, 0x41, 0x5d, 0x41, 0x5c, 0x5d, 0x5b, 0x48, 0xb8];
+    code.extend_from_slice(&(entry as u64).to_le_bytes());
+    code.extend_from_slice(&[0xff, 0xe0]);
+    Ok(Arc::new(cache::CodeBuffer::new(&code)?))
+}
+
 /// The JIT engine. `&mut self` serializes code patching and block-linking.
 pub struct Jit {
     context: Box<JitContext>,
@@ -220,6 +231,9 @@ pub struct Jit {
     /// Needed to re-point them when a target is recompiled; otherwise they
     /// would branch into an unmapped code buffer.
     chained: HashSet<(GuestVaddr, u32, GuestVaddr)>,
+    /// Trampolines that unwind the callee-saved frame before entering a
+    /// chained block. Kept alive as long as any branch slot points at them.
+    trampolines: Vec<Arc<cache::CodeBuffer>>,
     features: CpuFeatures,
     cache_enabled: bool,
 }
@@ -238,6 +252,7 @@ impl Jit {
             registry,
             blocks: HashMap::new(),
             chained: HashSet::new(),
+            trampolines: Vec::new(),
             features: CpuFeatures::detect(),
             cache_enabled: true,
         }
@@ -314,26 +329,33 @@ impl Jit {
             pc_start: block.pc_start,
         });
         self.blocks.insert(block.pc_start, compiled.clone());
-        self.relink_chains(block.pc_start, compiled.entry_addr());
+        self.relink_chains(block.pc_start, compiled.entry_addr())?;
         Ok(compiled)
     }
 
     /// Recompiling a PC frees its old mapping. Any slot chained to that PC
     /// must be redirected to the new entry; chains *from* that PC died with
     /// the old buffer and are forgotten.
-    fn relink_chains(&mut self, target_pc: GuestVaddr, entry: usize) {
+    fn relink_chains(&mut self, target_pc: GuestVaddr, entry: usize) -> Result<(), JitError> {
         let stale: Vec<(GuestVaddr, u32)> = self.chained.iter()
             .filter(|(from, _, tgt)| *tgt == target_pc && *from != target_pc)
             .map(|(from, off, _)| (*from, *off))
             .collect();
         self.chained.retain(|(from, _, _)| *from != target_pc);
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let tramp = chain_trampoline(entry)?;
+        let addr = tramp.addr();
         for (from, off) in stale {
             if let Some(b) = self.blocks.get(&from) {
                 // Best effort: a failed mprotect leaves an already-broken
                 // process; do not turn a successful compile into an error.
-                let _ = b.buffer.patch_rel32(off as usize, entry);
+                let _ = b.buffer.patch_rel32(off as usize, addr);
             }
         }
+        self.trampolines.push(tramp);
+        Ok(())
     }
 
     pub fn lookup(&self, guest_pc: GuestVaddr) -> Option<&CompiledBlock> {
@@ -345,6 +367,8 @@ impl Jit {
     pub fn chain_blocks(&mut self, from_pc: GuestVaddr, to_pc: GuestVaddr) -> Result<usize, JitError> {
         let target = self.blocks.get(&to_pc).ok_or(JitError::UnknownBlock(to_pc))?;
         let entry = target.entry_addr();
+        let tramp = chain_trampoline(entry)?;
+        let tramp_addr = tramp.addr();
         let from = self.blocks.get(&from_pc).ok_or(JitError::UnknownBlock(from_pc))?;
         let from_buf = Arc::clone(&from.buffer);
         let slots: Vec<u32> = {
@@ -361,9 +385,12 @@ impl Jit {
         };
         let mut patched = 0;
         for off in slots {
-            from_buf.patch_rel32(off as usize, entry)?;
+            from_buf.patch_rel32(off as usize, tramp_addr)?;
             self.chained.insert((from_pc, off, to_pc));
             patched += 1;
+        }
+        if patched != 0 {
+            self.trampolines.push(tramp);
         }
         Ok(patched)
     }
