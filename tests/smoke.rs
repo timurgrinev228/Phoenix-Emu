@@ -1,6 +1,25 @@
 //! End-to-end check: a real AArch64 ELF must run through the JIT.
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn temp_dir(tag: &str) -> std::path::PathBuf {
+    let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("armrun-cli-{tag}-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn echo_args_script(dir: &std::path::Path) -> std::path::PathBuf {
+    let path = dir.join("echo_args.sh");
+    std::fs::write(&path, "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
 
 fn minimal_exit_elf() -> Vec<u8> {
     let base = 0x400000u64;
@@ -59,4 +78,60 @@ fn guest_exit_status_reaches_the_host() {
 
     assert_eq!(status.code(), Some(42), "guest exit(42) must reach the host");
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn separator_preserves_guest_flags() {
+    let dir = temp_dir("separator");
+    let script = echo_args_script(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_armrun"))
+        .args(["--quiet", script.to_str().unwrap(), "--", "--trace", "value"])
+        .output()
+        .expect("run armrun");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "--trace\nvalue\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn native_fallback_keeps_flags_after_target() {
+    let dir = temp_dir("flags");
+    let script = echo_args_script(&dir);
+    let out = Command::new(env!("CARGO_BIN_EXE_armrun"))
+        .args(["--quiet", script.to_str().unwrap(), "--no-sandbox", "x"])
+        .output()
+        .expect("run armrun");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "--no-sandbox\nx\n");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn quiet_toggles_trace() {
+    let dir = temp_dir("quiet");
+    let script = echo_args_script(&dir);
+    let quiet = Command::new(env!("CARGO_BIN_EXE_armrun"))
+        .args(["--quiet", script.to_str().unwrap()])
+        .output()
+        .expect("run armrun");
+    assert!(quiet.status.success());
+    assert!(!String::from_utf8_lossy(&quiet.stderr).contains("[trace]"));
+
+    let loud = Command::new(env!("CARGO_BIN_EXE_armrun"))
+        .args(["--quiet", "--trace", script.to_str().unwrap()])
+        .output()
+        .expect("run armrun");
+    assert!(loud.status.success());
+    assert!(String::from_utf8_lossy(&loud.stderr).contains("[trace]"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn unknown_option_before_target_is_rejected() {
+    let out = Command::new(env!("CARGO_BIN_EXE_armrun"))
+        .args(["--bogus", "/bin/true"])
+        .output()
+        .expect("run armrun");
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("unknown option: --bogus"));
 }
