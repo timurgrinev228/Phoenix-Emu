@@ -190,7 +190,9 @@ pub extern "C" fn fault_handler(
     let mut mapped = PcMapEntry::default();
     let lookup = unsafe { (cb.lookup_pc)(host_pc, &mut mapped) };
     if lookup != 0 {
-        // Fault outside JIT code: this is a host bug, not a guest signal.
+        // Only a fault whose host RIP is inside a registered generated-code
+        // range can be a guest signal. Everything else is a host bug and must
+        // crash honestly instead of reaching a guest handler.
         state::log_str("armrun-sys: host fault outside JIT code\n");
         restore_default_and_reraise(signo);
         return;
