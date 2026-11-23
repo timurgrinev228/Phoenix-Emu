@@ -16,14 +16,17 @@ library thunking.
   lazy NZCV and a versioned on-disk AOT cache (`blake3` + `rkyv`).
 - **Native API thunking.** `armrun-thunks` bridges AAPCS64 to the SysV AMD64 ABI
   for Vulkan, EGL, GL, Wayland, X11 and PipeWire, including reverse callbacks,
-  so graphics and audio run on the host's own drivers.
+  the ABI bridges are still under development; thunk calls currently warn and
+  return through the guest LR rather than executing host graphics/audio code.
 - **Type-2 AppImage support.** AArch64 AppImages are extracted with `backhand`
-  (pure-Rust xz/zstd) into `~/.cache/armrun/appimage/` — no FUSE and no
+  (pure-Rust xz/zstd) into `~/.cache/phoenix-emu/appimage/` — no FUSE and no
   `squashfuse` binary needed.
 - **Native-looking guest environment.** AArch64 `uname`, virtual `/proc`,
   realistic `AT_HWCAP`, guest `argv[0]`, and host filesystem passthrough.
 - **IFUNC support.** `R_AARCH64_IRELATIVE` resolvers are executed as guest code
   through the JIT before `_start`, and their result is written back into the GOT.
+  This mechanism is implemented, but complete dynamically linked startup is
+  still blocked by glibc relocation edge cases (see Current status).
 
 ## Prerequisites
 
