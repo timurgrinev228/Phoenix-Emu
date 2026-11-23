@@ -239,6 +239,16 @@ pub fn classify_virgl(opcode: u32) -> VirglFamily {
 // 3. Vulkan device + DMA-BUF import (ash, pure Rust)
 // ===========================================================================
 
+/// A genuine udmabuf must be imported as `DMA_BUF_EXT`; a plain memfd fallback
+/// is imported as `OPAQUE_FD` through `VK_KHR_external_memory_fd`.
+fn dmabuf_handle_type(buf: &DmaBuf) -> vk::ExternalMemoryHandleTypeFlags {
+    if buf.is_udmabuf() {
+        vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT
+    } else {
+        vk::ExternalMemoryHandleTypeFlags::OPAQUE_FD
+    }
+}
+
 /// Vulkan-backed GPU context used by the host backend.
 pub struct VulkanGpu {
     _entry: ash::Entry,
@@ -294,6 +304,8 @@ impl VulkanGpu {
             .queue_family_index(queue_family)
             .queue_priorities(&priorities);
         let extensions = [
+            // VK_KHR_external_memory_fd depends on VK_KHR_external_memory.
+            ash::khr::external_memory::NAME.as_ptr(),
             external_memory_fd::NAME.as_ptr(),
             ash::ext::external_memory_dma_buf::NAME.as_ptr(),
         ];
@@ -322,7 +334,7 @@ impl VulkanGpu {
     pub fn import_dmabuf(&self, buf: &DmaBuf) -> Result<vk::DeviceMemory> {
         let dup = buf.try_clone_fd()?;
         let mut import = vk::ImportMemoryFdInfoKHR::default()
-            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .handle_type(dmabuf_handle_type(buf))
             .fd(dup.as_raw_fd());
         let alloc = vk::MemoryAllocateInfo::default()
             .allocation_size(buf.len() as u64)
@@ -343,7 +355,7 @@ impl VulkanGpu {
         let mut props = vk::MemoryFdPropertiesKHR::default();
         unsafe {
             self.ext_mem_fd.get_memory_fd_properties(
-                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                dmabuf_handle_type(buf),
                 buf.fd().as_raw_fd(),
                 &mut props,
             )
