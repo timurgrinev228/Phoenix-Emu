@@ -1,2 +1,69 @@
-# Linux-native-arm64-to-x86-translator
-Linux native arm64 to x86 translator. (JIT+AOT)
+# armrun
+
+A user-mode AArch64 runtime for x86-64 Linux, written entirely in Rust. It
+translates 64-bit ARM guest code to x86-64 ahead of time or on demand and runs
+the result in the host process. The input is either an `aarch64` ELF executable
+or a type-2 AppImage.
+
+This is an early implementation. It builds, its unit tests pass, and the
+individual subsystems are covered, but it is not yet a complete drop-in
+replacement for a native ARM environment. The remaining gaps are listed below.
+
+## What is in the tree
+
+| Crate | Purpose |
+| --- | --- |
+| `armrun-ir` | Shared guest state (`CpuState`) and instruction IR (`IrOp`). No dependencies, fixed layout so the emitter can address spilled registers through `GS`. |
+| `armrun-decoder` | Hand-written decoder for 32-bit AArch64 encodings: integer, branches, memory, atomics, system registers, barriers and a NEON subset. Unknown words degrade to `IrOp::Raw`. |
+| `armrun-jit` | x86-64 emitter built on `iced-x86` with the `code_asm` feature. W^X code pages, lazy NZCV, software return stack, direct block chaining, and a versioned AOT cache backed by `blake3` and `rkyv`. |
+| `armrun-loader` | ELF64 loader for `EM_AARCH64`, initial stack and auxv, TLS, cgroups v2 limits, and type-2 AppImage extraction through `backhand`. |
+| `armrun-sys` | AArch64-to-x86-64 syscall dispatch, structure layout translation, signal delivery into guest handlers, exec interception and a KVM ioctl bridge. |
+| `armrun-thunks` | ABI bridges between AAPCS64 and the host SysV AMD64 ABI for Vulkan, EGL, GL, Wayland, X11 and PipeWire, including reverse callbacks. |
+| `armrun-kvm` | Raw `/dev/kvm` access, shared-memory vCPU setup, nested KVM forwarding and the virtio-gpu / Venus host-side skeleton. |
+
+The root package ties these together: it loads the image, installs the signal
+callbacks, points `GS` at the guest state, then compiles and executes blocks as
+they are requested by the guest PC.
+
+## Building
+
+Rust 1.100 or newer is required. All dependencies are Rust crates; no C
+toolchain, Capstone, dynarmic or LLVM is needed.
+
+```sh
+cargo build --release
+cargo test --workspace
+```
+
+## Running
+
+```sh
+./target/release/armrun [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
+```
+
+`--cores` applies CPU affinity and `cpuset.cpus` where cgroups v2 is available.
+`--ram` writes `memory.max`. When cgroups are not delegated, affinity still
+applies and the resource limits are skipped with a warning.
+
+For an AppImage the payload is extracted into `~/.cache/armrun/appimage/` and
+the guest executable is located from `AppRun` or `usr/bin`; no FUSE mount or
+`squashfuse` binary is used.
+
+## Current limitations
+
+- The default `Raw` and NEON fallback handlers in the JIT are placeholders.
+  An embedder must provide real interpreters through `set_raw_handler` and
+  `set_neon_handler` for full instruction coverage.
+- Full Venus command translation is not implemented. The virtio-gpu backend
+  covers the DMA-BUF import and presentation path and classifies command
+  families, but most opcodes remain TODO.
+- Graphics and audio thunks rely on the host's own libraries being present at
+  runtime; they are resolved with `dlopen` and are not linked at build time.
+- AArch64 `KVM_CREATE_VM` is explicitly unsupported because KVM needs a matching
+  host architecture. x86 KVM requests are passed through.
+- Dynamic interpreters (`PT_INTERP`), IFUNC and TLS descriptor relocations are
+  not implemented in the ELF loader.
+
+## License
+
+GPL-2.0-or-later. See `LICENSE` and `NOTICE` if present in the repository.
