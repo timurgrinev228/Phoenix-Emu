@@ -359,6 +359,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                         // SXTX on a 64-bit operand is the identity; only SXTW
                         // needs an actual sign extension of the 32-bit value.
                         signed: option == 0b110,
+                        narrow,
                         amount: imm3,
                         sub,
                     });
@@ -1060,7 +1061,7 @@ mod tests {
         // add x2, x2, w1, sxtw #3
         assert!(matches!(
             d(0x8b21cc42),
-            IrOp::AddExt { rd: 2, rn: 2, rm: 1, signed: true, amount: 3, sub: false }
+            IrOp::AddExt { rd: 2, rn: 2, rm: 1, signed: true, narrow: true, amount: 3, sub: false }
         ));
     }
 
