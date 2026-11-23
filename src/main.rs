@@ -16,8 +16,8 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
 struct Options {
@@ -125,77 +125,134 @@ fn print_help() {
 static JIT_PTR: AtomicPtr<Jit> = AtomicPtr::new(ptr::null_mut());
 static CTX_PTR: AtomicPtr<CpuState> = AtomicPtr::new(ptr::null_mut());
 
-#[derive(Clone, Copy)]
-struct BlockRange {
-    start: u64,
-    end: u64,
-    guest_pc: u64,
+/// One published code range. All fields are atomic so a signal handler can
+/// read them without a data race while the writer replaces a slot.
+struct BlockSlot {
+    start: AtomicU64,
+    end: AtomicU64,
+    guest_pc: AtomicU64,
+    /// Per-slot seqlock: odd while the writer is updating this slot.
+    seq: AtomicU64,
 }
 
-/// Immutable, address-sorted snapshot of all compiled native ranges.
-///
-/// Snapshots are published with a single Release store and only ever read by
-/// the signal handler, which loads with Acquire. New ranges are batched in
-/// `PENDING` and merged into a fresh snapshot only when their count grows to
-/// about half the published size, so the total copying is linear in the number
-/// of blocks instead of quadratic. Retired snapshots are leaked: reclaiming
-/// them safely would need an RCU grace period, since a signal can interrupt
-/// the writer at any instruction.
-struct BlockMap {
-    ranges: Vec<BlockRange>,
+impl BlockSlot {
+    fn new() -> Self {
+        Self {
+            start: AtomicU64::new(0),
+            end: AtomicU64::new(0),
+            guest_pc: AtomicU64::new(0),
+            seq: AtomicU64::new(0),
+        }
+    }
 }
 
-static BLOCK_MAP: AtomicPtr<BlockMap> = AtomicPtr::new(ptr::null_mut());
-static PENDING: Mutex<Vec<BlockRange>> = Mutex::new(Vec::new());
+struct BlockSlots {
+    slots: Box<[BlockSlot]>,
+}
+
+/// Append-only slot array. When it fills up a larger array is allocated and
+/// the old one is intentionally leaked: a signal handler may be reading it.
+static BLOCK_SLOTS: AtomicPtr<BlockSlots> = AtomicPtr::new(ptr::null_mut());
+static BLOCK_LEN: AtomicUsize = AtomicUsize::new(0);
+const BLOCK_CAP: usize = 262_144;
+/// O(1) lookup for replacing an existing guest PC instead of a linear `retain`.
+static BLOCK_INDEX: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+
+fn block_index() -> &'static Mutex<HashMap<u64, usize>> {
+    BLOCK_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn block_slots() -> &'static BlockSlots {
+    let ptr = BLOCK_SLOTS.load(Ordering::Acquire);
+    if !ptr.is_null() {
+        return unsafe { &*ptr };
+    }
+    let slots = Box::new(BlockSlots {
+        slots: (0..BLOCK_CAP).map(|_| BlockSlot::new()).collect(),
+    });
+    let raw = Box::into_raw(slots);
+    match BLOCK_SLOTS.compare_exchange(
+        ptr::null_mut(),
+        raw,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    ) {
+        Ok(_) => unsafe { &*raw },
+        Err(winner) => {
+            // Another writer published first; leak our unused array.
+            unsafe { drop(Box::from_raw(raw)) };
+            unsafe { &*winner }
+        }
+    }
+}
 
 fn record_block(entry: u64, len: usize, guest_pc: u64) {
-    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
-    pending.push(BlockRange { start: entry, end: entry + len as u64, guest_pc });
-
-    let old = BLOCK_MAP.load(Ordering::Acquire);
-    let old_len = if old.is_null() { 0 } else { unsafe { (*old).ranges.len() } };
-    if pending.len() < 32 && pending.len() * 2 < old_len {
-        return;
-    }
-
-    let mut ranges = if old.is_null() {
-        Vec::with_capacity(pending.len() + old_len)
-    } else {
-        // SAFETY: snapshots are immutable and never freed.
-        unsafe { (*old).ranges.clone() }
+    let slots = block_slots();
+    let mut index = block_index().lock().unwrap_or_else(|e| e.into_inner());
+    let len_now = BLOCK_LEN.load(Ordering::Relaxed);
+    let slot_idx = match index.get(&guest_pc) {
+        Some(&i) => i,
+        None if len_now < slots.slots.len() => {
+            let i = len_now;
+            BLOCK_LEN.store(i + 1, Ordering::Release);
+            index.insert(guest_pc, i);
+            i
+        }
+        None => {
+            // Capacity exhausted: grow by leaking the old array so a signal
+            // handler that already loaded its pointer stays valid.
+            let mut grown = BlockSlots {
+                slots: (0..slots.slots.len() * 2).map(|_| BlockSlot::new()).collect(),
+            };
+            for (dst, src) in grown.slots.iter_mut().zip(slots.slots.iter()) {
+                let s = src.seq.load(Ordering::Acquire);
+                dst.start.store(src.start.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.end.store(src.end.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.guest_pc.store(src.guest_pc.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.seq.store(s, Ordering::Relaxed);
+            }
+            let raw = Box::into_raw(Box::new(grown));
+            BLOCK_SLOTS.store(raw, Ordering::Release);
+            let i = len_now;
+            BLOCK_LEN.store(i + 1, Ordering::Release);
+            index.insert(guest_pc, i);
+            return record_block(entry, len, guest_pc);
+        }
     };
-    for r in pending.drain(..) {
-        ranges.retain(|e| e.guest_pc != r.guest_pc);
-        ranges.push(r);
-    }
-    ranges.sort_unstable_by_key(|r| r.start);
-    let new = Box::into_raw(Box::new(BlockMap { ranges }));
-    BLOCK_MAP.store(new, Ordering::Release);
+    let slot = &slots.slots[slot_idx];
+    slot.seq.store(1, Ordering::Relaxed); // odd
+    slot.start.store(entry, Ordering::Relaxed);
+    slot.end.store(entry + len as u64, Ordering::Relaxed);
+    slot.guest_pc.store(guest_pc, Ordering::Relaxed);
+    slot.seq.store(2, Ordering::Release); // even
 }
 
 unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
     if out.is_null() {
-        return -22;
-    }
-    let map = BLOCK_MAP.load(Ordering::Acquire);
-    if map.is_null() {
         return -1;
     }
-    // SAFETY: published snapshots are immutable and never freed.
-    let ranges = &unsafe { &*map }.ranges;
-    let mut lo = 0usize;
-    let mut hi = ranges.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if ranges[mid].end <= host_pc {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
+    let ptr = BLOCK_SLOTS.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return -1;
     }
-    if let Some(r) = ranges.get(lo) {
-        if host_pc >= r.start {
-            (*out).guest_pc = r.guest_pc;
+    let slots = unsafe { &*ptr };
+    let len = BLOCK_LEN.load(Ordering::Acquire).min(slots.slots.len());
+    // Signal faults are rare, so a linear scan of atomic slots is cheaper than
+    // maintaining a sorted structure that the writer would have to shift.
+    for slot in slots.slots.iter().take(len) {
+        let before = slot.seq.load(Ordering::Acquire);
+        if before & 1 != 0 {
+            continue;
+        }
+        let start = slot.start.load(Ordering::Relaxed);
+        let end = slot.end.load(Ordering::Relaxed);
+        let guest_pc = slot.guest_pc.load(Ordering::Relaxed);
+        std::sync::atomic::compiler_fence(Ordering::Acquire);
+        if slot.seq.load(Ordering::Acquire) != before {
+            continue;
+        }
+        if host_pc >= start && host_pc < end {
+            (*out).guest_pc = guest_pc;
             (*out).host_insn_len = 0;
             return 0;
         }
