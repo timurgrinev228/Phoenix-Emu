@@ -282,6 +282,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         Ok(s) => s,
         Err(_) => return -(EINVAL as i64),
     };
+    if cstr.to_bytes() == b"/dev/kvm" && state::guest_arch() == GuestArch::AArch64 {
+        state::log_str("armrun-sys: guest /dev/kvm is emulated in user space\n");
+        return kvm::KVM_DEV_FD as i64;
+    }
     if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
             let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
@@ -318,6 +322,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
 }
 
 unsafe fn unsafe_close(fd: i32) -> i64 {
+    if fd >= 0x7000_0000 {
+        // Virtual /dev/kvm, VM, vCPU and procfs descriptors: no host fd.
+        return 0;
+    }
     virtual_files()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
