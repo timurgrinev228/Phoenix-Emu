@@ -821,6 +821,18 @@ fn main() {
     }
 
     trace!("guest: {} {:?}", target.display(), opts.args);
+    // AArch64 dynamic loaders need to find guest libraries, not host x86-64
+    // ones. The cross sysroot installed on this machine is a useful fallback.
+    if Path::new("/usr/aarch64-linux-gnu/lib").is_dir() {
+        let extra = "/usr/aarch64-linux-gnu/lib";
+        let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
+        let merged = if current.is_empty() {
+            extra.to_string()
+        } else {
+            format!("{extra}:{current}")
+        };
+        std::env::set_var("LD_LIBRARY_PATH", merged);
+    }
     // Do not leak emulator-internal markers or the host's native-architecture
     // toolchain hints into the guest environment.
     let envp: Vec<String> = std::env::vars()
@@ -841,9 +853,23 @@ fn main() {
     };
 
     if let Some(interp) = &image.interpreter {
-        eprintln!(
-            "armrun: guest requests dynamic loader {interp}; PT_INTERP translation is not implemented"
-        );
+        let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
+        let candidate = appdir
+            .as_ref()
+            .map(|dir| dir.join(interp.trim_start_matches('/')));
+        let found = candidate.as_ref().map_or(false, |p| p.is_file());
+        if found {
+            eprintln!(
+                "armrun: guest loader {} exists at {}, but PT_INTERP startup is not implemented",
+                interp,
+                candidate.unwrap().display()
+            );
+        } else {
+            eprintln!(
+                "armrun: guest requests dynamic loader {interp}; no AArch64 loader is present in the AppDir (checked {:?})",
+                candidate.map(|p| p.display().to_string()).unwrap_or_default()
+            );
+        }
         trace!("PT_INTERP {interp} is not translated; dynamic guests will fail at their first PLT call");
     }
     let state = Box::new(image.cpu_state());
