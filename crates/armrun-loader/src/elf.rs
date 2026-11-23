@@ -4,7 +4,7 @@ use crate::cgroup::{apply_resource_limits, CgroupGuard};
 use crate::Mapping;
 use armrun_ir::{CpuState, GuestVaddr};
 use goblin::elf::Elf;
-use rustix::mm::{mprotect, MprotectFlags, ProtFlags};
+use rustix::mm::{mprotect, MapFlags, MprotectFlags, ProtFlags};
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
@@ -79,6 +79,11 @@ fn rd_u16(b: &[u8], off: usize) -> Result<u16, LoadError> {
     Ok(u16::from_le_bytes([s[0], s[1]]))
 }
 
+fn rd_u32(b: &[u8], off: usize) -> Result<u32, LoadError> {
+    let s = b.get(off..off + 4).ok_or(LoadError::Overflow)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
 fn rd_u64(b: &[u8], off: usize) -> Result<u64, LoadError> {
     let s = b.get(off..off + 8).ok_or(LoadError::Overflow)?;
     Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
@@ -99,6 +104,12 @@ pub fn parse_elf_header(bytes: &[u8]) -> Result<ElfHeaderInfo, LoadError> {
     }
     if data != 1 {
         return Err(LoadError::Unsupported(format!("only little-endian ELF is supported (data {data})")));
+    }
+    if bytes[6] != 1 {
+        return Err(LoadError::Unsupported(format!("unsupported ELF ident version {}", bytes[6])));
+    }
+    if rd_u32(bytes, 20)? != 1 {
+        return Err(LoadError::Unsupported("unsupported ELF header version".into()));
     }
     let info = ElfHeaderInfo {
         class,
@@ -144,8 +155,9 @@ pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
                 .e_shoff
                 .checked_add(u64::from(i) * u64::from(h.e_shentsize))
                 .ok_or(LoadError::Overflow)?;
+            let at = usize::try_from(off).map_err(|_| LoadError::Overflow)?;
             let sh = bytes
-                .get(off as usize..off as usize + 64)
+                .get(at..at.checked_add(64).ok_or(LoadError::Overflow)?)
                 .ok_or_else(|| LoadError::Parse("section header out of bounds".into()))?;
             let sh_offset = u64::from_le_bytes(sh[24..32].try_into().unwrap());
             let sh_size = u64::from_le_bytes(sh[32..40].try_into().unwrap());
@@ -165,8 +177,9 @@ pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
                 .e_phoff
                 .checked_add(u64::from(i) * u64::from(h.e_phentsize))
                 .ok_or(LoadError::Overflow)?;
+            let at = usize::try_from(off).map_err(|_| LoadError::Overflow)?;
             let ph = bytes
-                .get(off as usize..off as usize + 56)
+                .get(at..at.checked_add(56).ok_or(LoadError::Overflow)?)
                 .ok_or_else(|| LoadError::Parse("program header out of bounds".into()))?;
             let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
             let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
@@ -183,8 +196,12 @@ pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
     // SquashFS superblock and only fall back to the largest bound if none
     // matches.
     for &offset in &candidates {
-        let at = offset as usize;
-        if bytes.get(at..at + 4) == Some(crate::appimage::SQUASHFS_MAGIC.as_slice()) {
+        let at = usize::try_from(offset).map_err(|_| LoadError::Overflow)?;
+        if bytes
+            .get(at..)
+            .and_then(|tail| tail.get(..4))
+            .map_or(false, |magic| magic == crate::appimage::SQUASHFS_MAGIC.as_slice())
+        {
             return Ok(offset);
         }
     }
@@ -283,6 +300,46 @@ fn align_up(v: u64, a: u64) -> u64 {
     (v + a - 1) & !(a - 1)
 }
 
+fn align_up_checked(v: u64, a: u64) -> Result<u64, LoadError> {
+    v.checked_add(a - 1)
+        .map(|x| x & !(a - 1))
+        .ok_or(LoadError::Overflow)
+}
+
+/// Map the whole image span as one RW anonymous mapping.
+///
+/// `fixed` uses `MAP_FIXED_NOREPLACE`: a fixed ET_EXEC image must never silently
+/// overwrite an unrelated host mapping.
+fn map_image(len: usize, fixed: Option<usize>) -> Result<Mapping, LoadError> {
+    let flags = MapFlags::PRIVATE
+        | match fixed {
+            Some(_) => MapFlags::FIXED_NOREPLACE,
+            None => MapFlags::empty(),
+        };
+    let ptr = unsafe {
+        rustix::mm::mmap_anonymous(
+            fixed.map_or(std::ptr::null_mut(), |a| a as *mut c_void),
+            len,
+            ProtFlags::READ | ProtFlags::WRITE,
+            flags,
+        )
+    }
+    .map_err(|e| LoadError::Io(e.into()))?;
+    Ok(Mapping { base: ptr as usize, len })
+}
+
+/// Is `[addr, addr + size)` inside a loaded PT_LOAD segment?
+fn valid_reloc_target(elf: &Elf, bias: u64, addr: u64, size: u64) -> bool {
+    elf.program_headers.iter().any(|p| {
+        p.p_type == PT_LOAD
+            && p.p_flags & PF_W != 0
+            && p.p_memsz >= size
+            && p.p_vaddr
+                .checked_add(bias)
+                .map_or(false, |start| addr >= start && addr - start <= p.p_memsz - size)
+    })
+}
+
 /// Fallible implementation behind [`crate::load_elf`].
 pub fn try_load_elf(
     path: impl AsRef<Path>,
@@ -320,52 +377,66 @@ pub fn try_load_elf(
         return Err(LoadError::Parse("no PT_LOAD segments".into()));
     }
 
-    let min_vaddr = loads.iter().map(|p| align_down(p.p_vaddr, pagesz)).min().unwrap();
-    let max_vaddr = loads
-        .iter()
-        .map(|p| align_up(p.p_vaddr + p.p_memsz, pagesz))
-        .max()
-        .unwrap();
-
-    // For ET_DYN reserve one contiguous PROT_NONE region first, so MAP_FIXED
-    // can never clobber an unrelated host mapping.
-    let load_bias = if kind == ImageKind::Dyn {
-        let span = (max_vaddr - min_vaddr) as usize;
-        if span == 0 {
-            return Err(LoadError::Parse("empty ET_DYN address span".into()));
+    // Validate everything before creating mappings. In particular, the copy
+    // below is page-granular, so file and virtual offsets must be congruent.
+    for p in &loads {
+        if p.p_filesz > p.p_memsz {
+            return Err(LoadError::Parse("PT_LOAD p_filesz > p_memsz".into()));
         }
-        let reservation = Mapping::new(span, ProtFlags::empty(), None)?;
-        let bias = (reservation.base as u64)
+        let file_off = usize::try_from(p.p_offset).map_err(|_| LoadError::Overflow)?;
+        let filesz = usize::try_from(p.p_filesz).map_err(|_| LoadError::Overflow)?;
+        if file_off.checked_add(filesz).map_or(true, |x| x > bytes.len()) {
+            return Err(LoadError::Parse("PT_LOAD file range out of bounds".into()));
+        }
+        if p.p_align > 1
+            && (!p.p_align.is_power_of_two() || p.p_vaddr % p.p_align != p.p_offset % p.p_align)
+        {
+            return Err(LoadError::Parse("PT_LOAD p_vaddr/p_offset alignment mismatch".into()));
+        }
+        if p.p_vaddr % pagesz != p.p_offset % pagesz {
+            return Err(LoadError::Parse("PT_LOAD not page-congruent".into()));
+        }
+    }
+
+    let min_vaddr = loads.iter().map(|p| align_down(p.p_vaddr, pagesz)).min().unwrap();
+    let mut max_vaddr = 0u64;
+    for p in &loads {
+        let end = p.p_vaddr.checked_add(p.p_memsz).ok_or(LoadError::Overflow)?;
+        max_vaddr = max_vaddr.max(align_up_checked(end, pagesz)?);
+    }
+    let span = max_vaddr.checked_sub(min_vaddr).ok_or(LoadError::Overflow)?;
+    let span_usize = usize::try_from(span).map_err(|_| LoadError::Overflow)?;
+    if span_usize == 0 {
+        return Err(LoadError::Parse("empty load span".into()));
+    }
+
+    // One mapping for the whole image: overlapping PT_LOAD pages are no longer
+    // clobbered by a second MAP_FIXED, and ET_EXEC uses MAP_FIXED_NOREPLACE so
+    // an unrelated host mapping can never be overwritten.
+    let (image, load_bias) = if kind == ImageKind::Exec {
+        let fixed = usize::try_from(min_vaddr).map_err(|_| LoadError::Overflow)?;
+        (map_image(span_usize, Some(fixed))?, 0u64)
+    } else {
+        let map = map_image(span_usize, None)?;
+        let bias = (map.base as u64)
             .checked_sub(min_vaddr)
             .ok_or(LoadError::Overflow)?;
-        mappings.push(reservation);
-        bias
-    } else {
-        0u64
+        (map, bias)
     };
+    let image_base = image.base;
+    mappings.push(image);
 
     for p in &loads {
-        let start = align_down(p.p_vaddr + load_bias, pagesz);
-        let end = align_up(p.p_vaddr + load_bias + p.p_memsz, pagesz);
-        let len = (end - start) as usize;
-        let map = Mapping::new(len, ProtFlags::READ | ProtFlags::WRITE, Some(start as usize))?;
-        mappings.push(map);
-
-        let dst = (start + (p.p_vaddr + load_bias - start)) as *mut u8;
         let filesz = p.p_filesz as usize;
         let memsz = p.p_memsz as usize;
         let file_off = p.p_offset as usize;
-        if file_off
-            .checked_add(filesz)
-            .map_or(true, |x| x > bytes.len())
-        {
-            return Err(LoadError::Parse("PT_LOAD file range out of bounds".into()));
+        let dst_off = usize::try_from(p.p_vaddr - min_vaddr).map_err(|_| LoadError::Overflow)?;
+        if dst_off.checked_add(memsz).map_or(true, |x| x > span_usize) {
+            return Err(LoadError::Parse("PT_LOAD outside image span".into()));
         }
-        if filesz > memsz {
-            return Err(LoadError::Parse("PT_LOAD p_filesz > p_memsz".into()));
-        }
-        // SAFETY: `dst` points into a freshly allocated anonymous mapping of
-        // at least `memsz` bytes; source bytes come from the immutable file.
+        // SAFETY: `image_base + dst_off` lies inside the freshly allocated
+        // anonymous image mapping; source bytes come from the immutable file.
+        let dst = image_base.checked_add(dst_off).ok_or(LoadError::Overflow)? as *mut u8;
         unsafe {
             std::ptr::copy_nonoverlapping(bytes.as_ptr().add(file_off), dst, filesz);
             if memsz > filesz {
@@ -374,12 +445,18 @@ pub fn try_load_elf(
         }
     }
 
-    // Apply dynamic relocations while writable segments are still RW.
+    // Apply dynamic relocations while the image is still RW.
     apply_relocations(&bytes, &elf, load_bias)?;
 
-    // W^X: downgrade executable segments to RX and drop write on data.
+    // W^X: make gaps inaccessible, then give each segment its final protection.
+    // With page-sharing segments the last protection wins, matching the kernel.
+    // SAFETY: `image_base`/`span_usize` describe a live mapping.
+    unsafe {
+        mprotect(image_base as *mut c_void, span_usize, MprotectFlags::empty())
+            .map_err(|e| LoadError::Io(e.into()))?;
+    }
     let mut segments = Vec::new();
-    for (p, map) in loads.iter().zip(mappings.iter().skip(if kind == ImageKind::Dyn { 1 } else { 0 })) {
+    for p in &loads {
         let prot = if p.p_flags & PF_X != 0 {
             Prot::ReadExec
         } else if p.p_flags & PF_W != 0 {
@@ -394,9 +471,14 @@ pub fn try_load_elf(
         } else {
             MprotectFlags::READ
         };
-        // SAFETY: `map.base`/`map.len` describe a live mapping.
+        let start_off = usize::try_from(align_down(p.p_vaddr, pagesz) - min_vaddr)
+            .map_err(|_| LoadError::Overflow)?;
+        let end_vaddr = align_up_checked(p.p_vaddr.checked_add(p.p_memsz).ok_or(LoadError::Overflow)?, pagesz)?;
+        let end_off = usize::try_from(end_vaddr - min_vaddr).map_err(|_| LoadError::Overflow)?;
+        // SAFETY: both offsets were validated to be inside the image mapping.
+        let at = image_base.checked_add(start_off).ok_or(LoadError::Overflow)?;
         unsafe {
-            mprotect(map.base as *mut c_void, map.len, mflags)
+            mprotect(at as *mut c_void, end_off - start_off, mflags)
                 .map_err(|e| LoadError::Io(e.into()))?;
         }
         segments.push(SegmentInfo {
@@ -414,9 +496,14 @@ pub fn try_load_elf(
     let stack = Mapping::new(STACK_SIZE, ProtFlags::READ | ProtFlags::WRITE, None)?;
     let stack_top = (stack.base + STACK_SIZE) as u64;
     let phdr_vaddr = if let Some(p) = elf.program_headers.iter().find(|p| p.p_type == PT_PHDR) {
-        p.p_vaddr + load_bias
+        p.p_vaddr.checked_add(load_bias).ok_or(LoadError::Overflow)?
     } else {
-        header.e_phoff + load_bias
+        // AT_PHDR is a virtual address, not a file offset. Translate through
+        // the PT_LOAD that covers the program-header table.
+        file_offset_to_vaddr(&elf, header.e_phoff)
+            .ok_or_else(|| LoadError::Parse("program headers not backed by PT_LOAD".into()))?
+            .checked_add(load_bias)
+            .ok_or(LoadError::Overflow)?
     };
     let sp = setup_stack(
         &stack,
@@ -429,6 +516,10 @@ pub fn try_load_elf(
         load_bias,
         pagesz,
     )?;
+    // Keep the stack alive for the whole run. Previously this mapping was
+    // dropped at the end of `try_load_elf`, leaving `state.sp` pointing into
+    // unmapped memory as soon as guest code touched the initial stack.
+    mappings.push(stack);
 
     Ok(LoadedImage {
         entry: header.e_entry + load_bias,
@@ -459,9 +550,20 @@ fn vaddr_to_file_offset(elf: &Elf, vaddr: u64) -> Option<usize> {
     None
 }
 
+fn file_offset_to_vaddr(elf: &Elf, off: u64) -> Option<u64> {
+    elf.program_headers.iter().find_map(|p| {
+        if p.p_type == PT_LOAD && off >= p.p_offset && off - p.p_offset < p.p_filesz {
+            p.p_vaddr.checked_add(off - p.p_offset)
+        } else {
+            None
+        }
+    })
+}
+
 fn read_u64_at(bytes: &[u8], off: usize) -> Result<u64, LoadError> {
     bytes
-        .get(off..off + 8)
+        .get(off..)
+        .and_then(|s| s.get(..8))
         .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
         .ok_or_else(|| LoadError::Parse("relocation table out of bounds".into()))
 }
@@ -521,14 +623,23 @@ fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError
         let table_off = vaddr_to_file_offset(elf, table_vaddr)
             .ok_or_else(|| LoadError::Parse("relocation table not backed by a PT_LOAD".into()))?;
         let entsize = if has_addend { 24 } else { 16 };
-        let n = (size as usize) / entsize;
+        let size_usize = usize::try_from(size).map_err(|_| LoadError::Overflow)?;
+        let n = size_usize / entsize;
         for i in 0..n {
-            let r = table_off + i * entsize;
+            let r = table_off
+                .checked_add(i.checked_mul(entsize).ok_or(LoadError::Overflow)?)
+                .ok_or(LoadError::Overflow)?;
             let r_offset = read_u64_at(bytes, r)?;
             let r_info = read_u64_at(bytes, r + 8)?;
             let sym_index = (r_info >> 32) as usize;
             let r_type = r_info & 0xffff_ffff;
-            let target = (r_offset + bias) as *mut u64;
+            let target_addr = r_offset.checked_add(bias).ok_or(LoadError::Overflow)?;
+            // Never let a malformed ELF redirect a relocation write into an
+            // arbitrary host address.
+            if !valid_reloc_target(elf, bias, target_addr, 8) {
+                return Err(LoadError::Parse("relocation target outside writable PT_LOAD".into()));
+            }
+            let target = target_addr as *mut u64;
             let addend = if has_addend {
                 read_u64_at(bytes, r + 16)? as i64
             } else {
@@ -542,9 +653,12 @@ fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError
                     if symtab == 0 {
                         return Err(LoadError::Parse("symbol relocation without DT_SYMTAB".into()));
                     }
-                    let sym_off = vaddr_to_file_offset(elf, symtab)
-                        .ok_or_else(|| LoadError::Parse("DT_SYMTAB not mapped".into()))?
-                        + sym_index * syment as usize;
+                    let sym_base = vaddr_to_file_offset(elf, symtab)
+                        .ok_or_else(|| LoadError::Parse("DT_SYMTAB not mapped".into()))?;
+                    let syment = usize::try_from(syment.max(24)).map_err(|_| LoadError::Overflow)?;
+                    let sym_off = sym_base
+                        .checked_add(sym_index.checked_mul(syment).ok_or(LoadError::Overflow)?)
+                        .ok_or(LoadError::Overflow)?;
                     let st_value = read_u64_at(bytes, sym_off + 8)?;
                     let st_shndx = u16::from_le_bytes(
                         bytes
@@ -556,9 +670,19 @@ fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError
                     if st_shndx == 0 {
                         // Undefined external symbol: leave a zero slot. The
                         // thunk layer resolves PLT calls later (TODO).
-                        0
+                        if r_type == R_AARCH64_ABS64 {
+                            addend as u64
+                        } else {
+                            0
+                        }
                     } else {
-                        bias.wrapping_add(st_value)
+                        let s = bias.wrapping_add(st_value);
+                        // ABS64 is S + A; GLOB_DAT/JUMP_SLOT ignore the addend.
+                        if r_type == R_AARCH64_ABS64 {
+                            s.wrapping_add(addend as u64)
+                        } else {
+                            s
+                        }
                     }
                 }
                 R_AARCH64_IRELATIVE => {
@@ -590,21 +714,35 @@ fn setup_tls(
     };
     let align = if tls_ph.p_align > 1 { tls_ph.p_align } else { 16 };
     let align = align.max(16);
-    let data_len = align_up(tls_ph.p_memsz, align) as usize;
-    let total = data_len + align as usize;
+    if !align.is_power_of_two() {
+        return Err(LoadError::Parse("PT_TLS p_align is not a power of two".into()));
+    }
+    if tls_ph.p_filesz > tls_ph.p_memsz {
+        return Err(LoadError::Parse("PT_TLS p_filesz > p_memsz".into()));
+    }
+    let data_len = usize::try_from(align_up_checked(tls_ph.p_memsz, align)?)
+        .map_err(|_| LoadError::Overflow)?;
+    // `tp` can sit up to `align - 1` bytes above the page-aligned mapping base,
+    // so reserve the headroom plus the 16-byte TCB as well as the data itself.
+    let total = data_len
+        .checked_add(align as usize)
+        .and_then(|x| x.checked_add(16))
+        .ok_or(LoadError::Overflow)?;
     let map = Mapping::new(total, ProtFlags::READ | ProtFlags::WRITE, None)?;
     let tp = align_up(map.base as u64, align);
-    let data = tp + 16;
-    let len = total - (tp - map.base as u64) as usize;
-    let file_off = tls_ph.p_offset as usize;
-    let filesz = tls_ph.p_filesz as usize;
-    if file_off > bytes.len() || filesz > bytes.len() - file_off {
+    let data = tp.checked_add(16).ok_or(LoadError::Overflow)?;
+    let len = data_len.checked_add(16).ok_or(LoadError::Overflow)?;
+    let file_off = usize::try_from(tls_ph.p_offset).map_err(|_| LoadError::Overflow)?;
+    let filesz = usize::try_from(tls_ph.p_filesz).map_err(|_| LoadError::Overflow)?;
+    if file_off.checked_add(filesz).map_or(true, |x| x > bytes.len()) {
         return Err(LoadError::Parse("PT_TLS out of bounds".into()));
     }
-    // SAFETY: `data` is inside the freshly allocated TLS mapping.
+    // SAFETY: `tp`/`data` are inside the freshly allocated TLS mapping.
     unsafe {
         std::ptr::write_bytes(tp as *mut u8, 0, len);
         std::ptr::copy_nonoverlapping(bytes.as_ptr().add(file_off), data as *mut u8, filesz);
+        // AArch64 TCB: word 0 points at the thread pointer itself.
+        std::ptr::write_unaligned(tp as *mut u64, tp);
     }
     let _ = bias; // The TLS initializer is already at its link-time address.
     mappings.push(map);
@@ -646,6 +784,31 @@ fn setup_stack(
     base: u64,
     pagesz: u64,
 ) -> Result<u64, LoadError> {
+    // Bound the total push size up front so a hostile argv/envp cannot walk
+    // off the bottom of the stack mapping.
+    let str_bytes = argv
+        .iter()
+        .chain(envp.iter())
+        .try_fold(0usize, |acc, s| {
+            acc.checked_add(s.len())
+                .and_then(|x| x.checked_add(1))
+                .ok_or(LoadError::Overflow)
+        })?;
+    let words = 20usize // auxv pairs
+        + 2 // envp/argv terminators
+        + argv.len()
+        + envp.len()
+        + 1; // argc
+    let needed = str_bytes
+        .checked_add(16) // AT_RANDOM bytes
+        .and_then(|x| x.checked_add(8)) // AT_PLATFORM "aarch64\0"
+        .and_then(|x| words.checked_mul(8).and_then(|bytes| x.checked_add(bytes)))
+        .and_then(|x| x.checked_add(8)) // possible alignment padding
+        .ok_or(LoadError::Overflow)?;
+    if needed > STACK_SIZE {
+        return Err(LoadError::Parse("initial stack too large".into()));
+    }
+
     let mut sp = (stack.base + STACK_SIZE) as u64;
 
     fn push(sp: &mut u64, src: &[u8]) {
@@ -673,6 +836,12 @@ fn setup_stack(
     let argv_addrs: Vec<u64> = argv.iter().map(|s| push_str(&mut sp, s)).collect();
 
     sp &= !15;
+    // With 22 + argc + envc pointer words after this point, the argv[0]
+    // address is 16-aligned unless an extra 8 bytes are inserted here. argc
+    // itself must sit at the 16-aligned SP, immediately before argv[0].
+    if (argv.len() + envp.len()) % 2 == 0 {
+        push_u64(&mut sp, 0);
+    }
 
     // AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY,
     // AT_PLATFORM, AT_HWCAP, AT_RANDOM, AT_NULL.
@@ -701,9 +870,12 @@ fn setup_stack(
         push_u64(&mut sp, *a);
     }
     // SP itself must be 16-byte aligned on AArch64 entry; argc lives at SP.
-    sp = (sp - 8) & !15;
-    unsafe { std::ptr::write_unaligned(sp as *mut u64, argv.len() as u64) };
-    Ok(sp)
+    let argc_addr = sp.checked_sub(8).ok_or(LoadError::Overflow)?;
+    if argc_addr % 16 != 0 {
+        return Err(LoadError::Parse("initial stack is misaligned".into()));
+    }
+    unsafe { std::ptr::write_unaligned(argc_addr as *mut u64, argv.len() as u64) };
+    Ok(argc_addr)
 }
 
 #[cfg(test)]
