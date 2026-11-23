@@ -38,8 +38,8 @@ library thunking.
 ## Quick start
 
 ```bash
-git clone https://github.com/timurgrinev228/Linux-native-arm64-to-x86-translator.git
-cd Linux-native-arm64-to-x86-translator
+git clone https://github.com/timurgrinev228/Phoenix-Emu.git
+cd Phoenix-Emu
 cargo build --release
 cargo test --workspace
 ```
