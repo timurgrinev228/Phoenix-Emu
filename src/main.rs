@@ -11,13 +11,13 @@ use armrun_sys::{
     GuestArch, HostCallbacks, PcMapEntry,
 };
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::fs;
 use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::Mutex;
 
 #[derive(Debug)]
 struct Options {
@@ -26,10 +26,22 @@ struct Options {
     target: PathBuf,
     args: Vec<String>,
     quiet: bool,
+    trace_blocks: bool,
 }
 
 /// Detailed translator output goes to stderr unless --quiet is given.
 static VERBOSE: AtomicBool = AtomicBool::new(true);
+/// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
+/// produce hundreds of thousands of lines on stderr.
+static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
+
+macro_rules! trace_block {
+    ($($arg:tt)*) => {
+        if TRACE_BLOCKS.load(Ordering::Relaxed) {
+            eprintln!("[trace] {}", format_args!($($arg)*));
+        }
+    };
+}
 
 macro_rules! trace {
     ($($arg:tt)*) => {
@@ -44,6 +56,7 @@ fn parse_args() -> Result<Options, String> {
     let mut cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut ram_mb = 4096usize;
     let mut quiet = false;
+    let mut trace_blocks = false;
     let mut positional = Vec::<String>::new();
 
     while let Some(arg) = raw.next() {
@@ -69,6 +82,7 @@ fn parse_args() -> Result<Options, String> {
             }
             "--quiet" | "-q" => quiet = true,
             "--trace" | "-v" => quiet = false,
+            "--trace-blocks" => trace_blocks = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -84,7 +98,7 @@ fn parse_args() -> Result<Options, String> {
     }
     let target = PathBuf::from(&positional[0]);
     let args = positional[1..].to_vec();
-    Ok(Options { cores, ram_mb, target, args, quiet })
+    Ok(Options { cores, ram_mb, target, args, quiet, trace_blocks })
 }
 
 fn print_help() {
@@ -97,6 +111,7 @@ fn print_help() {
     println!("  --ram M     Memory limit in MiB (cgroups v2 memory.max)");
     println!("  --quiet     Suppress the detailed translator trace on stderr");
     println!("  --trace     Re-enable the trace after --quiet");
+    println!("  --trace-blocks Log every compiled block enter/exit (very verbose)");
     println!("  --          Pass all remaining arguments to the guest unchanged");
     println!("  -h, --help  Show this help");
 }
@@ -110,40 +125,77 @@ fn print_help() {
 static JIT_PTR: AtomicPtr<Jit> = AtomicPtr::new(ptr::null_mut());
 static CTX_PTR: AtomicPtr<CpuState> = AtomicPtr::new(ptr::null_mut());
 
-const MAX_BLOCKS: usize = 4096;
-static BLOCK_START: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
-static BLOCK_END: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
-static BLOCK_GUEST: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
-static BLOCK_COUNT: AtomicU64 = AtomicU64::new(0);
-
-const fn make_atomic_array() -> [AtomicU64; MAX_BLOCKS] {
-    [const { AtomicU64::new(0) }; MAX_BLOCKS]
+#[derive(Clone, Copy)]
+struct BlockRange {
+    start: u64,
+    end: u64,
+    guest_pc: u64,
 }
 
+/// Immutable, address-sorted snapshot of all compiled native ranges.
+///
+/// Snapshots are published with a single Release store and only ever read by
+/// the signal handler, which loads with Acquire. New ranges are batched in
+/// `PENDING` and merged into a fresh snapshot only when their count grows to
+/// about half the published size, so the total copying is linear in the number
+/// of blocks instead of quadratic. Retired snapshots are leaked: reclaiming
+/// them safely would need an RCU grace period, since a signal can interrupt
+/// the writer at any instruction.
+struct BlockMap {
+    ranges: Vec<BlockRange>,
+}
+
+static BLOCK_MAP: AtomicPtr<BlockMap> = AtomicPtr::new(ptr::null_mut());
+static PENDING: Mutex<Vec<BlockRange>> = Mutex::new(Vec::new());
+
 fn record_block(entry: u64, len: usize, guest_pc: u64) {
-    let idx = BLOCK_COUNT.fetch_add(1, Ordering::Relaxed) as usize;
-    if idx >= MAX_BLOCKS {
-        BLOCK_COUNT.store(MAX_BLOCKS as u64, Ordering::Relaxed);
+    let mut pending = PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    pending.push(BlockRange { start: entry, end: entry + len as u64, guest_pc });
+
+    let old = BLOCK_MAP.load(Ordering::Acquire);
+    let old_len = if old.is_null() { 0 } else { unsafe { (*old).ranges.len() } };
+    if pending.len() < 32 && pending.len() * 2 < old_len {
         return;
     }
-    BLOCK_START[idx].store(entry, Ordering::Relaxed);
-    BLOCK_END[idx].store(entry + len as u64, Ordering::Relaxed);
-    BLOCK_GUEST[idx].store(guest_pc, Ordering::Relaxed);
-    // Publish the entry only after its data is visible: the signal handler
-    // reads BLOCK_COUNT first and must never observe a half-written slot.
-    BLOCK_COUNT.store((idx + 1) as u64, Ordering::Release);
+
+    let mut ranges = if old.is_null() {
+        Vec::with_capacity(pending.len() + old_len)
+    } else {
+        // SAFETY: snapshots are immutable and never freed.
+        unsafe { (*old).ranges.clone() }
+    };
+    for r in pending.drain(..) {
+        ranges.retain(|e| e.guest_pc != r.guest_pc);
+        ranges.push(r);
+    }
+    ranges.sort_unstable_by_key(|r| r.start);
+    let new = Box::into_raw(Box::new(BlockMap { ranges }));
+    BLOCK_MAP.store(new, Ordering::Release);
 }
 
 unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
     if out.is_null() {
         return -22;
     }
-    let n = BLOCK_COUNT.load(Ordering::Acquire) as usize;
-    for i in 0..n.min(MAX_BLOCKS) {
-        let start = BLOCK_START[i].load(Ordering::Relaxed);
-        let end = BLOCK_END[i].load(Ordering::Relaxed);
-        if host_pc >= start && host_pc < end {
-            (*out).guest_pc = BLOCK_GUEST[i].load(Ordering::Relaxed);
+    let map = BLOCK_MAP.load(Ordering::Acquire);
+    if map.is_null() {
+        return -1;
+    }
+    // SAFETY: published snapshots are immutable and never freed.
+    let ranges = &unsafe { &*map }.ranges;
+    let mut lo = 0usize;
+    let mut hi = ranges.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if ranges[mid].end <= host_pc {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if let Some(r) = ranges.get(lo) {
+        if host_pc >= r.start {
+            (*out).guest_pc = r.guest_pc;
             (*out).host_insn_len = 0;
             return 0;
         }
@@ -176,7 +228,17 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
             ExitReason::Stop | ExitReason::Hlt(_) | ExitReason::Brk(_) => break,
             ExitReason::Svc { .. } => ctx.pc += 4,
             ExitReason::BlockEnd(pc) => ctx.pc = pc,
-            ExitReason::Miss(_) | ExitReason::Unsupported(_) => break,
+            ExitReason::Miss(pc) => {
+                eprintln!("armrun: signal resume: no block at guest PC {pc:#x}");
+                std::process::exit(1);
+            }
+            ExitReason::Unsupported(op) => {
+                eprintln!(
+                    "armrun: signal resume: unsupported guest opcode {op:#010x} at {:#x}",
+                    ctx.pc
+                );
+                std::process::exit(1);
+            }
         }
     }
     std::process::exit(0)
@@ -283,34 +345,48 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         CTX_PTR.store(state_ptr, Ordering::Release);
     }
 
-    let mut budget: u64 = 0;
     let mut code = 0;
+    let mut pending_chain: Option<GuestVaddr> = None;
     loop {
-        let pc = unsafe { (*state_ptr).pc };
-        if pc == 0 {
+        let at = unsafe { (*state_ptr).pc };
+        if at == 0 {
             break;
         }
         let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
-        if jit.lookup(pc).is_none() {
-            if let Err(e) = compile_at(jit, image, pc) {
+        if jit.lookup(at).is_none() {
+            if let Err(e) = compile_at(jit, image, at) {
                 eprintln!("armrun: {e}");
                 break;
             }
         }
+        if let Some(from) = pending_chain.take() {
+            let _ = jit.chain_blocks(from, at);
+        }
         let state = unsafe { &mut *state_ptr };
-        let at = state.pc;
-        trace!("block {at:#x}: enter");
+        trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
         let next_pc = state.pc;
-        trace!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
+        trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
         match reason {
-            ExitReason::BlockEnd(pc) => state.pc = pc,
+            ExitReason::BlockEnd(pc) => {
+                state.pc = pc;
+                if jit.lookup(pc).is_some() {
+                    let _ = jit.chain_blocks(at, pc);
+                } else {
+                    pending_chain = Some(at);
+                }
+            }
             ExitReason::Svc { .. } => {
                 if state.pc == at {
                     state.pc += 4;
                 }
             }
-            ExitReason::Miss(pc) => state.pc = pc,
+            ExitReason::Miss(pc) => {
+                state.pc = pc;
+                if pc != at {
+                    pending_chain = Some(at);
+                }
+            }
             ExitReason::Unsupported(op) => {
                 eprintln!("armrun: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
                 code = 1;
@@ -323,19 +399,20 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             }
             ExitReason::Hlt(imm) => {
                 if imm == 0xA11C {
-                    // thunk stub: handled by the ABI bridge in a later phase
-                    state.pc += 4;
+                    // No host graphics/audio thunk is installed yet. Skipping
+                    // the stub is not a correct emulation: make it loud.
+                    eprintln!(
+                        "armrun: skipped graphics/audio thunk stub at {:#x} (no host bridge installed); returning via LR",
+                        state.pc
+                    );
+                    // The stub is a call: control must return to the guest
+                    // caller, not fall through to the next instruction.
+                    state.pc = state.x[30];
                 } else {
                     break;
                 }
             }
             ExitReason::Stop => break,
-        }
-        budget += 1;
-        if budget > 500_000_000 {
-            eprintln!("armrun: execution budget exhausted");
-            code = 1;
-            break;
         }
     }
     code
@@ -632,6 +709,7 @@ fn main() {
     };
 
     VERBOSE.store(!opts.quiet, Ordering::Relaxed);
+    TRACE_BLOCKS.store(opts.trace_blocks, Ordering::Relaxed);
 
     // Ordinary binaries are executed natively with their arguments intact.
     if !is_aarch64_elf(&target) {
@@ -662,16 +740,13 @@ impl Options {
     }
 }
 
-// Keep the `c_void` import used (the dispatcher's C ABI pointer type).
-#[allow(dead_code)]
-fn _assert_void(_: *mut c_void) {}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    static SEQ: AtomicU64 = AtomicU64::new(0);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
     fn temp_appdir(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -713,6 +788,25 @@ mod tests {
         .unwrap();
         let target = write_elf(&dir, "ai.opencode", 1024);
         write_elf(&dir, "libffmpeg.so", 4096);
+        assert_eq!(find_guest_elf(&dir), Some(target));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apprun_nested_vars_and_quoted_paths() {
+        assert_eq!(
+            shell_words("exec \"$TARGET\" --flag 'two words'"),
+            vec!["exec", "$TARGET", "--flag", "two words"]
+        );
+        let dir = temp_appdir("nested");
+        // Variable points at another variable, and the final executable name
+        // contains a space. Both come from an untrusted AppImage script.
+        fs::write(
+            dir.join("AppRun"),
+            "#!/bin/sh\nBIN=\"$APPDIR/my app\"\nTARGET=\"$BIN\"\nexec \"$TARGET\" --flag 'two words'\n",
+        )
+        .unwrap();
+        let target = write_elf(&dir, "my app", 1024);
         assert_eq!(find_guest_elf(&dir), Some(target));
         fs::remove_dir_all(&dir).ok();
     }
