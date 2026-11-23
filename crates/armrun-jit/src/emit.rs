@@ -765,6 +765,37 @@ impl Emitter {
                 // it already loaded into rax; for hot regs we must copy first.
                 // Handled by `load_reg` callers above via `mov rax, src`.
             }
+            IrOp::Bfi { rd, rn, lsb, width, sf } => {
+                // Read-modify-write the destination. Source bits are masked to
+                // the field width and shifted into place; for the 32-bit form
+                // truncating to 32 bits also zero-extends into the host reg.
+                let dest = self.load_reg(&mut a, *rd, rax)?;
+                let src = self.load_reg(&mut a, *rn, rdx)?;
+                a.mov(rax, dest)?;
+                a.mov(rdx, src)?;
+                let field_mask = if *width == 64 {
+                    u64::MAX
+                } else {
+                    (1u64 << *width) - 1
+                };
+                a.mov(rcx, field_mask)?;
+                a.and(rdx, rcx)?;
+                if *lsb != 0 {
+                    a.shl(rdx, *lsb)?;
+                }
+                let keep = if *sf {
+                    !(field_mask << *lsb)
+                } else {
+                    (!(field_mask << *lsb)) & 0xffff_ffff
+                };
+                a.mov(rcx, keep)?;
+                a.and(rax, rcx)?;
+                a.or(rax, rdx)?;
+                if !*sf {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::LslImm { rd, rn, amount } => {
                 // x86 shifts always write EFLAGS; preserve lazy guest flags.
                 let saved = self.begin_clobber(&mut a)?;
