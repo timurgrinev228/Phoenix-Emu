@@ -1,10 +1,12 @@
 //! AOT cache: `blake3(guest code bytes)` -> rkyv-serialized native bytes.
 //!
-//! Files live at `~/.cache/armrun/<hex-key>.rkyv`, are written atomically
-//! (temp file in the same directory + fsync + rename) and carry a format
-//! version plus the host CPU feature mask. Loading uses rkyv 0.8's high-level
-//! `from_bytes`, which runs `bytecheck` validation before deserializing: no
-//! unchecked `access_unchecked` is used anywhere.
+//! Files live at `~/.cache/armrun/<hex-key>-<features>-v<version>.rkyv`, are
+//! written atomically (temp file in the same directory + fsync + rename) and
+//! carry a format version plus the host CPU feature mask. The file starts with
+//! a 32-byte blake3 digest of the rkyv payload, so a byte flip that still
+//! parses as a valid archive is rejected before any native bytes are used.
+//! Loading uses rkyv 0.8's high-level `from_bytes`, which runs `bytecheck`
+//! validation before deserializing: no unchecked `access_unchecked` is used.
 
 use crate::{CpuFeatures, JitError};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -12,8 +14,11 @@ use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 
-/// Bump whenever the serialized layout or the emitter changes.
-pub(crate) const FORMAT_VERSION: u32 = 5;
+/// Bump whenever the serialized layout, the cache key or the emitter changes.
+pub(crate) const FORMAT_VERSION: u32 = 18;
+
+/// Length of the blake3 digest prepended to each cache file.
+const CHECKSUM_LEN: usize = 32;
 
 #[derive(Archive, Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedBlock {
@@ -37,22 +42,50 @@ pub(crate) fn cache_dir() -> PathBuf {
     PathBuf::from(home).join(".cache").join("armrun")
 }
 
-fn cache_path(key: &[u8; 32]) -> PathBuf {
+fn hex_key(key: &[u8; 32]) -> String {
     let mut s = String::with_capacity(64);
     for b in key {
         s.push_str(&format!("{:02x}", b));
     }
-    cache_dir().join(format!("{}.rkyv", s))
+    s
+}
+
+/// The file name commits to all three compatibility dimensions: guest-code
+/// hash, host features and format version. A stale file from another host or
+/// an older emitter is a miss instead of causing repeated overwrite/recompile
+/// churn at the same path.
+fn cache_path(key: &[u8; 32], features: u32, version: u32) -> PathBuf {
+    cache_dir().join(format!("{}-{:08x}-v{}.rkyv", hex_key(key), features, version))
 }
 
 /// Try to load a cached block. Returns `None` on miss, version/feature
-/// mismatch, validation failure or I/O error (all non-fatal: recompile).
+/// mismatch, checksum/validation failure or I/O error (all non-fatal:
+/// recompile).
 pub(crate) fn load(key: &[u8; 32], features: CpuFeatures) -> Option<CachedBlock> {
-    let bytes = fs::read(cache_path(key)).ok()?;
+    let bytes = fs::read(cache_path(key, features.bits(), FORMAT_VERSION)).ok()?;
+    if bytes.len() < CHECKSUM_LEN {
+        return None;
+    }
+    let (sum, payload) = bytes.split_at(CHECKSUM_LEN);
+    let sum: &[u8; 32] = sum.try_into().ok()?;
+    if blake3::hash(payload).as_bytes() != sum {
+        return None;
+    }
     // rkyv::from_bytes validates the archived bytes via bytecheck first.
-    let block: CachedBlock = rkyv::from_bytes::<CachedBlock, rkyv::rancor::Error>(&bytes).ok()?;
+    let block: CachedBlock = rkyv::from_bytes::<CachedBlock, rkyv::rancor::Error>(payload).ok()?;
     if block.version != FORMAT_VERSION || block.key != *key || block.features != features.bits() {
         return None;
+    }
+    // Structural validation cannot know these emitter-level invariants; a
+    // corrupt-but-parseable archive must not reach the code buffer.
+    if block.code.is_empty() {
+        return None;
+    }
+    for (off, _, kind) in &block.patches {
+        let off = *off as usize;
+        if off.checked_add(4).map_or(true, |end| end > block.code.len()) || *kind > 2 {
+            return None;
+        }
     }
     Some(block)
 }
@@ -64,17 +97,30 @@ pub(crate) fn store(block: &CachedBlock) -> Result<(), JitError> {
     fs::create_dir_all(&dir).map_err(|e| JitError::CacheIo(e.to_string()))?;
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(block)
         .map_err(|e| JitError::CacheIo(format!("rkyv: {:?}", e)))?;
+    let digest = blake3::hash(&bytes);
+    let mut file_bytes = Vec::with_capacity(CHECKSUM_LEN + bytes.len());
+    file_bytes.extend_from_slice(digest.as_bytes());
+    file_bytes.extend_from_slice(&bytes);
     let tmp = dir.join(format!(
-        ".tmp-{}-{}.rkyv",
+        ".tmp-{}-{}-{}.rkyv",
         std::process::id(),
-        blake3::hash(&bytes).to_hex()
+        hex_key(&block.key),
+        digest.to_hex()
     ));
     {
         let mut f = fs::File::create(&tmp).map_err(|e| JitError::CacheIo(e.to_string()))?;
-        f.write_all(&bytes).map_err(|e| JitError::CacheIo(e.to_string()))?;
+        f.write_all(&file_bytes).map_err(|e| JitError::CacheIo(e.to_string()))?;
         f.sync_all().map_err(|e| JitError::CacheIo(e.to_string()))?;
     }
-    fs::rename(&tmp, cache_path(&block.key)).map_err(|e| JitError::CacheIo(e.to_string()))?;
+    fs::rename(
+        &tmp,
+        cache_path(&block.key, block.features, block.version),
+    )
+    .map_err(|e| JitError::CacheIo(e.to_string()))?;
+    // Durably record the directory entry itself; failure is non-fatal.
+    if let Ok(d) = fs::File::open(&dir) {
+        let _ = d.sync_all();
+    }
     Ok(())
 }
 
