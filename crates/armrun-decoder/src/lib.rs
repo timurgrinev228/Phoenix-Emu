@@ -336,7 +336,10 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
             // `add x10, x0, x10, asr #29` (seen in Bionic's startup).
             if (shift == 0 || shift == 2) && !setflags && imm6 < 64 {
-                return Some(IrOp::AddRegShift { rd, rn, rm, amount: imm6, asr: shift == 2, sub });
+                return Some(IrOp::AddRegShift {
+                    rd, rn, rm, amount: imm6, asr: shift == 2, sub,
+                    wide: (word & 0x8000_0000) != 0,
+                });
             }
         } else {
             // ADD/SUB (extended register). UXTX #0 is the plain alias; the
@@ -1061,11 +1064,11 @@ mod tests {
         assert!(matches!(d(0xf8410c20), IrOp::LoadPre { rt: 0, base: 1, disp: 16, size: 8, .. }));
         assert!(matches!(
             d(0x8b020e62),
-            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, asr: false, sub: false }
+            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, asr: false, sub: false, wide: true }
         ));
         assert!(matches!(
             d(0x8b8a740a),
-            IrOp::AddRegShift { rd: 10, rn: 0, rm: 10, amount: 29, asr: true, sub: false }
+            IrOp::AddRegShift { rd: 10, rn: 0, rm: 10, amount: 29, asr: true, sub: false, wide: true }
         ));
     }
 
@@ -1190,6 +1193,15 @@ mod tests {
         assert!(matches!(
             d(0x1a9f_0515),
             IrOp::CsInc { rd: 21, rn: 8, rm: 31, cond: Cond::Eq, kind: 0 }
+        ));
+    }
+
+    #[test]
+    fn sub_w_shift_asr_is_decoded() {
+        // 0x4b840400 = sub w0, w0, w4, asr #1
+        assert!(matches!(
+            d(0x4b84_0400),
+            IrOp::AddRegShift { rd: 0, rn: 0, rm: 4, amount: 1, asr: true, sub: true, wide: false }
         ));
     }
 
