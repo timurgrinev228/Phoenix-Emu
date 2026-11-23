@@ -480,6 +480,13 @@ pub fn try_load_elf(
     if let Some(interp) = interp_path.clone() {
         let tail = interp.trim_start_matches('/');
         let mut candidates = vec![PathBuf::from(&interp)];
+        // Explicit loader override for guests whose PT_INTERP lives outside a
+        // standard sysroot (notably Android's /system/bin/linker64). The value
+        // is a host path to an AArch64 ELF and must point at the real binary,
+        // not a symlink whose target only exists inside the guest.
+        if let Some(loader) = std::env::var_os("ARMRUN_LOADER") {
+            candidates.insert(0, PathBuf::from(loader));
+        }
         if let Some(appdir) = std::env::var_os("APPDIR") {
             candidates.push(PathBuf::from(appdir).join(tail));
         }
