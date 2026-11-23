@@ -298,10 +298,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let rd = if rd_raw == 31 && !setflags { REG_SP } else { rd_raw };
         let rn = sp_operand(field(word, 5, 0x1F) as RegIndex);
         let flags = if setflags { flags_set(sub) } else { flags_none() };
+        let wide = (word & 0x8000_0000) != 0;
         return Some(if sub {
-            IrOp::SubImm { rd, rn, imm, flags }
+            IrOp::SubImm { rd, rn, imm, flags, wide }
         } else {
-            IrOp::AddImm { rd, rn, imm, flags }
+            IrOp::AddImm { rd, rn, imm, flags, wide }
         });
     }
 
@@ -323,14 +324,15 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             if (shift == 0 || shift == 1) && imm6 == 0 {
                 // LSR #0 is the same as the plain register form.
                 let _ = shift;
+                let wide = (word & 0x8000_0000) != 0;
                 if setflags && rd == 31 {
-                    return Some(IrOp::Cmp { rn, rm }); // CMP (shifted register)
+                    return Some(IrOp::Cmp { rn, rm, wide }); // CMP (shifted register)
                 }
                 let flags = if setflags { flags_set(sub) } else { flags_none() };
                 return Some(if sub {
-                    IrOp::SubReg { rd, rn, rm, flags }
+                    IrOp::SubReg { rd, rn, rm, flags, wide }
                 } else {
-                    IrOp::AddReg { rd, rn, rm, flags }
+                    IrOp::AddReg { rd, rn, rm, flags, wide }
                 });
             }
             // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
@@ -349,10 +351,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             let imm3 = field(word, 10, 0x7);
             if option == 0b011 && imm3 == 0 {
                 let flags = if setflags { flags_set(sub) } else { flags_none() };
+                let wide = (word & 0x8000_0000) != 0;
                 return Some(if sub {
-                    IrOp::SubReg { rd, rn, rm, flags }
+                    IrOp::SubReg { rd, rn, rm, flags, wide }
                 } else {
-                    IrOp::AddReg { rd, rn, rm, flags }
+                    IrOp::AddReg { rd, rn, rm, flags, wide }
                 });
             }
             if (word & 0x8000_0000) != 0 && !setflags && imm3 <= 4 {
@@ -402,11 +405,12 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let rn = field(word, 5, 0x1F) as RegIndex;
         let rm = field(word, 16, 0x1F) as RegIndex;
         let flags = if opc == 3 { flags_set(false) } else { flags_none() };
+        let wide = (word & 0x8000_0000) != 0;
         return Some(match opc {
-            0 => IrOp::And { rd, rn, rm, flags },
-            1 => IrOp::Orr { rd, rn, rm, flags },
-            2 => IrOp::Eor { rd, rn, rm, flags },
-            _ => IrOp::And { rd, rn, rm, flags }, // ANDS / TST
+            0 => IrOp::And { rd, rn, rm, flags, wide },
+            1 => IrOp::Orr { rd, rn, rm, flags, wide },
+            2 => IrOp::Eor { rd, rn, rm, flags, wide },
+            _ => IrOp::And { rd, rn, rm, flags, wide }, // ANDS / TST
         });
     }
 
@@ -450,15 +454,15 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             return Some(IrOp::Raw(word)); // 32-bit form has only hw=0,1
         }
         let shift = hw * 16;
+        let wide = (word & 0x8000_0000) != 0;
         return Some(match opc {
             0 => {
                 // MOVN: NOT of the shifted 16-bit immediate.
                 let value = !((imm as u64) << shift);
-                let wide = (word & 0x8000_0000) != 0;
-                IrOp::Movn { rd, imm: if wide { value } else { value & 0xFFFF_FFFF } }
+                IrOp::Movn { rd, imm: if wide { value } else { value & 0xFFFF_FFFF }, wide }
             }
-            2 => IrOp::Movz { rd, imm, shift },
-            3 => IrOp::Movk { rd, imm, shift },
+            2 => IrOp::Movz { rd, imm, shift, wide },
+            3 => IrOp::Movk { rd, imm, shift, wide },
             _ => IrOp::Raw(word), // unallocated
         });
     }
@@ -1043,11 +1047,39 @@ mod tests {
     }
 
     #[test]
+    fn w_register_alu_is_marked_narrow() {
+        assert!(matches!(d(0x0b05_0004), IrOp::AddReg { rd: 4, rn: 0, rm: 5, wide: false, .. }));
+        assert!(matches!(d(0x4b00_00c4), IrOp::SubReg { rd: 4, rn: 6, rm: 0, wide: false, .. }));
+        assert!(matches!(d(0x6b05_009f), IrOp::Cmp { rn: 4, rm: 5, wide: false }));
+        assert!(matches!(d(0x529f_ffe6), IrOp::Movz { rd: 6, imm: 0xffff, wide: false, .. }));
+        assert!(matches!(d(0x72bf_ffe6), IrOp::Movk { rd: 6, imm: 0xffff, shift: 16, wide: false }));
+        assert!(matches!(d(0x129f_ffe6), IrOp::Movn { rd: 6, imm: 0xffff_0000, wide: false }));
+    }
+
+    #[test]
+    fn cmn_and_cmp_wide_flag_polarity() {
+        // cmn w4, #8: ADDS family, C = x86 CF (no inversion), wide = false.
+        assert!(matches!(
+            d(0x3100_209f),
+            IrOp::AddImm { rd: 31, rn: 4, imm: 8, wide: false, flags }
+                if flags.flags_written && !flags.carry_inverted
+        ));
+        // cmp w4, #5 / cmp w4, #0xf: SUBS family, C = !x86 CF.
+        for word in [0x7100_149f, 0x7100_3c9f] {
+            assert!(matches!(
+                d(word),
+                IrOp::SubImm { rd: 31, rn: 4, wide: false, flags, .. }
+                    if flags.flags_written && flags.carry_inverted
+            ), "{word:#x}");
+        }
+    }
+
+    #[test]
     fn golden_integer_immediate() {
-        assert!(matches!(d(0x91004020), IrOp::AddImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_none()));
-        assert!(matches!(d(0xb1004020), IrOp::AddImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_set(false)));
-        assert!(matches!(d(0xd1004020), IrOp::SubImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_none()));
-        assert!(matches!(d(0xf1004020), IrOp::SubImm { rd: 0, rn: 1, imm: 16, flags } if flags == flags_set(true)));
+        assert!(matches!(d(0x91004020), IrOp::AddImm { rd: 0, rn: 1, imm: 16, flags, wide: true } if flags == flags_none()));
+        assert!(matches!(d(0xb1004020), IrOp::AddImm { rd: 0, rn: 1, imm: 16, flags, wide: true } if flags == flags_set(false)));
+        assert!(matches!(d(0xd1004020), IrOp::SubImm { rd: 0, rn: 1, imm: 16, flags, wide: true } if flags == flags_none()));
+        assert!(matches!(d(0xf1004020), IrOp::SubImm { rd: 0, rn: 1, imm: 16, flags, wide: true } if flags == flags_set(true)));
     }
 
     #[test]
@@ -1074,23 +1106,23 @@ mod tests {
 
     #[test]
     fn golden_integer_register() {
-        assert!(matches!(d(0x8b020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
-        assert!(matches!(d(0xcb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
-        assert!(matches!(d(0xab020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_set(false)));
-        assert!(matches!(d(0xeb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags } if flags == flags_set(true)));
-        assert!(matches!(d(0xeb02003f), IrOp::Cmp { rn: 1, rm: 2 }));
-        assert!(matches!(d(0x8a020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
-        assert!(matches!(d(0xaa020020), IrOp::Orr { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
-        assert!(matches!(d(0xca020020), IrOp::Eor { rd: 0, rn: 1, rm: 2, flags } if flags == flags_none()));
-        assert!(matches!(d(0xea020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags } if flags == flags_set(false)));
+        assert!(matches!(d(0x8b020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
+        assert!(matches!(d(0xcb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
+        assert!(matches!(d(0xab020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_set(false)));
+        assert!(matches!(d(0xeb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_set(true)));
+        assert!(matches!(d(0xeb02003f), IrOp::Cmp { rn: 1, rm: 2, .. }));
+        assert!(matches!(d(0x8a020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
+        assert!(matches!(d(0xaa020020), IrOp::Orr { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
+        assert!(matches!(d(0xca020020), IrOp::Eor { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
+        assert!(matches!(d(0xea020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_set(false)));
     }
 
     #[test]
     fn golden_move_and_bitfield() {
-        assert!(matches!(d(0xd2824680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 0 }));
-        assert!(matches!(d(0xd2a24680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 16 }));
-        assert!(matches!(d(0xf2d579a0), IrOp::Movk { rd: 0, imm: 0xabcd, shift: 32 }));
-        assert!(matches!(d(0x928018f6), IrOp::Movn { rd: 22, imm } if imm == (-200i64) as u64));
+        assert!(matches!(d(0xd2824680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 0, .. }));
+        assert!(matches!(d(0xd2a24680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 16, .. }));
+        assert!(matches!(d(0xf2d579a0), IrOp::Movk { rd: 0, imm: 0xabcd, shift: 32, .. }));
+        assert!(matches!(d(0x928018f6), IrOp::Movn { rd: 22, imm, .. } if imm == (-200i64) as u64));
         assert!(matches!(d(0xd37be820), IrOp::LslImm { rd: 0, rn: 1, amount: 5 }));
         assert!(matches!(d(0xd345fc20), IrOp::LsrImm { rd: 0, rn: 1, amount: 5 }));
         assert!(matches!(d(0x9345fc20), IrOp::AsrImm { rd: 0, rn: 1, amount: 5 }));
@@ -1381,8 +1413,8 @@ mod tests {
     #[test]
     fn flag_dce_clears_dead_adds_flags() {
         let mut ops = vec![
-            IrOp::AddImm { rd: 0, rn: 1, imm: 1, flags: flags_set(false) },
-            IrOp::SubImm { rd: 2, rn: 3, imm: 2, flags: flags_set(true) },
+            IrOp::AddImm { rd: 0, rn: 1, imm: 1, flags: flags_set(false), wide: true },
+            IrOp::SubImm { rd: 2, rn: 3, imm: 2, flags: flags_set(true), wide: true },
             IrOp::Br { target: PC },
         ];
         let mut map = vec![(0, PC), (1, PC + 4), (2, PC + 8)];
@@ -1401,7 +1433,7 @@ mod tests {
     #[test]
     fn flag_dce_keeps_live_writer() {
         let mut ops = vec![
-            IrOp::SubImm { rd: 0, rn: 1, imm: 8, flags: flags_set(true) },
+            IrOp::SubImm { rd: 0, rn: 1, imm: 8, flags: flags_set(true), wide: true },
             IrOp::BCond { cond: Cond::Eq, target: PC },
         ];
         let mut map = vec![(0, PC), (1, PC + 4)];
