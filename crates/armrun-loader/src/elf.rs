@@ -256,6 +256,8 @@ pub struct LoadedImage {
     pub kind: ImageKind,
     pub segments: Vec<SegmentInfo>,
     pub interpreter: Option<String>,
+    /// `(GOT slot address, IFUNC resolver PC)` pairs from R_AARCH64_IRELATIVE.
+    pub irelative: Vec<(u64, u64)>,
     /// Cgroup v2 guard; kept alive with the image.
     pub resources: Option<CgroupGuard>,
     /// Anonymous mappings, in allocation order.
@@ -446,8 +448,10 @@ pub fn try_load_elf(
         }
     }
 
-    // Apply dynamic relocations while the image is still RW.
-    apply_relocations(&bytes, &elf, load_bias)?;
+    // Apply dynamic relocations while the image is still RW. IFUNC resolvers
+    // are deferred until the JIT is running; record their GOT slots here.
+    let mut irelative: Vec<(u64, u64)> = Vec::new();
+    apply_relocations(&bytes, &elf, load_bias, &mut irelative)?;
 
     // W^X: make gaps inaccessible, then give each segment its final protection.
     // With page-sharing segments the last protection wins, matching the kernel.
@@ -537,6 +541,7 @@ pub fn try_load_elf(
         kind,
         segments,
         interpreter: elf.interpreter.map(str::to_owned),
+        irelative,
         resources,
         mappings,
     })
@@ -570,7 +575,12 @@ fn read_u64_at(bytes: &[u8], off: usize) -> Result<u64, LoadError> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError> {
+fn apply_relocations(
+    bytes: &[u8],
+    elf: &Elf,
+    bias: u64,
+    irelative: &mut Vec<(u64, u64)>,
+) -> Result<(), LoadError> {
     let dyn_ph = match elf.program_headers.iter().find(|p| p.p_type == PT_DYNAMIC) {
         Some(p) => p,
         None => return Ok(()),
@@ -719,11 +729,12 @@ fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError
                     }
                 }
                 R_AARCH64_IRELATIVE => {
-                    // The real semantics call the resolver and store its
-                    // result. Running guest code during ELF loading is not
-                    // supported yet; store the resolver address as a
-                    // placeholder so loading can continue.
-                    bias.wrapping_add(addend as u64)
+                    // The resolver must run as guest code before the dispatch
+                    // loop starts. Record (GOT slot, resolver PC) for the
+                    // runner and leave the placeholder here for now.
+                    let resolver = bias.wrapping_add(addend as u64);
+                    irelative.push((target_addr, resolver));
+                    resolver
                 }
                 0x411 => return Err(LoadError::Unsupported("R_AARCH64_TLSDESC".into())),
                 other => return Err(LoadError::Unsupported(format!("AArch64 relocation {other:#x}"))),
@@ -830,7 +841,7 @@ fn setup_stack(
                 .and_then(|x| x.checked_add(1))
                 .ok_or(LoadError::Overflow)
         })?;
-    let words = 20usize // auxv pairs
+    let words = 22usize // auxv pairs (10 existing + AT_HWCAP2)
         + 2 // envp/argv terminators
         + argv.len()
         + envp.len()
@@ -880,8 +891,10 @@ fn setup_stack(
     }
 
     // AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY,
-    // AT_PLATFORM, AT_HWCAP, AT_RANDOM, AT_NULL.
-    let aux: [(u64, u64); 10] = [
+    // AT_PLATFORM, AT_HWCAP, AT_RANDOM, AT_HWCAP2, AT_NULL.
+    // These bits make glibc's IFUNC resolvers pick the baseline AArch64
+    // implementations (FP/ASIMD/CRC32 and atomics) we can actually translate.
+    let aux: [(u64, u64); 11] = [
         (3, phdr),
         (4, u64::from(phentsize)),
         (5, u64::from(phnum)),
@@ -889,8 +902,9 @@ fn setup_stack(
         (7, base),
         (9, entry),
         (15, platform_addr),
-        (16, 0), // AT_HWCAP: no feature bits advertised by the emulated CPU.
+        (16, (1u64 << 0) | (1u64 << 1) | (1u64 << 4)), // FP | ASIMD | CRC32
         (25, random_addr),
+        (26, 1u64 << 3), // AT_HWCAP2: ATOMICS
         (0, 0),
     ];
     for (tag, val) in aux.iter().rev() {
@@ -947,6 +961,45 @@ mod tests {
         b[256 + 24..256 + 32].copy_from_slice(&320u64.to_le_bytes());
         b[256 + 32..256 + 40].copy_from_slice(&64u64.to_le_bytes());
         b
+    }
+
+    #[test]
+    fn initial_stack_slots_are_exact() {
+        use rustix::mm::ProtFlags;
+        let map = Mapping::new(STACK_SIZE, ProtFlags::READ | ProtFlags::WRITE, None).unwrap();
+        let sp = setup_stack(
+            &map,
+            &["/app/AppRun".to_string()],
+            &["KEY=VALUE".to_string()],
+            0x400_040,
+            56,
+            6,
+            0x400_f24,
+            0,
+            4096,
+        )
+        .unwrap();
+        assert_eq!(sp % 16, 0);
+        let word = |i: usize| unsafe { std::ptr::read_unaligned((sp + i as u64 * 8) as *const u64) };
+        assert_eq!(word(0), 1, "argc");
+        assert_ne!(word(1), 0, "argv[0]");
+        assert_eq!(word(2), 0, "argv NULL");
+        assert_ne!(word(3), 0, "envp[0]");
+        assert_eq!(word(4), 0, "envp NULL — no hole before auxv");
+        let tags = [3u64, 4, 5, 6, 7, 9, 15, 16, 25, 26, 0];
+        for (i, tag) in tags.iter().enumerate() {
+            assert_eq!(word(5 + i * 2), *tag, "auxv tag {i}");
+        }
+        assert_eq!(word(5 + 1), 0x400_040, "AT_PHDR");
+        assert_eq!(word(5 + 3), 56, "AT_PHENT");
+        assert_eq!(word(5 + 5), 6, "AT_PHNUM");
+        assert_eq!(word(5 + 7), 4096, "AT_PAGESZ");
+        assert_eq!(word(5 + 9), 0, "AT_BASE");
+        assert_eq!(word(5 + 11), 0x400_f24, "AT_ENTRY");
+        assert_eq!(word(5 + 15), 0x13, "AT_HWCAP");
+        assert_eq!(word(5 + 19), 1 << 3, "AT_HWCAP2");
+        assert_ne!(word(5 + 13), 0, "AT_PLATFORM pointer");
+        assert_ne!(word(5 + 17), 0, "AT_RANDOM pointer");
     }
 
     #[test]
