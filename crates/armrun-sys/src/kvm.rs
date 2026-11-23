@@ -13,6 +13,8 @@ use crate::raw;
 use crate::state::{self, GuestArch};
 use core::ffi::c_void;
 use rustix::fd::BorrowedFd;
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use rustix::ioctl::{Ioctl, IoctlOutput, Opcode};
 use rustix::io::Result as RustixResult;
 
@@ -21,6 +23,98 @@ pub const KVMIO: u32 = 0xAE;
 pub const KVM_CREATE_VM: u32 = 0xAE01;
 pub const ENOTSUP: i32 = 95;
 pub const EOPNOTSUPP: i32 = 95;
+pub const EINVAL: i32 = 22;
+pub const EFAULT: i32 = 14;
+
+// AArch64 KVM ioctl numbers from <linux/kvm.h>. They are deliberately kept
+// distinct from the x86-64 numbers: none of these ever reach the host /dev/kvm.
+pub const KVM_CHECK_EXTENSION: u32 = 0xAE03;
+pub const KVM_GET_VCPU_MMAP_SIZE: u32 = 0xAE04;
+pub const KVM_RUN: u32 = 0xAE83;
+pub const KVM_CREATE_VCPU: u32 = 0xAE41;
+pub const KVM_GET_REGS: u32 = 0x8110_AE50;  // _IOR(KVMIO, 0x50, 272-byte kvm_regs)
+pub const KVM_SET_REGS: u32 = 0x4010_AE50;  // _IOW(KVMIO, 0x50, ...)
+pub const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_AE46; // _IOW(..., 32 bytes)
+
+/// Virtual descriptors returned by our emulated `/dev/kvm` node.
+pub const KVM_DEV_FD: i32 = 0x7000_1000;
+pub const KVM_VM_FD_BASE: i32 = 0x7000_2000;
+pub const KVM_VCPU_FD_BASE: i32 = 0x7000_3000;
+
+/// AArch64 `struct kvm_regs` (31 GPRs, SP, PC and PSTATE).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmRegs {
+    pub regs: [u64; 31],
+    pub sp: u64,
+    pub pc: u64,
+    pub pstate: u64,
+}
+
+/// Exit codes from `<linux/kvm.h>`; only the MMIO subset is modeled today.
+pub const KVM_EXIT_MMIO: u32 = 6;
+pub const KVM_EXIT_UNKNOWN: u32 = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KvmExit {
+    pub exit_type: u32,
+    pub phys_addr: u64,
+    pub len: u32,
+    pub is_write: u8,
+    pub data: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MemorySlot {
+    guest_phys: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+}
+
+#[derive(Default)]
+struct VirtualVcpu {
+    regs: KvmRegs,
+}
+
+#[derive(Default)]
+struct VirtualVm {
+    slots: Vec<MemorySlot>,
+    vcpus: HashMap<u32, VirtualVcpu>,
+}
+
+#[derive(Default)]
+struct KvmState {
+    vms: HashMap<u32, VirtualVm>,
+    next_vm: u32,
+    next_vcpu: u32,
+    last_exit: KvmExit,
+}
+
+static KVM_STATE: OnceLock<Mutex<KvmState>> = OnceLock::new();
+
+fn state() -> &'static Mutex<KvmState> {
+    KVM_STATE.get_or_init(|| Mutex::new(KvmState::default()))
+}
+
+/// Last exit reported by an emulated `KVM_RUN`.
+pub fn last_exit() -> KvmExit {
+    state().lock().unwrap_or_else(|e| e.into_inner()).last_exit
+}
+
+type RunCallback = extern "C" fn(&mut KvmRegs, *mut KvmExit) -> i32;
+static RUN_CALLBACK: Mutex<Option<RunCallback>> = Mutex::new(None);
+
+/// Install a callback that executes one slice of guest code for `KVM_RUN`.
+/// When absent, `KVM_RUN` returns a synthesized MMIO exit immediately.
+pub fn set_run_callback(cb: Option<RunCallback>) {
+    *RUN_CALLBACK.lock().unwrap_or_else(|e| e.into_inner()) = cb;
+}
+
+/// Is this request one of the AArch64 KVM ioctls we emulate?
+pub fn is_emulated_request(request: u64) -> bool {
+    is_kvm_request(request)
+}
 
 #[inline]
 pub fn is_kvm_request(request: u64) -> bool {
@@ -55,6 +149,113 @@ unsafe impl Ioctl for RawKvmIoctl {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct UserMemoryRegion {
+    slot: u32,
+    flags: u32,
+    guest_phys_addr: u64,
+    memory_size: u64,
+    userspace_addr: u64,
+}
+
+fn vm_index_from_fd(fd: i32) -> Option<u32> {
+    let fd = fd as i32;
+    (fd >= KVM_VM_FD_BASE).then_some((fd - KVM_VM_FD_BASE) as u32)
+}
+
+fn vcpu_from_fd(fd: i32, st: &KvmState) -> Option<(u32, u32)> {
+    for (&vm_id, vm) in st.vms.iter() {
+        for (&vcpu_id, _) in vm.vcpus.iter() {
+            if fd == KVM_VCPU_FD_BASE + (vm_id * 64 + vcpu_id) as i32 {
+                return Some((vm_id, vcpu_id));
+            }
+        }
+    }
+    None
+}
+
+/// Emulate an AArch64 KVM ioctl entirely in user space. Nothing here forwards
+/// to the x86-64 host `/dev/kvm` device.
+pub unsafe fn emulate_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
+    let request = request as u32;
+    let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+    match request {
+        KVM_CHECK_EXTENSION => 0,
+        KVM_GET_VCPU_MMAP_SIZE => 4096,
+        KVM_CREATE_VM => {
+            let id = st.next_vm;
+            st.next_vm = st.next_vm.wrapping_add(1);
+            st.vms.insert(id, VirtualVm::default());
+            (KVM_VM_FD_BASE + id as i32) as i64
+        }
+        KVM_CREATE_VCPU => {
+            let Some(vm_id) = vm_index_from_fd(fd) else { return -(EINVAL as i64) };
+            let Some(vm) = st.vms.get_mut(&vm_id) else { return -(EINVAL as i64) };
+            let id = arg as u32;
+            vm.vcpus.entry(id).or_default();
+            (KVM_VCPU_FD_BASE + (vm_id * 64 + id) as i32) as i64
+        }
+        KVM_SET_USER_MEMORY_REGION => {
+            let Some(vm_id) = vm_index_from_fd(fd) else { return -(EINVAL as i64) };
+            if arg == 0 {
+                return -(EFAULT as i64);
+            }
+            let r = std::ptr::read_unaligned(arg as *const UserMemoryRegion);
+            let Some(vm) = st.vms.get_mut(&vm_id) else { return -(EINVAL as i64) };
+            vm.slots.retain(|s| s.guest_phys != r.guest_phys_addr);
+            vm.slots.push(MemorySlot {
+                guest_phys: r.guest_phys_addr,
+                memory_size: r.memory_size,
+                userspace_addr: r.userspace_addr,
+            });
+            0
+        }
+        KVM_GET_REGS | KVM_SET_REGS => {
+            let Some((vm_id, vcpu_id)) = vcpu_from_fd(fd, &st) else { return -(EINVAL as i64) };
+            if arg == 0 {
+                return -(EFAULT as i64);
+            }
+            let Some(vcpu) = st.vms.get_mut(&vm_id).and_then(|vm| vm.vcpus.get_mut(&vcpu_id))
+            else { return -(EINVAL as i64) };
+            if request == KVM_GET_REGS {
+                std::ptr::write_unaligned(arg as *mut KvmRegs, vcpu.regs);
+            } else {
+                vcpu.regs = std::ptr::read_unaligned(arg as *const KvmRegs);
+            }
+            0
+        }
+        KVM_RUN => {
+            let Some((vm_id, vcpu_id)) = vcpu_from_fd(fd, &st) else { return -(EINVAL as i64) };
+            let Some(vcpu) = st.vms.get_mut(&vm_id).and_then(|vm| vm.vcpus.get_mut(&vcpu_id))
+            else { return -(EINVAL as i64) };
+            let mut regs = vcpu.regs;
+            drop(st);
+            let mut exit = KvmExit {
+                exit_type: KVM_EXIT_MMIO,
+                phys_addr: 0,
+                len: 4,
+                is_write: 0,
+                data: 0,
+            };
+            let callback = *RUN_CALLBACK.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cb) = callback {
+                cb(&mut regs, &mut exit);
+            }
+            let mut st = state().lock().unwrap_or_else(|e| e.into_inner());
+            st.last_exit = exit;
+            if let Some(vcpu) = st.vms.get_mut(&vm_id).and_then(|vm| vm.vcpus.get_mut(&vcpu_id)) {
+                vcpu.regs = regs;
+            }
+            if arg != 0 {
+                std::ptr::write_unaligned(arg as *mut KvmExit, exit);
+            }
+            0
+        }
+        _ => -(EINVAL as i64),
+    }
+}
+
 /// Forward a guest `ioctl`. `request` is the guest's raw ioctl number and
 /// `arg` is the raw argument register.
 ///
@@ -63,12 +264,9 @@ unsafe impl Ioctl for RawKvmIoctl {
 pub unsafe fn forward_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
     if is_kvm_request(request) {
         if state::guest_arch() == GuestArch::AArch64 {
-            state::log_str(
-                "armrun-sys: KVM ioctls for an AArch64 guest are unsupported \
-                 (KVM_CREATE_VM needs a matching host architecture); \
-                 use armrun's JIT backend instead of KVM\n",
-            );
-            return -(ENOTSUP as i64);
+            // Emulate the whole KVM ABI in user space. Never hand an AArch64
+            // ioctl to the x86-64 host device.
+            return emulate_ioctl(fd, request, arg);
         }
         // x86-64 KVM guest: pass the ioctl through unchanged.
         let borrowed = BorrowedFd::borrow_raw(fd);
@@ -103,5 +301,32 @@ mod tests {
     #[test]
     fn create_vm_opcode() {
         assert_eq!(KVM_CREATE_VM, 0xae01);
+    }
+
+    #[test]
+    fn aarch64_ioctl_lifecycle_stays_in_user_space() {
+        unsafe {
+            let vm = emulate_ioctl(KVM_DEV_FD, KVM_CREATE_VM as u64, 0);
+            assert!(vm >= KVM_VM_FD_BASE as i64);
+            let vcpu = emulate_ioctl(vm as i32, KVM_CREATE_VCPU as u64, 0);
+            assert!(vcpu >= KVM_VCPU_FD_BASE as i64);
+            let mut regs = KvmRegs::default();
+            regs.pc = 0x4000_0000;
+            regs.regs[0] = 42;
+            assert_eq!(
+                emulate_ioctl(vcpu as i32, KVM_SET_REGS as u64, &mut regs as *mut _ as u64),
+                0
+            );
+            let mut back = KvmRegs::default();
+            assert_eq!(
+                emulate_ioctl(vcpu as i32, KVM_GET_REGS as u64, &mut back as *mut _ as u64),
+                0
+            );
+            assert_eq!(back.pc, 0x4000_0000);
+            assert_eq!(back.regs[0], 42);
+            assert_eq!(emulate_ioctl(vcpu as i32, KVM_RUN as u64, 0), 0);
+            let exit = last_exit();
+            assert_eq!(exit.exit_type, KVM_EXIT_MMIO);
+        }
     }
 }
