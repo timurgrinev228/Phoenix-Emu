@@ -22,20 +22,25 @@ pub const ENVP_ENV: &str = "ARMRUN_GUEST_ENVP";
 /// Return true if the file begins with an ELF64 little-endian header whose
 /// `e_machine` is `EM_AARCH64`.
 pub fn is_aarch64_elf(path: &[u8]) -> bool {
+    unsafe { is_aarch64_elf_at(AT_FDCWD, path) }
+}
+
+/// `execveat` resolves relative paths against `dirfd`, not the current
+/// directory. Detection must use the same directory or a relative AArch64
+/// target is misclassified and handed to the host kernel unchanged.
+unsafe fn is_aarch64_elf_at(dirfd: i64, path: &[u8]) -> bool {
     let cstr = match CStr::from_bytes_until_nul(path) {
         Ok(s) => s,
         Err(_) => return false,
     };
     // Raw syscalls here keep this helper independent of rustix fd traits.
-    let fd = unsafe {
-        raw::syscall4(
-            raw::SYS_OPENAT,
-            AT_FDCWD as u64, // AT_FDCWD
-            cstr.as_ptr() as u64,
-            0,   // O_RDONLY
-            0,   // mode
-        )
-    };
+    let fd = raw::syscall4(
+        raw::SYS_OPENAT,
+        dirfd as u64,
+        cstr.as_ptr() as u64,
+        0, // O_RDONLY
+        0, // mode
+    );
     if fd < 0 {
         return false;
     }
@@ -66,9 +71,17 @@ fn hex(bytes: &[u8]) -> String {
 /// Decode a guest `char **`. Each entry is a NUL-terminated string in guest
 /// memory; the array itself is NUL-terminated.
 unsafe fn read_string_array(base: u64, max_items: usize) -> Result<Vec<Vec<u8>>, i32> {
+    // Linux accepts NULL argv/envp; treat them as empty arrays instead of
+    // faulting on address 0.
+    if base == 0 {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for i in 0..max_items {
-        let p = memory::read_u64(base + (i as u64) * 8)?;
+        let slot = base
+            .checked_add((i as u64) * 8)
+            .ok_or(-14)?; // EFAULT
+        let p = memory::read_u64(slot)?;
         if p == 0 {
             break;
         }
@@ -95,6 +108,16 @@ fn encode_array(items: &[Vec<u8>]) -> String {
     hex(&flat)
 }
 
+/// True for an internal marker entry (`NAME=value`), including a stale one
+/// inherited from a previous translation.
+fn is_internal_env(item: &[u8], name: &str) -> bool {
+    let body = item.strip_suffix(b"\0").unwrap_or(item);
+    let prefix = name.as_bytes();
+    body.len() > prefix.len()
+        && &body[..prefix.len()] == prefix
+        && body[prefix.len()] == b'='
+}
+
 /// Handle a guest `execve`/`execveat`. Returns a syscall-style result; on
 /// success this never returns because the host process is replaced.
 pub unsafe fn handle_exec(ctx: *mut armrun_ir::CpuState, is_execveat: bool) -> i64 {
@@ -107,18 +130,15 @@ pub unsafe fn handle_exec(ctx: *mut armrun_ir::CpuState, is_execveat: bool) -> i
         Ok(p) => p,
         Err(e) => return e as i64,
     };
-    let argv = match read_string_array(argv_addr, 4096) {
-        Ok(v) => v,
-        Err(e) => return e as i64,
-    };
-    let envp = match read_string_array(envp_addr, 4096) {
-        Ok(v) => v,
-        Err(e) => return e as i64,
-    };
-
-    let aarch64 = state::guest_arch() == GuestArch::AArch64 && is_aarch64_elf(&path);
+    // `execveat` resolves a relative path against dirfd; detection must do the
+    // same or the child is misclassified and never rewrapped.
+    let dirfd = if is_execveat { c.x[3] as i64 } else { AT_FDCWD };
+    let aarch64 = state::guest_arch() == GuestArch::AArch64
+        && unsafe { is_aarch64_elf_at(dirfd, &path) };
     if !aarch64 {
-        // Not our binary: hand it straight to the host kernel.
+        // Not our binary: hand it straight to the host kernel with the
+        // original argv/envp. Reading them first would fault on pointers the
+        // kernel accepts (e.g. NULL argv/envp).
         if is_execveat {
             return raw::syscall5(
                 raw::SYS_EXECVEAT,
@@ -131,6 +151,21 @@ pub unsafe fn handle_exec(ctx: *mut armrun_ir::CpuState, is_execveat: bool) -> i
         }
         return raw::syscall3(raw::SYS_EXECVE, path_addr, argv_addr, envp_addr);
     }
+
+    let argv = match read_string_array(argv_addr, 4096) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let envp = match read_string_array(envp_addr, 4096) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    // Internal markers are ours. Drop stale ones so the child gets exactly
+    // one fresh pair, in both the environment and the encoded snapshot.
+    let envp: Vec<Vec<u8>> = envp
+        .into_iter()
+        .filter(|item| !is_internal_env(item, ARGV_ENV) && !is_internal_env(item, ENVP_ENV))
+        .collect();
 
     let self_path = match std::env::current_exe() {
         Ok(p) => p,
@@ -211,5 +246,13 @@ mod tests {
     #[test]
     fn non_elf_path_is_not_aarch64() {
         assert!(!is_aarch64_elf(b"/definitely/not/a/file\0"));
+    }
+
+    #[test]
+    fn internal_env_markers_are_recognized_exactly() {
+        assert!(is_internal_env(b"ARMRUN_GUEST_ARGV=00\0", ARGV_ENV));
+        assert!(is_internal_env(b"ARMRUN_GUEST_ENVP=\0", ENVP_ENV));
+        assert!(!is_internal_env(b"ARMRUN_GUEST_ARGVX=00\0", ARGV_ENV));
+        assert!(!is_internal_env(b"XARMRUN_GUEST_ARGV=00\0", ARGV_ENV));
     }
 }
