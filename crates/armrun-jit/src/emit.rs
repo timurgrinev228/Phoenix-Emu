@@ -603,6 +603,19 @@ impl Emitter {
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
             }
+            IrOp::AndImm { rd, rn, imm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.and(rax, *imm as i32)?;
+                if *rd == 31 {
+                    // Logical instructions encode SP as register 31.
+                    a.mov(rbp, rax)?;
+                    a.mov(gs(OFF_SP), rax)?;
+                } else {
+                    self.store_reg(&mut a, *rd, rax)?;
+                }
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::Orr { rd, rn, rm, flags } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
