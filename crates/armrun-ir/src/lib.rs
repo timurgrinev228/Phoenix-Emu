@@ -346,4 +346,6 @@ pub mod syscalls {
     pub const SET_TID_ADDRESS: u64 = 96;
     pub const ARCH_PRCTL: u64 = 122;
     pub const PRCTL: u64 = 167;
+    /// AArch64 `__NR_uname` (asm-generic; x86_64 uses 63).
+    pub const UNAME: u64 = 160;
 }
