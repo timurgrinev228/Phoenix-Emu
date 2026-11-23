@@ -851,6 +851,16 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::Uxt { rd, rn, width } => {
+                self.load_reg(&mut a, *rn, rax)?;
+                match *width {
+                    8 => { a.movzx(eax, al)?; }
+                    16 => { a.movzx(eax, ax)?; }
+                    32 => { a.mov(eax, eax)?; }
+                    _ => return Err(JitError::Unsupported("Uxt width")),
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Sext { rd, rn, width } => {
                 self.load_reg(&mut a, *rn, rax)?;
                 match *width {
