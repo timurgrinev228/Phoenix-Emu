@@ -855,6 +855,23 @@ impl Emitter {
                 }
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::LoadPre { rt, base, disp, size, signed } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::StorePre { rt, base, disp, size } => {
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                store_mem(&mut a, rdx, 0, rax, *size)?;
+            }
             IrOp::StorePost { rt, base, disp, size } => {
                 let v = self.load_reg(&mut a, *rt, rax)?;
                 let b = self.load_reg(&mut a, *base, rdx)?;
