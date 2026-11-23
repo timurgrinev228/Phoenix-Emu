@@ -1254,6 +1254,10 @@ impl Emitter {
                 a.movq(rax, xmm0)?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
+            IrOp::NeonZero { vd } => {
+                a.pxor(xmm0, xmm0)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonLoad { vt, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
