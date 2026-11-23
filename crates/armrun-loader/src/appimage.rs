@@ -166,7 +166,7 @@ fn cache_root() -> PathBuf {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     home.unwrap_or_else(|| PathBuf::from("/tmp"))
         .join(".cache")
-        .join("armrun")
+        .join("phoenix-emu")
         .join("appimage")
 }
 
