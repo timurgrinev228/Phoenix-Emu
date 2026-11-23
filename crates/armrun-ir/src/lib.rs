@@ -278,6 +278,8 @@ pub enum IrOp {
     NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32 },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32 },
+    /// MOVI Vd.<T>, #0: zero the whole 128-bit vector register.
+    NeonZero { vd: u8 },
 
     /// Fallback: raw 32-bit guest instruction, handled by the interpreter.
     Raw(u32),
