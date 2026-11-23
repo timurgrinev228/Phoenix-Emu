@@ -13,6 +13,9 @@ use crate::elf::{compute_payload_offset, parse_elf_header};
 pub const APPIMAGE_MAGIC: &[u8; 3] = b"AI\x02";
 /// Squashfs superblock magic.
 pub const SQUASHFS_MAGIC: &[u8; 4] = b"hsqs";
+/// Upper bound for the ELF header bytes read to locate the payload. Prevents a
+/// hostile `e_shoff`/`e_shnum` pair from forcing a huge allocation.
+const MAX_ELF_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Errors produced by the AppImage reader.
 #[derive(Debug)]
@@ -200,7 +203,8 @@ fn read_elf_header(file: &mut fs::File, file_len: u64) -> Result<Vec<u8>, AppIma
         // Include a few bytes of the payload so the SquashFS magic at the
         // computed offset can be verified without a second read.
         .saturating_add(16)
-        .min(file_len);
+        .min(file_len)
+        .min(MAX_ELF_HEADER_BYTES);
     let mut buf = vec![0u8; need as usize];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut buf)?;
@@ -215,6 +219,67 @@ fn safe_relative(path: &Path) -> Result<PathBuf, AppImageError> {
         }
     }
     Ok(rel.to_path_buf())
+}
+
+/// Reject symlink targets that leave the extraction root. Absolute targets are
+/// never safe: they would redirect any later write to an arbitrary host path.
+fn safe_link_target(root: &Path, dest: &Path, target: &Path) -> Result<(), AppImageError> {
+    if target.is_absolute() {
+        return Err(AppImageError::Invalid(format!(
+            "absolute symlink target in squashfs: {} -> {}",
+            dest.display(),
+            target.display()
+        )));
+    }
+    let rel = dest.strip_prefix(root).unwrap_or(dest);
+    let mut depth = rel.parent().map_or(0, |p| p.components().count());
+    for c in target.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    AppImageError::Invalid(format!(
+                        "symlink escapes extraction root: {} -> {}",
+                        dest.display(),
+                        target.display()
+                    ))
+                })?;
+            }
+            _ => {
+                return Err(AppImageError::Invalid(format!(
+                    "unsafe symlink target: {} -> {}",
+                    dest.display(),
+                    target.display()
+                )))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Ensure no existing path component between `root` and `dest` is a symlink.
+/// Without this check a symlink entry extracted earlier can redirect a later
+/// file write outside the cache directory even though the entry path itself is
+/// relative and passes [`safe_relative`].
+fn ensure_no_symlink_ancestors(root: &Path, dest: &Path) -> Result<(), AppImageError> {
+    let rel = dest.strip_prefix(root).unwrap_or(dest);
+    let mut cur = root.to_path_buf();
+    for c in rel.components() {
+        cur.push(c);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(AppImageError::Invalid(format!(
+                    "refusing to write through symlink in squashfs: {}",
+                    cur.display()
+                )))
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 fn set_mode(path: &Path, mode: u16) {
@@ -255,9 +320,11 @@ fn extract_all(root: &Path, path: &Path, offset: u64) -> Result<(), AppImageErro
         let dest = root.join(rel);
         match &node.inner {
             InnerNode::Dir(_) => {
+                ensure_no_symlink_ancestors(root, &dest)?;
                 fs::create_dir_all(&dest)?;
             }
             InnerNode::File(f) => {
+                ensure_no_symlink_ancestors(root, &dest)?;
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent)?;
                 }
@@ -268,7 +335,9 @@ fn extract_all(root: &Path, path: &Path, offset: u64) -> Result<(), AppImageErro
                 set_mode(&dest, node.header.permissions);
             }
             InnerNode::Symlink(link) => {
+                safe_link_target(root, &dest, &link.link)?;
                 if let Some(parent) = dest.parent() {
+                    ensure_no_symlink_ancestors(root, parent)?;
                     fs::create_dir_all(parent)?;
                 }
                 #[cfg(unix)]
@@ -292,8 +361,18 @@ fn find_apprun(root: &Path) -> Option<PathBuf> {
     }
     fn walk(dir: &Path) -> Option<PathBuf> {
         for entry in fs::read_dir(dir).ok()? {
-            let p = entry.ok()?.path();
-            if p.is_dir() {
+            let entry = entry.ok()?;
+            let p = entry.path();
+            // Never follow symlinked directories: a crafted image could create
+            // a loop and make this walk recurse forever.
+            let ft = entry.file_type().ok()?;
+            if ft.is_symlink() {
+                if p.file_name().map_or(false, |n| n == "AppRun") {
+                    return Some(p);
+                }
+                continue;
+            }
+            if ft.is_dir() {
                 if let Some(found) = walk(&p) {
                     return Some(found);
                 }
@@ -324,7 +403,7 @@ pub fn try_open_appimage(path: impl AsRef<Path>) -> Result<AppImage, AppImageErr
     let header = read_elf_header(&mut file, len)?;
     let offset = compute_payload_offset(&header)
         .map_err(|e| AppImageError::Invalid(format!("{e}")))?;
-    if offset + 96 > len {
+    if offset.checked_add(96).map_or(true, |end| end > len) {
         return Err(AppImageError::Invalid(format!(
             "payload offset {offset} is past end of file ({len})"
         )));
@@ -342,6 +421,23 @@ pub fn try_open_appimage(path: impl AsRef<Path>) -> Result<AppImage, AppImageErr
     let root = cache_root();
     fs::create_dir_all(&root)?;
     let final_dir = root.join(&hash);
+
+    // Reuse a complete cache entry. Besides avoiding needless extraction this
+    // removes the remove-then-rename race between concurrent runs of the same
+    // AppImage.
+    if let Some(apprun) = find_apprun(&final_dir) {
+        return Ok(AppImage {
+            source: path,
+            dir: final_dir,
+            apprun,
+            hash,
+            payload_offset: offset,
+        });
+    }
+    if final_dir.exists() {
+        fs::remove_dir_all(&final_dir)?;
+    }
+
     let temp_dir = root.join(format!(".tmp-{hash}-{}", std::process::id()));
     if temp_dir.exists() {
         let _ = fs::remove_dir_all(&temp_dir);
@@ -355,37 +451,36 @@ pub fn try_open_appimage(path: impl AsRef<Path>) -> Result<AppImage, AppImageErr
 
     let apprun_temp = find_apprun(&temp_dir)
         .ok_or_else(|| AppImageError::Invalid("AppRun not found in AppImage".into()))?;
-    // Expand `$APPDIR` for consumers that exec AppRun without a shell.
+    // Expand `$APPDIR` for consumers that exec AppRun without a shell. Use the
+    // final cache path directly: the temp dir is renamed away below, so any
+    // embedded temp path would be stale.
     if let Ok(content) = fs::read_to_string(&apprun_temp) {
         if content.contains("$APPDIR") {
-            let appdir = temp_dir.to_string_lossy();
+            let appdir = final_dir.to_string_lossy();
             let expanded = content
                 .replace("${APPDIR}", &*appdir)
                 .replace("$APPDIR", &*appdir);
-            // Re-expand against the final path after the atomic rename below.
             let _ = fs::write(&apprun_temp, expanded);
         }
     }
     mark_executable(&apprun_temp);
 
-    if final_dir.exists() {
-        let _ = fs::remove_dir_all(&final_dir);
-    }
     if let Err(e) = fs::rename(&temp_dir, &final_dir) {
         let _ = fs::remove_dir_all(&temp_dir);
+        // Another process may have published the same cache entry meanwhile.
+        if let Some(apprun) = find_apprun(&final_dir) {
+            return Ok(AppImage {
+                source: path,
+                dir: final_dir,
+                apprun,
+                hash,
+                payload_offset: offset,
+            });
+        }
         return Err(e.into());
     }
 
     let apprun = find_apprun(&final_dir).unwrap_or_else(|| final_dir.join("AppRun"));
-    // Fix paths embedded during expansion now that the directory has its final name.
-    if let Ok(content) = fs::read_to_string(&apprun) {
-        if content.contains(&*temp_dir.to_string_lossy()) {
-            let expanded = content.replace(&*temp_dir.to_string_lossy(), &*final_dir.to_string_lossy());
-            let _ = fs::write(&apprun, expanded);
-            mark_executable(&apprun);
-        }
-    }
-
     Ok(AppImage {
         source: path,
         dir: final_dir,
@@ -405,6 +500,8 @@ mod tests {
         b[0..4].copy_from_slice(b"\x7fELF");
         b[4] = 2;
         b[5] = 1;
+        b[6] = 1; // EI_VERSION, required by parse_elf_header
+        b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
         b[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
         b[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AARCH64
         b[24..32].copy_from_slice(&0x400_000u64.to_le_bytes());
@@ -449,5 +546,14 @@ mod tests {
             PathBuf::from("usr/lib/x.so")
         );
         assert!(safe_relative(Path::new("/../evil")).is_err());
+    }
+
+    #[test]
+    fn symlink_targets_cannot_escape_extraction_root() {
+        let root = Path::new("/cache/app");
+        let dest = root.join("usr/lib/x");
+        assert!(safe_link_target(root, &dest, Path::new("../../../../etc/passwd")).is_err());
+        assert!(safe_link_target(root, &dest, Path::new("/etc/passwd")).is_err());
+        assert!(safe_link_target(root, &dest, Path::new("../y")).is_ok());
     }
 }
