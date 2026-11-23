@@ -1509,6 +1509,12 @@ pub(crate) fn emit_block(block: &IrBlock, features: CpuFeatures) -> Result<EmitO
     let mut e = Emitter::new(block, features);
     e.prologue()?;
     for (index, op) in block.ops.iter().enumerate() {
+        // `eliminate_dead_flags` can drop ops, so advancing by 4 per emitted
+        // op makes cur_pc drift from the real guest PC. BL uses cur_pc + 4 as
+        // the guest return address, so the drift corrupts returns to callers.
+        if let Some(&(_, guest_pc)) = block.pc_map.get(index) {
+            e.cur_pc = guest_pc;
+        }
         e.pc_map.push((e.code.len() as u32, e.cur_pc));
         e.emit_op(op).map_err(|err| {
             JitError::Iced(format!("op {index} at {:#x} ({op:?}): {err:?}", e.cur_pc))
