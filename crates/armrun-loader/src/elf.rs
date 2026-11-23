@@ -273,7 +273,12 @@ pub struct LoadedImage {
 impl LoadedImage {
     /// Build the initial `CpuState` (entry, SP and TPIDR_EL0 are pre-filled).
     pub fn cpu_state(&self) -> CpuState {
-        CpuState::new(self.loader_entry.unwrap_or(self.entry), self.sp, self.tls)
+        let mut state = CpuState::new(self.loader_entry.unwrap_or(self.entry), self.sp, self.tls);
+        if self.loader_entry.is_some() {
+            // Dynamic-loader entry receives the initial stack pointer in X0.
+            state.x[0] = self.sp;
+        }
+        state
     }
 
     /// Translate a guest address to a host pointer inside one of our mappings.
@@ -977,9 +982,11 @@ fn setup_stack(
         (7, base),
         (9, entry),
         (15, platform_addr),
+        // LSE atomics (LDADD/SWP/LDCLR) are not decoded yet; advertise only
+        // the baseline features so glibc uses LDXR/STXR loops instead.
         (16, (1u64 << 0) | (1u64 << 1) | (1u64 << 4)), // FP | ASIMD | CRC32
         (25, random_addr),
-        (26, 1u64 << 3), // AT_HWCAP2: ATOMICS
+        (26, 0), // AT_HWCAP2: no LSE atomics
         (0, 0),
     ];
     for (tag, val) in aux.iter().rev() {
@@ -1072,7 +1079,7 @@ mod tests {
         assert_eq!(word(5 + 9), 0, "AT_BASE");
         assert_eq!(word(5 + 11), 0x400_f24, "AT_ENTRY");
         assert_eq!(word(5 + 15), 0x13, "AT_HWCAP");
-        assert_eq!(word(5 + 19), 1 << 3, "AT_HWCAP2");
+        assert_eq!(word(5 + 19), 0, "AT_HWCAP2");
         assert_ne!(word(5 + 13), 0, "AT_PLATFORM pointer");
         assert_ne!(word(5 + 17), 0, "AT_RANDOM pointer");
     }
