@@ -170,6 +170,9 @@ pub enum IrOp {
     AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    /// Bitwise AND with an expanded AArch64 bitmask immediate.
+    /// rd == 31 means the stack pointer (SP), not the zero register.
+    AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
     Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Movz { rd: RegIndex, imm: u16, shift: u32 },
