@@ -207,6 +207,8 @@ pub enum IrOp {
     Movn { rd: RegIndex, imm: u64 },
     Movz { rd: RegIndex, imm: u16, shift: u32 },
     Movk { rd: RegIndex, imm: u16, shift: u32 },
+    /// UXTB/UXTH/UXTW: zero-extend a narrow subregister.
+    Uxt { rd: RegIndex, rn: RegIndex, width: u32 },
     /// BFM/BFXIL/BFI: insert `width` low bits of rn at bit `lsb` of rd.
     Bfi { rd: RegIndex, rn: RegIndex, lsb: u32, width: u32, sf: bool },
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
