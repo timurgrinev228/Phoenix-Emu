@@ -180,9 +180,17 @@ struct Slot {
 }
 
 static SLOTS: OnceLock<[Slot; POOL_SIZE]> = OnceLock::new();
+// Serializes "find free slot" with "publish entry" (and with unregister).
+// Without it two concurrent registrations can both observe the same empty
+// slot and overwrite each other's trampoline.
+static ALLOC_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn slots() -> &'static [Slot; POOL_SIZE] {
     SLOTS.get_or_init(|| std::array::from_fn(|_| Slot { entry: RwLock::new(None) }))
+}
+
+fn alloc_lock() -> &'static Mutex<()> {
+    ALLOC_LOCK.get_or_init(|| Mutex::new(()))
 }
 
 // ---- current-guest-context bridge (thread local, set by main/JIT) ---------
@@ -290,6 +298,7 @@ impl TrampolinePool {
     where
         C: GuestCall + Sync + 'static,
     {
+        let _alloc_guard = alloc_lock().lock().unwrap();
         let id = self.allocate_id().ok_or(TrampolineError::PoolFull)?;
         let layout = build_layout(spec.args);
         let entry = TrampolineEntry {
@@ -314,6 +323,7 @@ impl TrampolinePool {
 
     /// Remove a registration and free its native slot.
     pub fn unregister(&self, desc: &TrampolineDescriptor, code: &mut dyn CodeSlot) {
+        let _alloc_guard = alloc_lock().lock().unwrap();
         let id = desc.id as usize;
         if id < POOL_SIZE {
             *slots()[id].entry.write().unwrap() = None;
