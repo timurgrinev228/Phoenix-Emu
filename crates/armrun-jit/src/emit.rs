@@ -1504,6 +1504,20 @@ fn store_mem(
     Ok(())
 }
 
+/// Bytes that spill every hot guest register (and SP) into `CpuState`.
+///
+/// Chain trampolines must do this before popping the host callee-saved frame:
+/// those pops restore the *entry* value of rbx/r12/r13/... which can be older
+/// than the value computed inside the current block.
+pub(crate) fn hot_spill_bytes() -> Result<Vec<u8>, JitError> {
+    let mut a = CodeAssembler::new(64)?;
+    for i in 0..7u8 {
+        a.mov(gs(CpuState::reg_offset(i)), hot_reg(i).unwrap())?;
+    }
+    a.mov(gs(OFF_SP), rbp)?;
+    Ok(a.assemble_options(0, BlockEncoderOptions::NONE)?.inner.code_buffer)
+}
+
 /// Public (crate-private) entry point used by `Jit::compile`.
 pub(crate) fn emit_block(block: &IrBlock, features: CpuFeatures) -> Result<EmitOutput, JitError> {
     let mut e = Emitter::new(block, features);
