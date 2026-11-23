@@ -5,6 +5,16 @@
 //! `rustix` (which uses raw syscalls on the `linux_raw` backend) or through
 //! hand-written `#[repr(C)]` structures plus `rustix::ioctl::Ioctl`.
 
+//! ## AArch64 system guests
+//!
+//! The x86-64 `driver` below talks to a real host `/dev/kvm` and is only for
+//! x86 guests. When an AArch64 system binary such as `qemu-system-aarch64`
+//! runs under armrun, its `KVM_*` ioctls are intercepted by `armrun-sys` and
+//! emulated in user space; no AArch64 ioctl is ever forwarded to the x86-64
+//! host device. This crate currently provides only the shared ioctl layouts
+//! for that path. Software stage-1 translation, EL1 system-register modeling
+//! and virtio-gpu BLOB/dmabuf export are not implemented yet.
+
 #![allow(clippy::doc_markdown)]
 
 pub mod driver;
