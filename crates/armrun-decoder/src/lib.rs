@@ -554,9 +554,6 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
     // size 111 000 opc imm9 Rn Rt; addressing mode in bits 11..10.
     if (word & 0x3F00_0000) == 0x3800_0000 {
         let mode = field(word, 10, 0x3);
-        if mode == 3 {
-            return Some(IrOp::Raw(word)); // pre-index writeback not yet in the IR
-        }
         let size_bits = field(word, 30, 0x3);
         if mode == 2 {
             // Register offset: option/S encode LSL, UXTW, SXTW or SXTX plus
@@ -598,6 +595,9 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
             (2, 0) if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
             (1, 1) => IrOp::LoadPost { rt, base, disp, size, signed: false },
             (2, 1) if size_bits < 3 => IrOp::LoadPost { rt, base, disp, size, signed: true },
+            (0, 3) => IrOp::StorePre { rt, base, disp, size },
+            (1, 3) => IrOp::LoadPre { rt, base, disp, size, signed: false },
+            (2, 3) if size_bits < 3 => IrOp::LoadPre { rt, base, disp, size, signed: true },
             _ => IrOp::Raw(word),
         });
     }
@@ -955,6 +955,7 @@ mod tests {
         // discarded by the emitter while Rn still refers to SP.
         assert!(matches!(d(0xf10043ff), IrOp::SubImm { rd: 31, rn: 32, imm: 16, .. }));
         assert!(matches!(d(0x8b2163e2), IrOp::AddReg { rd: 2, rn: 32, rm: 1, .. }));
+        assert!(matches!(d(0xf8410c20), IrOp::LoadPre { rt: 0, base: 1, disp: 16, size: 8, .. }));
         assert!(matches!(
             d(0x8b020e62),
             IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, sub: false }
@@ -1029,7 +1030,7 @@ mod tests {
         assert!(matches!(d(0xf85f8020), IrOp::Load { rt: 0, base: 1, disp: -8, size: 8, signed: false }));
         assert!(matches!(d(0xf81f8020), IrOp::Store { rt: 0, base: 1, disp: -8, size: 8 }));
         // Pre/post-indexed writeback has no IR representation.
-        assert!(matches!(d(0xf81f8c20), IrOp::Raw(0xf81f8c20)));
+        assert!(matches!(d(0xf81f8c20), IrOp::StorePre { rt: 0, base: 1, disp: -8, size: 8 }));
         assert!(matches!(d(0xf8008420), IrOp::StorePost { rt: 0, base: 1, disp: 8, size: 8 }));
         assert!(matches!(d(0xa9400440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 0 }));
         assert!(matches!(d(0xa9410440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 16 }));
