@@ -10,11 +10,14 @@ use armrun_sys::{
     dispatch, install_handlers, set_current_context, set_gs_base, set_guest_arch,
     GuestArch, HostCallbacks, PcMapEntry,
 };
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
+use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering};
 
 #[derive(Debug)]
 struct Options {
@@ -53,10 +56,16 @@ fn parse_args() -> Result<Options, String> {
             "--cores" => {
                 cores = raw.next().ok_or("--cores requires a value")?.parse()
                     .map_err(|_| "invalid --cores value")?;
+                if cores == 0 {
+                    return Err("--cores must be greater than zero".to_string());
+                }
             }
             "--ram" => {
                 ram_mb = raw.next().ok_or("--ram requires a value")?.parse()
                     .map_err(|_| "invalid --ram value")?;
+                if ram_mb == 0 {
+                    return Err("--ram must be greater than zero".to_string());
+                }
             }
             "--quiet" | "-q" => quiet = true,
             "--trace" | "-v" => quiet = false,
@@ -87,6 +96,8 @@ fn print_help() {
     println!("  --cores N   Limit guest CPUs via cgroups v2 + sched_setaffinity");
     println!("  --ram M     Memory limit in MiB (cgroups v2 memory.max)");
     println!("  --quiet     Suppress the detailed translator trace on stderr");
+    println!("  --trace     Re-enable the trace after --quiet");
+    println!("  --          Pass all remaining arguments to the guest unchanged");
     println!("  -h, --help  Show this help");
 }
 
@@ -94,13 +105,15 @@ fn print_help() {
 // Globals used by the async-signal-safe callbacks.
 // ---------------------------------------------------------------------------
 
-static mut JIT_PTR: *mut Jit = std::ptr::null_mut();
-static mut CTX_PTR: *mut CpuState = std::ptr::null_mut();
+// Atomic pointers (not `static mut`): the signal path loads them while the
+// main loop is suspended, which must not create a data race.
+static JIT_PTR: AtomicPtr<Jit> = AtomicPtr::new(ptr::null_mut());
+static CTX_PTR: AtomicPtr<CpuState> = AtomicPtr::new(ptr::null_mut());
 
 const MAX_BLOCKS: usize = 4096;
-static mut BLOCK_START: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
-static mut BLOCK_END: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
-static mut BLOCK_GUEST: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
+static BLOCK_START: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
+static BLOCK_END: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
+static BLOCK_GUEST: [AtomicU64; MAX_BLOCKS] = make_atomic_array();
 static BLOCK_COUNT: AtomicU64 = AtomicU64::new(0);
 
 const fn make_atomic_array() -> [AtomicU64; MAX_BLOCKS] {
@@ -113,15 +126,19 @@ fn record_block(entry: u64, len: usize, guest_pc: u64) {
         BLOCK_COUNT.store(MAX_BLOCKS as u64, Ordering::Relaxed);
         return;
     }
-    unsafe {
-        BLOCK_START[idx].store(entry, Ordering::Relaxed);
-        BLOCK_END[idx].store(entry + len as u64, Ordering::Relaxed);
-        BLOCK_GUEST[idx].store(guest_pc, Ordering::Relaxed);
-    }
+    BLOCK_START[idx].store(entry, Ordering::Relaxed);
+    BLOCK_END[idx].store(entry + len as u64, Ordering::Relaxed);
+    BLOCK_GUEST[idx].store(guest_pc, Ordering::Relaxed);
+    // Publish the entry only after its data is visible: the signal handler
+    // reads BLOCK_COUNT first and must never observe a half-written slot.
+    BLOCK_COUNT.store((idx + 1) as u64, Ordering::Release);
 }
 
 unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
-    let n = BLOCK_COUNT.load(Ordering::Relaxed) as usize;
+    if out.is_null() {
+        return -22;
+    }
+    let n = BLOCK_COUNT.load(Ordering::Acquire) as usize;
     for i in 0..n.min(MAX_BLOCKS) {
         let start = BLOCK_START[i].load(Ordering::Relaxed);
         let end = BLOCK_END[i].load(Ordering::Relaxed);
@@ -153,8 +170,8 @@ unsafe extern "C" fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
 
 unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
     loop {
-        let jit = &mut *JIT_PTR;
-        let ctx = &mut *CTX_PTR;
+        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        let ctx = &mut *CTX_PTR.load(Ordering::Acquire);
         match jit.enter(ctx) {
             ExitReason::Stop | ExitReason::Hlt(_) | ExitReason::Brk(_) => break,
             ExitReason::Svc { .. } => ctx.pc += 4,
@@ -236,9 +253,8 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
 fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     let state_ptr = Box::into_raw(state_box);
-    let state = unsafe { &mut *state_ptr };
     unsafe {
-        if let Err(e) = set_gs_base(&state) {
+        if let Err(e) = set_gs_base(&*state_ptr) {
             eprintln!("armrun: arch_prctl(ARCH_SET_GS) failed: {e:?}");
             return 1;
         }
@@ -259,27 +275,29 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
 
     // Own the JIT through a raw pointer: signal callbacks also hold this
     // address, so keeping a second Rust reference in scope would be aliasing
-    // undefined behaviour.
+    // undefined behaviour. Publish the pointers only after initialization.
     let jit_ptr = Box::into_raw(Box::new(Jit::new()));
     unsafe {
-        JIT_PTR = jit_ptr;
-        CTX_PTR = state_ptr;
         (*jit_ptr).set_syscall_handler(syscall_shim);
+        JIT_PTR.store(jit_ptr, Ordering::Release);
+        CTX_PTR.store(state_ptr, Ordering::Release);
     }
 
     let mut budget: u64 = 0;
     let mut code = 0;
     loop {
-        if state.pc == 0 {
+        let pc = unsafe { (*state_ptr).pc };
+        if pc == 0 {
             break;
         }
-        let jit = unsafe { &mut *JIT_PTR };
-        if jit.lookup(state.pc).is_none() {
-            if let Err(e) = compile_at(jit, image, state.pc) {
+        let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
+        if jit.lookup(pc).is_none() {
+            if let Err(e) = compile_at(jit, image, pc) {
                 eprintln!("armrun: {e}");
                 break;
             }
         }
+        let state = unsafe { &mut *state_ptr };
         let at = state.pc;
         trace!("block {at:#x}: enter");
         let reason = jit.enter(state);
@@ -327,13 +345,234 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
 // Entry points
 // ---------------------------------------------------------------------------
 
+/// Read just the ELF identification/header fields. Reading a whole 200 MB
+/// Electron binary here would be needless I/O on every AppImage run.
+fn elf_ident(path: &Path) -> Option<(u16, u16)> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut header = [0u8; 20];
+    file.read_exact(&mut header).ok()?;
+    if header[0..4] != [0x7f, b'E', b'L', b'F']
+        || header[4] != 2 // ELFCLASS64
+        || header[5] != 1 // ELFDATA2LSB
+    {
+        return None;
+    }
+    let e_type = u16::from_le_bytes([header[16], header[17]]);
+    let e_machine = u16::from_le_bytes([header[18], header[19]]);
+    Some((e_type, e_machine))
+}
+
 fn is_aarch64_elf(path: &Path) -> bool {
-    let Ok(bytes) = fs::read(path) else { return false };
-    bytes.len() > 18
-        && bytes[0..4] == [0x7f, b'E', b'L', b'F']
-        && bytes[4] == 2  // ELFCLASS64
-        && bytes[5] == 1  // ELFDATA2LSB
-        && u16::from_le_bytes([bytes[18], bytes[19]]) == 183
+    // ET_EXEC=2, ET_DYN=3 (PIE executables are ET_DYN, same as .so files —
+    // those are filtered by name below, not by e_type).
+    matches!(elf_ident(path), Some((2 | 3, 183)))
+}
+
+fn is_shared_library(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .map_or(false, |n| n.contains(".so"))
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(path)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+/// Minimal shell word splitting: enough for the `VAR=/path` assignments and
+/// `exec "$VAR" ...` lines used by AppRun scripts.
+fn shell_words(line: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut active = false;
+    for ch in line.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            active = true;
+            continue;
+        }
+        match ch {
+            '\\' if quote != Some('\'') => escaped = true,
+            '\'' | '"' if quote == Some(ch) => quote = None,
+            '\'' | '"' if quote.is_none() => {
+                quote = Some(ch);
+                active = true;
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if active {
+                    words.push(std::mem::take(&mut current));
+                    active = false;
+                }
+            }
+            c => {
+                current.push(c);
+                active = true;
+            }
+        }
+    }
+    if active {
+        words.push(current);
+    }
+    words
+}
+
+fn expand_vars(input: &str, root: &Path, vars: &HashMap<String, String>) -> String {
+    fn value(name: &str, root: &str, vars: &HashMap<String, String>) -> String {
+        match name {
+            "APPDIR" | "HERE" => root.to_string(),
+            other => vars.get(other).cloned().unwrap_or_default(),
+        }
+    }
+
+    let root = root.to_string_lossy();
+    let mut out = String::new();
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '$' {
+            out.push(ch);
+            continue;
+        }
+        if chars.peek() == Some(&'{') {
+            chars.next();
+            let mut name = String::new();
+            while let Some(&c) = chars.peek() {
+                chars.next();
+                if c == '}' {
+                    break;
+                }
+                name.push(c);
+            }
+            out.push_str(&value(&name, &root, vars));
+        } else {
+            let mut name = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    name.push(c);
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            if name.is_empty() {
+                out.push('$');
+            } else {
+                out.push_str(&value(&name, &root, vars));
+            }
+        }
+    }
+    out
+}
+
+/// Resolve a (possibly variable-expanded) script token to an AArch64 ELF
+/// inside the AppDir. Absolute paths from the expanded AppRun are accepted,
+/// but nothing outside the AppDir is considered a guest payload.
+fn resolve_script_candidate(root: &Path, token: &str) -> Option<PathBuf> {
+    let token = token.trim_matches(|c: char| c == '\'' || c == '"' || c == ',' || c == ';' || c == ')');
+    if token.is_empty() || token.contains("$(") || token.contains('`') || is_shared_library(Path::new(token)) {
+        return None;
+    }
+    let candidate = if Path::new(token).is_absolute() {
+        PathBuf::from(token)
+    } else {
+        root.join(token)
+    };
+    let root = fs::canonicalize(root).ok()?;
+    let resolved = fs::canonicalize(&candidate).ok()?;
+    if !resolved.starts_with(&root)
+        || resolved.file_name().map_or(true, |n| n == "AppRun")
+        || is_shared_library(&resolved)
+        || !is_aarch64_elf(&resolved)
+    {
+        return None;
+    }
+    Some(resolved)
+}
+
+fn parse_apprun_target(root: &Path, apprun: &Path) -> Option<PathBuf> {
+    let script = fs::read_to_string(apprun).ok()?;
+    if script.len() > 4 * 1024 * 1024 {
+        return None;
+    }
+    let lines: Vec<Vec<String>> = script.lines().map(shell_words).collect();
+
+    // First collect simple NAME=value assignments (e.g. BIN="$APPDIR/app").
+    let mut vars = HashMap::new();
+    for words in &lines {
+        for word in words {
+            if let Some((name, value)) = word.split_once('=') {
+                let valid = !name.is_empty()
+                    && !name.as_bytes()[0].is_ascii_digit()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if valid {
+                    let expanded = expand_vars(value, root, &vars);
+                    if expanded.contains('/') {
+                        vars.insert(name.to_string(), expanded);
+                    }
+                }
+            }
+        }
+    }
+
+    // Prefer the explicit exec target, then any other path mentioned in the
+    // script (some AppRuns use `LD_PRELOAD=` or a wrapper before exec).
+    for words in &lines {
+        if let Some(pos) = words.iter().position(|w| w == "exec") {
+            for word in &words[pos + 1..] {
+                let expanded = expand_vars(word, root, &vars);
+                if let Some(p) = resolve_script_candidate(root, &expanded) {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    for words in &lines {
+        for word in words {
+            let expanded = expand_vars(word, root, &vars);
+            if let Some(p) = resolve_script_candidate(root, &expanded) {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+fn largest_elf_in(dir: &Path, require_executable: bool) -> Option<PathBuf> {
+    let mut best: Option<(u64, PathBuf)> = None;
+    for entry in fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_file()
+            || path.file_name().map_or(true, |n| n == "AppRun")
+            || is_shared_library(&path)
+        {
+            continue;
+        }
+        if require_executable && !is_executable_file(&path) {
+            continue;
+        }
+        if !is_aarch64_elf(&path) {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if best.as_ref().map_or(true, |(old, _)| len > *old) {
+            best = Some((len, path));
+        }
+    }
+    best.map(|(_, path)| path)
 }
 
 fn find_guest_elf(root: &Path) -> Option<PathBuf> {
@@ -341,26 +580,19 @@ fn find_guest_elf(root: &Path) -> Option<PathBuf> {
     if is_aarch64_elf(&apprun) {
         return Some(apprun);
     }
-    // AppRun is usually a shell script; look for the real ARM64 binary.
-    let bin = root.join("usr/bin");
-    if bin.is_dir() {
-        for entry in fs::read_dir(&bin).ok()?.flatten() {
-            let p = entry.path();
-            if p.is_file() && is_aarch64_elf(&p) {
-                return Some(p);
-            }
-        }
+    if let Some(p) = parse_apprun_target(root, &apprun) {
+        return Some(p);
     }
-    let lib = root.join("usr/lib");
-    if lib.is_dir() {
-        for entry in fs::read_dir(&lib).ok()?.flatten() {
-            let p = entry.path();
-            if p.is_file() && is_aarch64_elf(&p) {
-                return Some(p);
-            }
-        }
+    // Electron-style AppImages keep the real PIE in the AppDir root; prefer
+    // the largest non-library executable there (`.so` files are skipped).
+    if let Some(p) = largest_elf_in(root, true) {
+        return Some(p);
     }
-    None
+    // Legacy layout retained for other AppImages.
+    if let Some(p) = largest_elf_in(&root.join("usr/bin"), false) {
+        return Some(p);
+    }
+    largest_elf_in(&root.join("usr/lib"), false)
 }
 
 fn main() {
@@ -372,7 +604,12 @@ fn main() {
         }
     };
 
-    let target = if opts.target.extension().and_then(|s| s.to_str()) == Some("AppImage") {
+    let is_appimage = opts
+        .target
+        .extension()
+        .and_then(|s| s.to_str())
+        .map_or(false, |s| s.eq_ignore_ascii_case("AppImage"));
+    let target = if is_appimage {
         let dir = match try_open_appimage(&opts.target) {
             Ok(d) => d,
             Err(e) => {
@@ -428,3 +665,78 @@ impl Options {
 // Keep the `c_void` import used (the dispatcher's C ABI pointer type).
 #[allow(dead_code)]
 fn _assert_void(_: *mut c_void) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_appdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("armrun-find-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_elf(dir: &Path, name: &str, extra: usize) -> PathBuf {
+        let path = dir.join(name);
+        let mut bytes = vec![0u8; 20 + extra];
+        bytes[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        bytes[4] = 2;
+        bytes[5] = 1;
+        bytes[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        bytes[18..20].copy_from_slice(&183u16.to_le_bytes()); // EM_AACH64
+        fs::write(&path, bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[test]
+    fn apprun_elf_is_preserved() {
+        let dir = temp_appdir("elf");
+        let apprun = write_elf(&dir, "AppRun", 16);
+        write_elf(&dir, "ai.opencode", 1024);
+        assert_eq!(find_guest_elf(&dir), Some(apprun));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn apprun_script_exec_target_is_used() {
+        let dir = temp_appdir("script");
+        fs::write(
+            dir.join("AppRun"),
+            "#!/bin/sh\nBIN=\"$APPDIR/ai.opencode\"\nexport LD_LIBRARY_PATH=\"$APPDIR/usr/lib\"\nexec \"$BIN\" \"$@\"\n",
+        )
+        .unwrap();
+        let target = write_elf(&dir, "ai.opencode", 1024);
+        write_elf(&dir, "libffmpeg.so", 4096);
+        assert_eq!(find_guest_elf(&dir), Some(target));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn root_executable_wins_over_shared_libraries() {
+        let dir = temp_appdir("root");
+        fs::write(dir.join("AppRun"), "#!/bin/sh\necho no target here\n").unwrap();
+        let target = write_elf(&dir, "ai.opencode", 4096);
+        write_elf(&dir, "helper", 100);
+        write_elf(&dir, "libvulkan.so.1", 8192);
+        assert_eq!(find_guest_elf(&dir), Some(target));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn falls_back_to_usr_bin_before_usr_lib() {
+        let dir = temp_appdir("legacy");
+        fs::write(dir.join("AppRun"), "#!/bin/sh\necho no target here\n").unwrap();
+        fs::create_dir_all(dir.join("usr/bin")).unwrap();
+        fs::create_dir_all(dir.join("usr/lib")).unwrap();
+        let target = write_elf(&dir.join("usr/bin"), "app", 32);
+        write_elf(&dir.join("usr/lib"), "libpayload.so", 4096);
+        assert_eq!(find_guest_elf(&dir), Some(target));
+        fs::remove_dir_all(&dir).ok();
+    }
+}
