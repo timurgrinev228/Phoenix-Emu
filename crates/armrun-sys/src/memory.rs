@@ -9,9 +9,14 @@ use armrun_ir::{Fault, FaultKind, GuestMemory, GuestVaddr, Result as GuestResult
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU64, Ordering};
 use rustix::mm::{MapFlags, MprotectFlags, ProtFlags};
+use std::sync::Mutex;
 
 static FLAT_BASE: AtomicU64 = AtomicU64::new(0);
 static FLAT_LEN: AtomicU64 = AtomicU64::new(0);
+// Live mappings in registration order: (token, base, len). Keeps the globals
+// pointing at a live mapping even when mappings are dropped out of order.
+static FLAT_REGISTRY: Mutex<Vec<(u64, u64, u64)>> = Mutex::new(Vec::new());
+static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
 /// A single anonymous mapping that serves as the guest address space.
 ///
@@ -21,6 +26,7 @@ pub struct FlatGuestMemory {
     base: *mut u8,
     len: usize,
     registered: bool,
+    token: u64,
 }
 
 impl FlatGuestMemory {
@@ -39,7 +45,12 @@ impl FlatGuestMemory {
             )
         }
         .map_err(crate::SysError::from)?;
-        let mut mem = Self { base: ptr as *mut u8, len: size, registered: false };
+        let mut mem = Self {
+            base: ptr as *mut u8,
+            len: size,
+            registered: false,
+            token: 0,
+        };
         mem.register();
         Ok(mem)
     }
@@ -65,8 +76,14 @@ impl FlatGuestMemory {
     }
 
     fn register(&mut self) {
-        FLAT_BASE.store(self.base as u64, Ordering::Release);
-        FLAT_LEN.store(self.len as u64, Ordering::Release);
+        let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
+        let base = self.base as u64;
+        let len = self.len as u64;
+        let mut registry = FLAT_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+        registry.push((token, base, len));
+        FLAT_BASE.store(base, Ordering::Release);
+        FLAT_LEN.store(len, Ordering::Release);
+        self.token = token;
         self.registered = true;
     }
 
@@ -81,12 +98,25 @@ impl FlatGuestMemory {
 impl Drop for FlatGuestMemory {
     fn drop(&mut self) {
         if self.registered {
-            FLAT_BASE.store(0, Ordering::Release);
-            FLAT_LEN.store(0, Ordering::Release);
+            {
+                let mut registry = FLAT_REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+                registry.retain(|(t, _, _)| *t != self.token);
+                match registry.last() {
+                    Some(&(_, base, len)) => {
+                        FLAT_BASE.store(base, Ordering::Release);
+                        FLAT_LEN.store(len, Ordering::Release);
+                    }
+                    None => {
+                        FLAT_BASE.store(0, Ordering::Release);
+                        FLAT_LEN.store(0, Ordering::Release);
+                    }
+                }
+            }
             // SAFETY: mapping created by `new`, no outstanding references.
             unsafe {
                 let _ = rustix::mm::munmap(self.base as *mut c_void, self.len);
             }
+            self.registered = false;
         }
     }
 }
@@ -116,10 +146,34 @@ fn fault(addr: GuestVaddr, kind: FaultKind) -> Fault {
     Fault { addr, kind }
 }
 
+/// Snapshot of the flat arena. A mismatched second load means another thread
+/// is re-registering the globals; fail closed instead of using a torn pair.
 #[inline]
-pub fn in_range(addr: u64, len: u64) -> bool {
+fn flat_bounds() -> (u64, u64) {
     let base = FLAT_BASE.load(Ordering::Acquire);
     let total = FLAT_LEN.load(Ordering::Acquire);
+    if FLAT_BASE.load(Ordering::Acquire) != base {
+        return (0, 0);
+    }
+    (base, total)
+}
+
+/// Number of bytes readable/writable starting at `addr` in the flat arena.
+#[inline]
+fn flat_available(addr: u64) -> u64 {
+    let (base, total) = flat_bounds();
+    if base == 0 || total == 0 {
+        return 0;
+    }
+    match addr.checked_sub(base) {
+        Some(off) if off <= total => total - off,
+        _ => 0,
+    }
+}
+
+#[inline]
+pub fn in_range(addr: u64, len: u64) -> bool {
+    let (base, total) = flat_bounds();
     if base == 0 || total == 0 {
         return false;
     }
@@ -130,6 +184,12 @@ pub fn in_range(addr: u64, len: u64) -> bool {
 /// Returns 0 on success, negative errno on failure.
 #[inline]
 pub unsafe fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if dst.is_null() {
+        return -14; // EFAULT
+    }
     if let Some(cb) = state::callbacks() {
         return cb.read(addr, dst, len);
     }
@@ -143,6 +203,12 @@ pub unsafe fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
 /// Guest-memory write used by both the dispatcher and the signal handler.
 #[inline]
 pub unsafe fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
+    if len == 0 {
+        return 0;
+    }
+    if src.is_null() {
+        return -14; // EFAULT
+    }
     if let Some(cb) = state::callbacks() {
         return cb.write(addr, src, len);
     }
@@ -174,13 +240,26 @@ pub fn write_u64(addr: u64, value: u64) -> Result<(), i32> {
 }
 
 /// Read a NUL-terminated guest string (up to `max` bytes, including the NUL).
+/// The returned vector always ends with the terminating NUL; an unterminated
+/// buffer is a fault rather than a silently truncated string.
 pub fn read_cstring(addr: u64, max: usize) -> Result<Vec<u8>, i32> {
-    let mut out = Vec::with_capacity(64);
+    if max == 0 {
+        return Err(-14); // EFAULT
+    }
+    let flat = state::callbacks().is_none();
+    let mut out = Vec::with_capacity(max.min(64));
     let mut pos = addr;
     let mut remaining = max;
     let mut chunk = [0u8; 64];
     while remaining > 0 {
-        let n = remaining.min(chunk.len());
+        let mut n = remaining.min(chunk.len());
+        if flat {
+            let available = flat_available(pos);
+            if available == 0 {
+                return Err(-14); // EFAULT
+            }
+            n = n.min(available as usize);
+        }
         let r = unsafe { read_guest(pos, chunk.as_mut_ptr(), n) };
         if r != 0 {
             return Err(r);
@@ -192,10 +271,9 @@ pub fn read_cstring(addr: u64, max: usize) -> Result<Vec<u8>, i32> {
                 return Ok(out);
             }
         }
-        pos += n as u64;
+        pos = pos.checked_add(n as u64).ok_or(-14)?;
     }
-    out.push(0);
-    Ok(out)
+    Err(-14) // EFAULT: no terminator within `max` bytes
 }
 
 /// `mmap` forwarding for guest `mmap` when the host syscall is required.
