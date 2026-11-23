@@ -499,6 +499,9 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 if immr > 0 && imms == immr - 1 {
                     return Some(IrOp::LslImm { rd, rn, amount: width - immr });
                 }
+                if immr == 0 && (imms == 7 || imms == 15 || (sf && imms == 31)) {
+                    return Some(IrOp::Uxt { rd, rn, width: imms + 1 });
+                }
             }
             0b00 => {
                 // SBFM: ASR #s and SXTB/SXTH/SXTW.
@@ -1167,6 +1170,11 @@ mod tests {
             d(0x721e_013f),
             IrOp::TestImm { rn: 9, imm: 4, wide: false }
         ));
+    }
+
+    #[test]
+    fn uxth_is_decoded() {
+        assert!(matches!(d(0x5300_3c10), IrOp::Uxt { rd: 16, rn: 0, width: 16 }));
     }
 
     #[test]
