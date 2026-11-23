@@ -26,7 +26,7 @@ pub fn format_cpu_list(cpus: &[usize]) -> String {
     let mut start = sorted[0];
     let mut prev = sorted[0];
     for &c in &sorted[1..] {
-        if c == prev + 1 {
+        if prev.checked_add(1) == Some(c) {
             prev = c;
         } else {
             parts.push(if start == prev {
@@ -105,7 +105,13 @@ impl Drop for CgroupGuard {
 /// printed and `None` is returned instead of aborting the run.
 pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard> {
     let cpus = available_cpus();
-    let chosen: Vec<usize> = cpus.into_iter().take(cores.max(1)).collect();
+    // `cores == 0` means "no core limit" (see the early return below), so it
+    // must not pin the process to a single CPU either.
+    let chosen: Vec<usize> = if cores == 0 {
+        Vec::new()
+    } else {
+        cpus.into_iter().take(cores).collect()
+    };
 
     if !chosen.is_empty() {
         let mut set = CpuSet::new();
@@ -151,7 +157,7 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
 
     eprintln!(
         "armrun: resource limits active: cores={}, ram={}MiB, cgroup={}",
-        cores.max(1),
+        cores,
         ram_mib,
         path.display()
     );
