@@ -216,6 +216,10 @@ pub enum IrOp {
     Load { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
     /// Post-indexed load: load from [base], then base += disp.
     LoadPost { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
+    /// Pre-indexed load: base += disp, then load from [base].
+    LoadPre { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
+    /// Pre-indexed store: base += disp, then store to [base].
+    StorePre { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// Register-offset access `[base, index, extend #amount]`.
     /// `extend`: 0 = LSL, 1 = UXTW, 2 = SXTW, 3 = SXTX.
     LoadRegOff { rt: RegIndex, base: RegIndex, index: RegIndex, size: u32, signed: bool, extend: u8, amount: u32 },
