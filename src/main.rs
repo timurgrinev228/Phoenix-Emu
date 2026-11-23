@@ -1,6 +1,6 @@
-//! armrun — pure-Rust user-mode AArch64 -> x86_64 runner for Linux.
+//! Phoenix-Emu — pure-Rust user-mode AArch64 -> x86_64 emulator for Linux.
 //!
-//! Usage: armrun [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
+//! Usage: phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
 
 use armrun_decoder::decode_block;
 use armrun_ir::{CpuState, GuestVaddr};
@@ -102,9 +102,9 @@ fn parse_args() -> Result<Options, String> {
 }
 
 fn print_help() {
-    println!("armrun — pure-Rust AArch64 user-mode runner");
+    println!("Phoenix-Emu — pure-Rust AArch64 user-mode emulator");
     println!();
-    println!("Usage: armrun [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]");
+    println!("Usage: phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]");
     println!();
     println!("Options:");
     println!("  --cores N   Limit guest CPUs via cgroups v2 + sched_setaffinity");
@@ -286,12 +286,12 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
             ExitReason::Svc { .. } => ctx.pc += 4,
             ExitReason::BlockEnd(pc) => ctx.pc = pc,
             ExitReason::Miss(pc) => {
-                eprintln!("armrun: signal resume: no block at guest PC {pc:#x}");
+                eprintln!("phoenix-emu: signal resume: no block at guest PC {pc:#x}");
                 std::process::exit(1);
             }
             ExitReason::Unsupported(op) => {
                 eprintln!(
-                    "armrun: signal resume: unsupported guest opcode {op:#010x} at {:#x}",
+                    "phoenix-emu: signal resume: unsupported guest opcode {op:#010x} at {:#x}",
                     ctx.pc
                 );
                 std::process::exit(1);
@@ -374,7 +374,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     let state_ptr = Box::into_raw(state_box);
     unsafe {
         if let Err(e) = set_gs_base(&*state_ptr) {
-            eprintln!("armrun: arch_prctl(ARCH_SET_GS) failed: {e:?}");
+            eprintln!("phoenix-emu: arch_prctl(ARCH_SET_GS) failed: {e:?}");
             return 1;
         }
     }
@@ -388,7 +388,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         log: Some(signal_log),
     };
     if let Err(e) = install_handlers(callbacks) {
-        eprintln!("armrun: cannot install signal handlers: {e:?}");
+        eprintln!("phoenix-emu: cannot install signal handlers: {e:?}");
         return 1;
     }
 
@@ -418,7 +418,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
                 if jit.lookup(state.pc).is_none() {
                     if let Err(e) = compile_at(jit, image, state.pc) {
-                        eprintln!("armrun: IFUNC compile at {:#x}: {e}", state.pc);
+                        eprintln!("phoenix-emu: IFUNC compile at {:#x}: {e}", state.pc);
                         break;
                     }
                 }
@@ -430,17 +430,17 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                     ExitReason::Miss(0) => break, // returned through the zero LR
                     ExitReason::Miss(pc) => state.pc = pc,
                     other => {
-                        eprintln!("armrun: IFUNC resolver {resolver:#x}: unexpected exit {other:?}");
+                        eprintln!("phoenix-emu: IFUNC resolver {resolver:#x}: unexpected exit {other:?}");
                         break;
                     }
                 }
                 if steps > 10_000 {
-                    eprintln!("armrun: IFUNC resolver {resolver:#x} exceeded step limit");
+                    eprintln!("phoenix-emu: IFUNC resolver {resolver:#x} exceeded step limit");
                     break;
                 }
             }
             let resolved = state.x[0];
-            eprintln!("armrun: IFUNC {resolver:#x} -> {resolved:#x} (GOT {slot:#x})");
+            eprintln!("phoenix-emu: IFUNC {resolver:#x} -> {resolved:#x} (GOT {slot:#x})");
             unsafe { std::ptr::write_unaligned(slot as *mut u64, resolved) };
         }
         unsafe { *state_ptr = saved };
@@ -456,7 +456,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
         if jit.lookup(at).is_none() {
             if let Err(e) = compile_at(jit, image, at) {
-                eprintln!("armrun: {e}");
+                eprintln!("phoenix-emu: {e}");
                 break;
             }
         }
@@ -489,12 +489,12 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 }
             }
             ExitReason::Unsupported(op) => {
-                eprintln!("armrun: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
+                eprintln!("phoenix-emu: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
                 code = 1;
                 break;
             }
             ExitReason::Brk(imm) => {
-                eprintln!("armrun: guest BRK #{imm} at {:#x}", state.pc);
+                eprintln!("phoenix-emu: guest BRK #{imm} at {:#x}", state.pc);
                 code = 1;
                 break;
             }
@@ -503,7 +503,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                     // No host graphics/audio thunk is installed yet. Skipping
                     // the stub is not a correct emulation: make it loud.
                     eprintln!(
-                        "armrun: skipped graphics/audio thunk stub at {:#x} (no host bridge installed); returning via LR",
+                        "phoenix-emu: skipped graphics/audio thunk stub at {:#x} (no host bridge installed); returning via LR",
                         state.pc
                     );
                     // The stub is a call: control must return to the guest
@@ -777,7 +777,7 @@ fn main() {
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("armrun: {e}");
+            eprintln!("phoenix-emu: {e}");
             std::process::exit(2);
         }
     };
@@ -791,7 +791,7 @@ fn main() {
         let dir = match try_open_appimage(&opts.target) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("armrun: AppImage extract failed: {e}");
+                eprintln!("phoenix-emu: AppImage extract failed: {e}");
                 std::process::exit(1);
             }
         };
@@ -801,7 +801,7 @@ fn main() {
         match find_guest_elf(dir.appdir()) {
             Some(p) => p,
             None => {
-                eprintln!("armrun: no AArch64 ELF found in {}", dir.appdir().display());
+                eprintln!("phoenix-emu: no AArch64 ELF found in {}", dir.appdir().display());
                 std::process::exit(1);
             }
         }
@@ -816,7 +816,7 @@ fn main() {
     if !is_aarch64_elf(&target) {
         trace!("native exec: {} {:?}", target.display(), opts.args);
         let error = std::process::Command::new(&target).args(&opts.args).exec();
-        eprintln!("armrun: cannot execute {}: {error}", target.display());
+        eprintln!("phoenix-emu: cannot execute {}: {error}", target.display());
         std::process::exit(1);
     }
 
@@ -847,7 +847,7 @@ fn main() {
     let image = match try_load_elf(&target, &guest_argv, &envp, opts.cores, opts.ram_mb) {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("armrun: ELF load failed: {e}");
+            eprintln!("phoenix-emu: ELF load failed: {e}");
             std::process::exit(1);
         }
     };
@@ -860,13 +860,13 @@ fn main() {
         let found = candidate.as_ref().map_or(false, |p| p.is_file());
         if found {
             eprintln!(
-                "armrun: guest loader {} exists at {}, but PT_INTERP startup is not implemented",
+                "phoenix-emu: guest loader {} exists at {}, but PT_INTERP startup is not implemented",
                 interp,
                 candidate.unwrap().display()
             );
         } else {
             eprintln!(
-                "armrun: guest requests dynamic loader {interp}; no AArch64 loader is present in the AppDir (checked {:?})",
+                "phoenix-emu: guest requests dynamic loader {interp}; no AArch64 loader is present in the AppDir (checked {:?})",
                 candidate.map(|p| p.display().to_string()).unwrap_or_default()
             );
         }
