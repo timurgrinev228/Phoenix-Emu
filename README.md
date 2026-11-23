@@ -70,6 +70,23 @@ the guest executable is located from `AppRun` or `usr/bin`; no FUSE mount or
   PLT call. IFUNC resolvers are executed as guest code and their results are
   written back to the GOT. TLS descriptor relocations remain unsupported.
 
+## System-mode KVM emulation (skeleton)
+
+For AArch64 system binaries such as `qemu-system-aarch64`, `open("/dev/kvm")`
+is intercepted and all `KVM_*` ioctls are emulated in `armrun-sys/src/kvm.rs`.
+`KVM_CREATE_VM`, `KVM_CREATE_VCPU`, `KVM_SET_USER_MEMORY_REGION`,
+`KVM_GET/SET_REGS` and `KVM_RUN` are modeled with virtual descriptors and an
+in-memory register file; `KVM_RUN` can currently only produce a synthesized
+`KVM_EXIT_MMIO`. No AArch64 ioctl is forwarded to the x86-64 host device.
+
+Still missing before a guest can boot: software stage-1 translation (VA → GPA
+→ HVA with a JIT fast path), EL1 system-register handling (`VBAR_EL1`,
+`ESR_EL1`, `ELR_EL1`, `SPSR_EL1`, `TTBR*`, `SCTLR_EL1`), SVC/ERET/WFI/PSCI in
+the JIT loop, real MMIO exits to QEMU, and virtio-gpu BLOB/dmabuf export.
+The existing x86 KVM driver remains available for x86 guests. This
+environment does provide `/dev/dri` and a Wayland session, so those are not
+the blocker — the missing translation layer is.
+
 ## Known TODO markers
 
 About two dozen `TODO`/`FIXME` markers remain in the tree. They are all local
