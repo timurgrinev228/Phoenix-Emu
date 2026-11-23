@@ -479,9 +479,8 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
     // size 111 000 opc imm9 Rn Rt; addressing mode in bits 11..10.
     if (word & 0x3F00_0000) == 0x3800_0000 {
         let mode = field(word, 10, 0x3);
-        // Pre/post-index writeback cannot be expressed by Load/Store.
-        if mode != 0 {
-            return Some(IrOp::Raw(word));
+        if mode == 3 {
+            return Some(IrOp::Raw(word)); // pre-index writeback not yet in the IR
         }
         let size_bits = field(word, 30, 0x3);
         let opc = field(word, 22, 0x3);
@@ -489,10 +488,12 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         let base = field(word, 5, 0x1F) as RegIndex;
         let disp = sx(field(word, 12, 0x1FF) as u64, 9);
         let size = 1u32 << size_bits;
-        return Some(match opc {
-            0 => IrOp::Store { rt, base, disp, size },
-            1 => IrOp::Load { rt, base, disp, size, signed: false },
-            2 if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
+        return Some(match (opc, mode) {
+            (0, 0) => IrOp::Store { rt, base, disp, size },
+            (1, 0) => IrOp::Load { rt, base, disp, size, signed: false },
+            (2, 0) if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
+            (1, 1) => IrOp::LoadPost { rt, base, disp, size, signed: false },
+            (2, 1) if size_bits < 3 => IrOp::LoadPost { rt, base, disp, size, signed: true },
             _ => IrOp::Raw(word),
         });
     }
