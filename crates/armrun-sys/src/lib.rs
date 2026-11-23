@@ -100,7 +100,18 @@ impl From<SysError> for i64 {
 /// `ctx` must outlive every JIT access through `GS`; moving or dropping it
 /// before the JIT is finished is undefined behavior.
 pub unsafe fn set_gs_base(ctx: &CpuState) -> Result<(), SysError> {
-    let ret = raw::arch_prctl(raw::ARCH_SET_GS, ctx as *const CpuState as u64);
+    let addr = ctx as *const CpuState as u64;
+
+    // Some kernels reject ARCH_SET_GS with EFAULT even for a valid userspace
+    // address. FSGSBASE lets us set the base from ring 3 without a syscall.
+    if raw::has_fsgsbase() {
+        raw::wrgsbase(addr);
+        if raw::rdgsbase() == addr {
+            return Ok(());
+        }
+    }
+
+    let ret = raw::arch_prctl(raw::ARCH_SET_GS, addr);
     if raw::errno_raw(ret) == 0 {
         Ok(())
     } else {
