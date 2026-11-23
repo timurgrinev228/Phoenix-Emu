@@ -189,7 +189,7 @@ pub enum IrOp {
     SubImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
-    AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, sub: bool },
+    AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
