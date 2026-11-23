@@ -407,11 +407,18 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     // jump into the resolver itself and leave X0 as the next target.
     if !image.irelative.is_empty() {
         let saved = unsafe { (*state_ptr).clone() };
+        // Bionic's IRELATIVE resolvers take (hwcap, arg) and read feature bits
+        // from `*arg` (e.g. `ldrb w9, [x1, #18]` in __dl_strlen_resolver).
+        // We have no guest soinfo, so hand them a zeroed scratch block below
+        // the initial stack; zero bits select the baseline implementations.
+        let ifunc_arg = saved.sp.saturating_sub(256);
+        unsafe { std::ptr::write_bytes(ifunc_arg as *mut u8, 0, 128) };
         for &(slot, resolver) in &image.irelative {
             let state = unsafe { &mut *state_ptr };
             state.pc = resolver;
             state.x.fill(0);
             state.x[0] = 3; // AT_HWCAP passed to the resolver
+            state.x[1] = ifunc_arg; // Bionic resolver argument block
             state.x[30] = 0; // trap when the resolver returns
             let mut steps = 0usize;
             loop {
