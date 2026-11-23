@@ -1,0 +1,38 @@
+[package]
+name = "armrun"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+description = "Pure-Rust user-mode AArch64 -> x86_64 AOT/JIT runner for Linux"
+publish = false
+
+[dependencies]
+armrun-ir = { path = "crates/armrun-ir" }
+armrun-decoder = { path = "crates/armrun-decoder" }
+armrun-jit = { path = "crates/armrun-jit" }
+armrun-loader = { path = "crates/armrun-loader" }
+armrun-sys = { path = "crates/armrun-sys" }
+armrun-thunks = { path = "crates/armrun-thunks" }
+armrun-kvm = { path = "crates/armrun-kvm" }
+
+[workspace]
+resolver = "2"
+members = [
+    "crates/armrun-ir",
+    "crates/armrun-decoder",
+    "crates/armrun-jit",
+    "crates/armrun-loader",
+    "crates/armrun-sys",
+    "crates/armrun-thunks",
+    "crates/armrun-kvm",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
