@@ -4,19 +4,20 @@
 //! handed to KVM as a userspace memory region.  Guest frames are separate
 //! `memfd`s which can, on kernels exposing `/dev/udmabuf`, be converted into
 //! real DMA-BUF fds for Vulkan import and Wayland/X11 presentation.  When
-//! udmabuf is unavailable we keep the memfd and export it as-is (Vulkan's
-//! `VK_EXT_external_memory_dma_buf` accepts memfd fds on common drivers);
-//! this is explicitly reported by [`DmaBuf::is_udmabuf`].
+//! udmabuf is unavailable we keep the memfd and import it as an `OPAQUE_FD`
+//! through `VK_KHR_external_memory_fd`; this is explicitly reported by
+//! [`DmaBuf::is_udmabuf`].
 
 use crate::ioctl::{udmabuf_create, UdmabufCreate};
 use crate::Error;
 use core::ffi::CStr;
 use core::ptr::NonNull;
 use rustix::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use rustix::fs::{ftruncate, memfd_create, open, MemfdFlags, Mode, OFlags};
+use rustix::fs::{ftruncate, fcntl_add_seals, memfd_create, open, MemfdFlags, Mode, OFlags, SealFlags};
 use rustix::io::fcntl_dupfd_cloexec;
 use rustix::ioctl::ioctl;
 use rustix::mm::{mmap, munmap, MapFlags, ProtFlags};
+use std::os::fd::FromRawFd;
 
 const UDMABUF_PATH: &str = "/dev/udmabuf";
 
@@ -126,7 +127,8 @@ impl DmaBuf {
         Self { fd, len, is_udmabuf }
     }
 
-    /// Create a plain sealed memfd frame (portable DMA-BUF fd source).
+    /// Create a plain memfd frame. Import it as `OPAQUE_FD` through
+    /// `VK_KHR_external_memory_fd`, or convert it with `try_new_udmabuf`.
     pub fn from_memfd(name: &CStr, len: usize) -> Result<Self, Error> {
         let fd = memfd_create(name, MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING)?;
         ftruncate(&fd, len as u64)?;
@@ -141,17 +143,19 @@ impl DmaBuf {
     pub fn try_new_udmabuf(source: &OwnedFd, len: usize) -> Result<Self, Error> {
         let udmabuf = open(UDMABUF_PATH, OFlags::RDWR | OFlags::CLOEXEC, Mode::from_bits_truncate(0))?;
         let memfd = fcntl_dupfd_cloexec(source, 0)?;
+        // udmabuf rejects memfds without F_SEAL_SHRINK (check_memfd_seals).
+        fcntl_add_seals(&memfd, SealFlags::SHRINK)?;
         let req = udmabuf_create {
             memfd: memfd.as_raw_fd() as u32,
             flags: 0,
             offset: 0,
             size: len as u64,
         };
-        // The kernel duplicates the supplied fd into the dma-buf on success;
-        // our duplicate is no longer needed either way and is closed here.
+        // UDMABUF_CREATE returns a NEW dma-buf fd as the ioctl result; the
+        // /dev/udmabuf fd is only the control handle and is dropped here.
         // Safety: UdmabufCreate's Ioctl impl pins the exact kernel ABI.
-        let _ = unsafe { ioctl(&udmabuf, UdmabufCreate(req)) }?;
-        Ok(Self { fd: udmabuf, len, is_udmabuf: true })
+        let dmabuf_fd = unsafe { ioctl(&udmabuf, UdmabufCreate(req)) }?;
+        Ok(Self { fd: unsafe { OwnedFd::from_raw_fd(dmabuf_fd) }, len, is_udmabuf: true })
     }
 
     #[inline]
