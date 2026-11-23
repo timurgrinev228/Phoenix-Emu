@@ -187,6 +187,8 @@ pub enum IrOp {
 
     // ---- memory ----
     Load { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
+    /// Post-indexed load: load from [base], then base += disp.
+    LoadPost { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
     Store { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
     LoadPair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
     StorePair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
