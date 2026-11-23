@@ -645,14 +645,21 @@ impl Emitter {
                     self.store_reg(&mut a, *rd, rax)?;
                 }
             }
-            IrOp::AddExt { rd, rn, rm, signed, amount, sub } => {
+            IrOp::AddExt { rd, rn, rm, signed, narrow, amount, sub } => {
                 let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
-                if *signed {
-                    a.movsxd(rdx, edx)?;
+                if *narrow {
+                    if *signed {
+                        a.movsxd(rdx, edx)?;
+                    } else {
+                        // UXTW: zero-extend the 32-bit W operand. Using the
+                        // full 64-bit register here made glibc's negative
+                        // DT_* indices wrap into bogus GOT addresses.
+                        a.mov(edx, edx)?;
+                    }
                 }
                 if *amount != 0 {
                     a.shl(rdx, *amount as u32)?;
