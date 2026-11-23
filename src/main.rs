@@ -860,24 +860,21 @@ fn main() {
     };
 
     if let Some(interp) = &image.interpreter {
-        let appdir = std::env::var_os("APPDIR").map(PathBuf::from);
-        let candidate = appdir
-            .as_ref()
-            .map(|dir| dir.join(interp.trim_start_matches('/')));
-        let found = candidate.as_ref().map_or(false, |p| p.is_file());
-        if found {
-            eprintln!(
-                "phoenix-emu: guest loader {} exists at {}, but PT_INTERP startup is not implemented",
-                interp,
-                candidate.unwrap().display()
-            );
+        if image.loader_entry.is_some() {
+            trace!("PT_INTERP {interp} translated; starting guest at the loader entry");
         } else {
+            let override_path = std::env::var_os("ARMRUN_LOADER")
+                .map(|p| PathBuf::from(p).display().to_string())
+                .unwrap_or_default();
             eprintln!(
-                "phoenix-emu: guest requests dynamic loader {interp}; no AArch64 loader is present in the AppDir (checked {:?})",
-                candidate.map(|p| p.display().to_string()).unwrap_or_default()
+                "phoenix-emu: guest requests dynamic loader {interp}, but no AArch64 ELF was loaded{}",
+                if override_path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" from ARMRUN_LOADER={override_path}")
+                }
             );
         }
-        trace!("PT_INTERP {interp} is not translated; dynamic guests will fail at their first PLT call");
     }
     let state = Box::new(image.cpu_state());
     let code = run_image(state, &image);
