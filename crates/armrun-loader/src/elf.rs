@@ -40,7 +40,7 @@ const DT_JMPREL: u64 = 23;
 // AArch64 relocation types.
 const PT_INTERP: u32 = 3;
 const R_AARCH64_ABS64: u64 = 0x101;
-const R_AARCH64_COPY: u64 = 0x401;
+const R_AARCH64_COPY: u64 = 0x400;
 const R_AARCH64_GLOB_DAT: u64 = 0x402;
 const R_AARCH64_RELATIVE: u64 = 0x403;
 const R_AARCH64_JUMP_SLOT: u64 = 0x404;
@@ -661,6 +661,136 @@ fn read_u64_at(bytes: &[u8], off: usize) -> Result<u64, LoadError> {
         .ok_or_else(|| LoadError::Parse("relocation table out of bounds".into()))
 }
 
+/// Read a NUL-terminated string from the image's dynamic string table.
+fn dyn_string(bytes: &[u8], elf: &Elf, strtab: u64, off: u64) -> Result<String, LoadError> {
+    let base = vaddr_to_file_offset(elf, strtab)
+        .ok_or_else(|| LoadError::Parse("DT_STRTAB not mapped".into()))?;
+    let start = base.checked_add(usize::try_from(off).map_err(|_| LoadError::Overflow)?)
+        .ok_or(LoadError::Overflow)?;
+    let tail = bytes.get(start..)
+        .ok_or_else(|| LoadError::Parse("dynamic string out of bounds".into()))?;
+    let end = tail.iter().position(|&b| b == 0)
+        .ok_or_else(|| LoadError::Parse("unterminated dynamic string".into()))?;
+    Ok(String::from_utf8_lossy(&tail[..end]).into_owned())
+}
+
+/// Return the initial bytes of a defined dynamic symbol in a dependency file.
+/// This is what `R_AARCH64_COPY` copies into the executable's data slot: the
+/// linker maps the dependency at run time, but the initial data is in the file.
+fn copy_source_from_file(path: &Path, name: &str) -> Option<(Vec<u8>, u64)> {
+    let bytes = fs::read(path).ok()?;
+    let elf = Elf::parse(&bytes).ok()?;
+    if elf.header.e_machine != EM_AARCH64 {
+        return None;
+    }
+    let sym = elf.dynsyms.iter().find(|s| {
+        s.st_shndx != 0
+            && !s.is_import()
+            && elf.dynstrtab.get(s.st_name).and_then(|r| r.ok()) == Some(name)
+    })?;
+    let size = usize::try_from(sym.st_size).ok()?;
+    let off = vaddr_to_file_offset(&elf, sym.st_value)?;
+    let data = bytes.get(off..off.checked_add(size)?)?.to_vec();
+    Some((data, sym.st_value))
+}
+
+/// Candidate host paths for a DT_NEEDED / PT_INTERP guest library name.
+fn dependency_candidates(name: &str) -> Vec<PathBuf> {
+    let tail = name.trim_start_matches('/');
+    let mut out = Vec::new();
+    if name.starts_with('/') {
+        out.push(PathBuf::from(name));
+    }
+    out.push(PathBuf::from("/usr/aarch64-linux-gnu").join(tail));
+    out.push(PathBuf::from("/usr/aarch64-linux-gnu/lib").join(tail));
+    if let Some(appdir) = std::env::var_os("APPDIR") {
+        let appdir = PathBuf::from(appdir);
+        out.push(appdir.join("usr/lib").join(tail));
+        out.push(appdir.join("lib").join(tail));
+    }
+    if let Some(loader) = std::env::var_os("ARMRUN_LOADER") {
+        if let Some(dir) = PathBuf::from(loader).parent() {
+            out.push(dir.join(tail));
+            out.push(dir.join("../lib").join(tail));
+        }
+    }
+    out
+}
+
+/// Resolve an `R_AARCH64_COPY` symbol: returns (name, size, is_weak, data).
+/// `data` is `None` when no defining object was found. Searching is done over
+/// the executable's own dynsym and every DT_NEEDED / PT_INTERP file we can
+/// locate on disk; the loader maps those objects at run time, but COPY only
+/// needs their initial file contents.
+fn resolve_copy_source(
+    bytes: &[u8],
+    elf: &Elf,
+    symtab: u64,
+    syment: u64,
+    strtab: u64,
+    sym_index: usize,
+    needed_names: &[String],
+) -> Result<(String, usize, bool, Option<Vec<u8>>), LoadError> {
+    if symtab == 0 || strtab == 0 {
+        return Err(LoadError::Parse("symbol relocation without DT_SYMTAB/DT_STRTAB".into()));
+    }
+    let sym_base = vaddr_to_file_offset(elf, symtab)
+        .ok_or_else(|| LoadError::Parse("DT_SYMTAB not mapped".into()))?;
+    let entsize = usize::try_from(syment.max(24)).map_err(|_| LoadError::Overflow)?;
+    let sym_off = sym_base
+        .checked_add(sym_index.checked_mul(entsize).ok_or(LoadError::Overflow)?)
+        .ok_or(LoadError::Overflow)?;
+    let st_name = u32::from_le_bytes(
+        bytes.get(sym_off..sym_off + 4).ok_or(LoadError::Overflow)?.try_into().unwrap(),
+    ) as u64;
+    let st_info = *bytes.get(sym_off + 4).ok_or(LoadError::Overflow)?;
+    let weak = (st_info >> 4) == 2; // STB_WEAK
+    let size = usize::try_from(read_u64_at(bytes, sym_off + 16)?).map_err(|_| LoadError::Overflow)?;
+    let name = dyn_string(bytes, elf, strtab, st_name)?;
+
+    // 1. A definition inside this image (copy of its own initial data).
+    let mut source = None;
+    let mut at = sym_base;
+    while let Some(sym) = bytes.get(at..at + entsize) {
+        if sym.len() < entsize {
+            break;
+        }
+        let name_off = u32::from_le_bytes(sym[0..4].try_into().unwrap()) as u64;
+        let shndx = u16::from_le_bytes(sym[6..8].try_into().unwrap());
+        let value = u64::from_le_bytes(sym[8..16].try_into().unwrap());
+        let sym_size = u64::from_le_bytes(sym[16..24].try_into().unwrap());
+        if shndx != 0 && dyn_string(bytes, elf, strtab, name_off)? == name {
+            let n = usize::try_from(sym_size).map_err(|_| LoadError::Overflow)?;
+            let off = vaddr_to_file_offset(elf, value)
+                .ok_or_else(|| LoadError::Parse("copy source not mapped".into()))?;
+            source = Some(
+                bytes.get(off..off.checked_add(n).ok_or(LoadError::Overflow)?)
+                    .ok_or_else(|| LoadError::Parse("copy source out of bounds".into()))?
+                    .to_vec(),
+            );
+            break;
+        }
+        at += entsize;
+    }
+
+    // 2. A definition in the interpreter or a DT_NEEDED object.
+    if source.is_none() {
+        let mut names = needed_names.to_vec();
+        if let Some(interp) = elf.interpreter {
+            names.insert(0, interp.to_string());
+        }
+        'outer: for dep in names {
+            for candidate in dependency_candidates(&dep) {
+                if let Some((data, _)) = copy_source_from_file(&candidate, &name) {
+                    source = Some(data);
+                    break 'outer;
+                }
+            }
+        }
+    }
+    Ok((name, size, weak, source))
+}
+
 #[allow(clippy::too_many_lines)]
 fn apply_relocations(
     bytes: &[u8],
@@ -682,7 +812,9 @@ fn apply_relocations(
     let mut rel = (0u64, 0u64, 16u64);
     let mut jmprel = (0u64, 0u64, 0u64); // (vaddr, size, PLTREL)
     let mut symtab = 0u64;
+    let mut strtab = 0u64;
     let mut syment = 24u64;
+    let mut needed: Vec<u64> = Vec::new();
 
     for chunk in bytes[dyn_off..dyn_off + dyn_len].chunks_exact(16) {
         let tag = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
@@ -699,11 +831,17 @@ fn apply_relocations(
             DT_PLTRELSZ => jmprel.1 = val,
             DT_PLTREL => jmprel.2 = val,
             DT_SYMTAB => symtab = val,
-            DT_STRTAB => {}
+            DT_STRTAB => strtab = val,
             DT_SYMENT => syment = val,
+            1 => needed.push(val), // DT_NEEDED, resolved below
             _ => {}
         }
     }
+
+    let needed_names: Vec<String> = needed
+        .iter()
+        .filter_map(|&off| dyn_string(bytes, elf, strtab, off).ok())
+        .collect();
 
     let mut done: Vec<(u64, u64, bool)> = Vec::new(); // (vaddr, size, has_addend)
     if rela.0 != 0 && rela.1 != 0 {
@@ -746,32 +884,21 @@ fn apply_relocations(
             };
 
             if r_type == R_AARCH64_COPY {
-                if symtab == 0 {
-                    return Err(LoadError::Parse("symbol relocation without DT_SYMTAB".into()));
-                }
-                let sym_base = vaddr_to_file_offset(elf, symtab)
-                    .ok_or_else(|| LoadError::Parse("DT_SYMTAB not mapped".into()))?;
-                let syment = usize::try_from(syment.max(24)).map_err(|_| LoadError::Overflow)?;
-                let sym_off = sym_base
-                    .checked_add(sym_index.checked_mul(syment).ok_or(LoadError::Overflow)?)
-                    .ok_or(LoadError::Overflow)?;
-                let st_value = read_u64_at(bytes, sym_off + 8)?;
-                let st_size = usize::try_from(read_u64_at(bytes, sym_off + 16)?)
-                    .map_err(|_| LoadError::Overflow)?;
+                let (name, st_size, weak, source) = resolve_copy_source(
+                    bytes, elf, symtab, syment, strtab, sym_index, &needed_names,
+                )?;
                 if !valid_reloc_target(elf, bias, target_addr, st_size.max(8) as u64) {
                     return Err(LoadError::Parse("copy relocation target out of bounds".into()));
                 }
-                if st_size != 0 {
-                    if st_value == 0 {
-                        unsafe { std::ptr::write_bytes(target as *mut u8, 0, st_size) };
-                    } else {
-                        let src_off = vaddr_to_file_offset(elf, st_value)
-                            .ok_or_else(|| LoadError::Parse("copy source not mapped".into()))?;
-                        let src = bytes
-                            .get(src_off..src_off.checked_add(st_size).ok_or(LoadError::Overflow)?)
-                            .ok_or_else(|| LoadError::Parse("copy source out of bounds".into()))?;
-                        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), target as *mut u8, st_size) };
+                match source {
+                    Some(data) if data.len() == st_size => {
+                        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), target as *mut u8, st_size) };
                     }
+                    Some(_) => return Err(LoadError::Parse(format!("copy symbol {name}: size mismatch"))),
+                    None if weak => unsafe { std::ptr::write_bytes(target as *mut u8, 0, st_size) },
+                    None => return Err(LoadError::Unsupported(format!(
+                        "R_AARCH64_COPY symbol {name} not found in loaded objects"
+                    ))),
                 }
                 count += 1;
                 continue;
@@ -1089,6 +1216,75 @@ mod tests {
         assert_eq!(word(5 + 19), 0, "AT_HWCAP2");
         assert_ne!(word(5 + 13), 0, "AT_PLATFORM pointer");
         assert_ne!(word(5 + 17), 0, "AT_RANDOM pointer");
+    }
+
+    #[test]
+    fn copy_relocation_copies_initial_data_from_defining_object() {
+        let mut b = vec![0u8; 0x400];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        b[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        b[20..24].copy_from_slice(&3u32.to_le_bytes());
+        b[24..32].copy_from_slice(&0x400_000u64.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&3u16.to_le_bytes());
+
+        let phdr = |off: usize, ty: u32, file_off: u64, vaddr: u64, size: u64, flags: u32, b: &mut Vec<u8>| {
+            let at = 64 + off * 56;
+            b[at..at + 4].copy_from_slice(&ty.to_le_bytes());
+            b[at + 4..at + 8].copy_from_slice(&flags.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&file_off.to_le_bytes());
+            b[at + 16..at + 24].copy_from_slice(&vaddr.to_le_bytes());
+            b[at + 32..at + 40].copy_from_slice(&size.to_le_bytes());
+            b[at + 40..at + 48].copy_from_slice(&size.to_le_bytes());
+        };
+        phdr(0, PT_LOAD, 0, 0x400_000, 0x400, 7, &mut b); // RWX for the test
+        phdr(1, PT_DYNAMIC, 0x200, 0x400_200, 0x60, 4, &mut b);
+        phdr(2, PT_LOAD, 0, 0x400_000, 0x400, 7, &mut b); // needed for dynstr lookup
+
+        // DT_STRTAB / DT_SYMTAB / DT_RELA ...
+        let dynamic: [(u64, u64); 7] = [
+            (5, 0x400_300), // DT_STRTAB
+            (6, 0x400_320), // DT_SYMTAB
+            (11, 24),       // DT_SYMENT
+            (7, 0x400_380), // DT_RELA
+            (8, 24),        // DT_RELASZ
+            (9, 24),        // DT_RELAENT
+            (0, 0),         // DT_NULL
+        ];
+        for (i, (tag, val)) in dynamic.iter().enumerate() {
+            let at = 0x200 + i * 16;
+            b[at..at + 8].copy_from_slice(&tag.to_le_bytes());
+            b[at + 8..at + 16].copy_from_slice(&val.to_le_bytes());
+        }
+        b[0x300..0x309].copy_from_slice(b"\0copyvar\0");
+        // dynsym[1]: name=1, global object, defined, value/source, size=8.
+        b[0x338..0x33c].copy_from_slice(&1u32.to_le_bytes());
+        b[0x338 + 4] = 0x11;
+        b[0x338 + 6..0x338 + 8].copy_from_slice(&1u16.to_le_bytes());
+        b[0x338 + 8..0x338 + 16].copy_from_slice(&0x400_350u64.to_le_bytes());
+        b[0x338 + 16..0x338 + 24].copy_from_slice(&8u64.to_le_bytes());
+        b[0x350..0x358].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+        // RELA: place = 0x400360, symbol 1, type R_AARCH64_COPY, addend 0.
+        b[0x380..0x388].copy_from_slice(&0x400_360u64.to_le_bytes());
+        b[0x388..0x390].copy_from_slice(&((1u64 << 32) | R_AARCH64_COPY).to_le_bytes());
+        b[0x390..0x398].copy_from_slice(&0u64.to_le_bytes());
+
+        let elf = Elf::parse(&b).unwrap();
+        let (name, size, weak, data) = resolve_copy_source(
+            &b, &elf, 0x400_320, 24, 0x400_300, 1, &[],
+        ).unwrap();
+        assert_eq!(name, "copyvar");
+        assert_eq!(size, 8);
+        assert!(!weak);
+        assert_eq!(
+            u64::from_le_bytes(data.unwrap().try_into().unwrap()),
+            0x1122_3344_5566_7788
+        );
     }
 
     #[test]
