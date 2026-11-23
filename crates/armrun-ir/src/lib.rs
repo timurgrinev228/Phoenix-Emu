@@ -236,7 +236,7 @@ pub enum IrOp {
     StorePairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
     LoadPairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
     /// `add/sub xN, xM, <extend>(wR), #amount` used by glibc startup.
-    AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, amount: u32, sub: bool },
+    AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool },
     Adr { rd: RegIndex, target: GuestVaddr },
 
     // ---- control flow ----
