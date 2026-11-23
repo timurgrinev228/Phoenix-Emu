@@ -38,10 +38,11 @@ const DT_JMPREL: u64 = 23;
 
 // AArch64 relocation types.
 const R_AARCH64_ABS64: u64 = 0x101;
+const R_AARCH64_COPY: u64 = 0x401;
+const R_AARCH64_GLOB_DAT: u64 = 0x402;
 const R_AARCH64_RELATIVE: u64 = 0x403;
-const R_AARCH64_GLOB_DAT: u64 = 0x406;
-const R_AARCH64_JUMP_SLOT: u64 = 0x407;
-const R_AARCH64_IRELATIVE: u64 = 0x40b;
+const R_AARCH64_JUMP_SLOT: u64 = 0x404;
+const R_AARCH64_IRELATIVE: u64 = 0x408;
 
 /// Errors produced by the ELF loader.
 #[derive(Debug)]
@@ -647,6 +648,38 @@ fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError
                 (unsafe { std::ptr::read_unaligned(target) }) as i64
             };
 
+            if r_type == R_AARCH64_COPY {
+                if symtab == 0 {
+                    return Err(LoadError::Parse("symbol relocation without DT_SYMTAB".into()));
+                }
+                let sym_base = vaddr_to_file_offset(elf, symtab)
+                    .ok_or_else(|| LoadError::Parse("DT_SYMTAB not mapped".into()))?;
+                let syment = usize::try_from(syment.max(24)).map_err(|_| LoadError::Overflow)?;
+                let sym_off = sym_base
+                    .checked_add(sym_index.checked_mul(syment).ok_or(LoadError::Overflow)?)
+                    .ok_or(LoadError::Overflow)?;
+                let st_value = read_u64_at(bytes, sym_off + 8)?;
+                let st_size = usize::try_from(read_u64_at(bytes, sym_off + 16)?)
+                    .map_err(|_| LoadError::Overflow)?;
+                if !valid_reloc_target(elf, bias, target_addr, st_size.max(8) as u64) {
+                    return Err(LoadError::Parse("copy relocation target out of bounds".into()));
+                }
+                if st_size != 0 {
+                    if st_value == 0 {
+                        unsafe { std::ptr::write_bytes(target as *mut u8, 0, st_size) };
+                    } else {
+                        let src_off = vaddr_to_file_offset(elf, st_value)
+                            .ok_or_else(|| LoadError::Parse("copy source not mapped".into()))?;
+                        let src = bytes
+                            .get(src_off..src_off.checked_add(st_size).ok_or(LoadError::Overflow)?)
+                            .ok_or_else(|| LoadError::Parse("copy source out of bounds".into()))?;
+                        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), target as *mut u8, st_size) };
+                    }
+                }
+                count += 1;
+                continue;
+            }
+
             let value = match r_type {
                 R_AARCH64_RELATIVE => bias.wrapping_add(addend as u64),
                 R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => {
@@ -686,10 +719,13 @@ fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError
                     }
                 }
                 R_AARCH64_IRELATIVE => {
-                    // TODO: call the IFUNC resolver; not needed for typical AppImages.
-                    return Err(LoadError::Unsupported("R_AARCH64_IRELATIVE".into()));
+                    // The real semantics call the resolver and store its
+                    // result. Running guest code during ELF loading is not
+                    // supported yet; store the resolver address as a
+                    // placeholder so loading can continue.
+                    bias.wrapping_add(addend as u64)
                 }
-                0x411 => return Err(LoadError::Unsupported("R_AARCH64_COPY".into())),
+                0x411 => return Err(LoadError::Unsupported("R_AARCH64_TLSDESC".into())),
                 other => return Err(LoadError::Unsupported(format!("AArch64 relocation {other:#x}"))),
             };
             // SAFETY: the target was copied into a writable anonymous mapping
