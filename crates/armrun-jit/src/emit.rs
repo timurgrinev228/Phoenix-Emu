@@ -597,32 +597,48 @@ impl Emitter {
         let mut a = CodeAssembler::new(64)?;
         let mut specs: Vec<PatchSpec> = Vec::new();
         match op {
-            IrOp::AddImm { rd, rn, imm, flags } => {
+            IrOp::AddImm { rd, rn, imm, flags, wide } => {
                 // Old flags are spilled but not restored when this op writes
                 // them; the new CF/OF/SF/ZF become the live NZCV image.
                 if flags.flags_written { self.discard_flags(&mut a)?; }
                 self.load_reg(&mut a, *rn, rax)?;
-                self.add_imm(&mut a, rax, *imm, flags, true)?;
+                self.add_imm(&mut a, rax, *imm, flags, true, *wide)?;
+                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::SubImm { rd, rn, imm, flags } => {
+            IrOp::SubImm { rd, rn, imm, flags, wide } => {
                 if flags.flags_written { self.discard_flags(&mut a)?; }
                 self.load_reg(&mut a, *rn, rax)?;
                 // `imm` is the positive subtrahend; add_imm handles the sign.
                 // Passing wrapping_neg() here double-negated the flags path.
-                self.add_imm(&mut a, rax, *imm, flags, false)?;
+                self.add_imm(&mut a, rax, *imm, flags, false, *wide)?;
+                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::AddReg { rd, rn, rm, flags } => {
+            IrOp::AddReg { rd, rn, rm, flags, wide } => {
                 if flags.flags_written { self.discard_flags(&mut a)?; }
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
-                if flags.flags_written {
-                    a.add(rax, rdx)?;
-                    self.flags_live = true;
-                    self.carry_inverted = false;
+                if *wide {
+                    if flags.flags_written {
+                        a.add(rax, rdx)?;
+                        self.flags_live = true;
+                        self.carry_inverted = false;
+                    } else {
+                        a.lea(rax, rax + rdx)?;
+                    }
                 } else {
-                    a.lea(rax, rax + rdx)?;
+                    if flags.flags_written {
+                        a.mov(eax, eax)?;
+                        a.mov(edx, edx)?;
+                        a.add(eax, edx)?;
+                        self.flags_live = true;
+                        self.carry_inverted = false;
+                    } else {
+                        a.mov(eax, eax)?;
+                        a.lea(rax, rax + rdx)?;
+                        a.mov(eax, eax)?;
+                    }
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
@@ -707,11 +723,12 @@ impl Emitter {
                     self.store_reg(&mut a, *rd, rax)?;
                 }
             }
-            IrOp::SubReg { rd, rn, rm, flags } => {
+            IrOp::SubReg { rd, rn, rm, flags, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
-                a.sub(rax, rdx)?;
+                if *wide { a.sub(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.sub(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
                 if flags.flags_written {
                     self.flags_live = true;
@@ -720,11 +737,12 @@ impl Emitter {
                     self.end_clobber(&mut a, saved)?;
                 }
             }
-            IrOp::And { rd, rn, rm, flags } => {
+            IrOp::And { rd, rn, rm, flags, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
-                a.and(rax, rdx)?;
+                if *wide { a.and(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.and(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
@@ -755,11 +773,12 @@ impl Emitter {
                 }
                 self.end_clobber(&mut a, saved)?;
             }
-            IrOp::Orr { rd, rn, rm, flags } => {
+            IrOp::Orr { rd, rn, rm, flags, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
-                a.or(rax, rdx)?;
+                if *wide { a.or(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.or(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
@@ -775,24 +794,27 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::Eor { rd, rn, rm, flags } => {
+            IrOp::Eor { rd, rn, rm, flags, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
-                a.xor(rax, rdx)?;
+                if *wide { a.xor(rax, rdx)?; }
+                else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.xor(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
             }
-            IrOp::Movn { rd, imm } => {
+            IrOp::Movn { rd, imm, wide } => {
                 a.mov(rax, *imm)?;
+                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::Movz { rd, imm, shift } => {
+            IrOp::Movz { rd, imm, shift, wide } => {
                 a.mov(rax, (*imm as u64) << (*shift & 63))?;
+                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::Movk { rd, imm, shift } => {
+            IrOp::Movk { rd, imm, shift, wide } => {
                 let sh = (*shift & 63) as u32;
                 self.load_reg(&mut a, *rd, rax)?;
                 a.mov(rcx, (*imm as u64) << sh)?;
@@ -801,6 +823,7 @@ impl Emitter {
                 a.not(rdx)?;
                 a.and(rax, rdx)?;
                 a.or(rax, rcx)?;
+                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
                 // load_reg returns a *register*, not a value: for spilled regs
                 // it already loaded into rax; for hot regs we must copy first.
@@ -909,11 +932,12 @@ impl Emitter {
                 self.flags_live = true;
                 self.carry_inverted = true;
             }
-            IrOp::Cmp { rn, rm } => {
+            IrOp::Cmp { rn, rm, wide } => {
                 self.discard_flags(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
-                a.cmp(rax, rdx)?;
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
+                if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
                 self.flags_live = true;
                 self.carry_inverted = true;
             }
@@ -1461,20 +1485,29 @@ impl Emitter {
         imm: u64,
         flags: &FlagInfo,
         add: bool,
+        wide: bool,
     ) -> Result<(), JitError> {
         if flags.flags_written {
+            // AArch64 W-register ADDS/SUBS operate on 32 bits. Silently using
+            // the 64-bit form let a nonzero upper half leak into NZCV.
             if let Ok(v) = i32::try_from(imm as i64) {
-                if add { a.add(dst, v)?; } else { a.sub(dst, v)?; }
+                if wide {
+                    if add { a.add(dst, v)?; } else { a.sub(dst, v)?; }
+                } else if add { a.add(eax, v)?; } else { a.sub(eax, v)?; }
             } else {
                 a.mov(rcx, imm)?;
-                if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
+                if wide {
+                    if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
+                } else if add { a.add(eax, ecx)?; } else { a.sub(eax, ecx)?; }
             }
+            // ADDS/CMN: x86 CF == ARM C. SUBS/CMP: inverted.
             self.carry_inverted = !add;
             self.flags_live = true;
         } else {
             // LEA disp32 is sign-extended; only use it when the full 64-bit
             // delta fits. Otherwise materialise the immediate (flags are dead
             // on this path, so clobbering EFLAGS is harmless).
+            if !wide { a.mov(eax, eax)?; }
             let delta = if add { imm as i64 } else { (imm as i64).wrapping_neg() };
             if let Ok(v) = i32::try_from(delta) {
                 a.lea(dst, qword_ptr(dst + v))?;
