@@ -61,7 +61,7 @@ pub mod emit;
 
 use armrun_ir::{CpuState, GuestVaddr, IrBlock};
 use context::{BlockRegistry, ExitInfo, JitContext, RawEntry};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Detected host CPU features used by the emitter and by the AOT feature gate.
@@ -184,11 +184,42 @@ fn decode_exit(info: ExitInfo) -> ExitReason {
     }
 }
 
+/// Emitter invariant: one IR instruction advances the guest PC by 4 bytes.
+/// Cached blobs do not carry `fallthrough_pc`, so recompute it here instead of
+/// silently reporting the block start (which would break caller fallthrough).
+fn block_fallthrough(block: &IrBlock) -> GuestVaddr {
+    block.pc_start + 4 * block.ops.len() as u64
+}
+
+/// A cached blob embeds absolute guest PCs in its exit stubs and fallthrough,
+/// so a key collision at a different `pc_start` must not reuse it. Feature
+/// bits are gated again here for defence in depth (AOT loader checks too).
+fn cache_compatible(c: &aot::CachedBlock, block: &IrBlock, features: CpuFeatures) -> bool {
+    c.key == aot::block_key(block)
+        && c.features == features.bits()
+        && c.pc_start == block.pc_start
+}
+
+/// Verify that a recorded displacement really belongs to a rel32 branch slot
+/// before overwriting it. Cached patch metadata is untrusted input.
+fn patch_slot_is_branch(code: &[u8], disp_off: usize, kind: u8) -> bool {
+    match kind {
+        0 => code.get(disp_off.wrapping_sub(1)) == Some(&0xE9),
+        1 => disp_off >= 2 && code.get(disp_off - 2..disp_off) == Some(&[0x0F, 0x84][..]),
+        2 => disp_off >= 2 && code.get(disp_off - 2..disp_off) == Some(&[0x0F, 0x85][..]),
+        _ => false,
+    }
+}
+
 /// The JIT engine. `&mut self` serializes code patching and block-linking.
 pub struct Jit {
     context: Box<JitContext>,
     registry: Box<BlockRegistry>,
     blocks: HashMap<GuestVaddr, CompiledBlock>,
+    /// Slots already diverted by `chain_blocks`: (from_pc, disp_off, target_pc).
+    /// Needed to re-point them when a target is recompiled; otherwise they
+    /// would branch into an unmapped code buffer.
+    chained: HashSet<(GuestVaddr, u32, GuestVaddr)>,
     features: CpuFeatures,
     cache_enabled: bool,
 }
@@ -206,6 +237,7 @@ impl Jit {
             context,
             registry,
             blocks: HashMap::new(),
+            chained: HashSet::new(),
             features: CpuFeatures::detect(),
             cache_enabled: true,
         }
@@ -229,8 +261,9 @@ impl Jit {
     pub fn compile(&mut self, block: &IrBlock) -> Result<CompiledBlock, JitError> {
         let key = aot::block_key(block);
         let cached = if self.cache_enabled { aot::load(&key, self.features) } else { None };
+        let cached = cached.filter(|c| cache_compatible(c, block, self.features));
         let (code, pc_map, patches, fallthrough_pc) = match cached {
-            Some(c) => (c.code, c.pc_map, c.patches, block.pc_start),
+            Some(c) => (c.code, c.pc_map, c.patches, block_fallthrough(block)),
             None => {
                 let out = emit::emit_block(block, self.features)?;
                 if self.cache_enabled {
@@ -281,7 +314,26 @@ impl Jit {
             pc_start: block.pc_start,
         });
         self.blocks.insert(block.pc_start, compiled.clone());
+        self.relink_chains(block.pc_start, compiled.entry_addr());
         Ok(compiled)
+    }
+
+    /// Recompiling a PC frees its old mapping. Any slot chained to that PC
+    /// must be redirected to the new entry; chains *from* that PC died with
+    /// the old buffer and are forgotten.
+    fn relink_chains(&mut self, target_pc: GuestVaddr, entry: usize) {
+        let stale: Vec<(GuestVaddr, u32)> = self.chained.iter()
+            .filter(|(from, _, tgt)| *tgt == target_pc && *from != target_pc)
+            .map(|(from, off, _)| (*from, *off))
+            .collect();
+        self.chained.retain(|(from, _, _)| *from != target_pc);
+        for (from, off) in stale {
+            if let Some(b) = self.blocks.get(&from) {
+                // Best effort: a failed mprotect leaves an already-broken
+                // process; do not turn a successful compile into an error.
+                let _ = b.buffer.patch_rel32(off as usize, entry);
+            }
+        }
     }
 
     pub fn lookup(&self, guest_pc: GuestVaddr) -> Option<&CompiledBlock> {
@@ -294,12 +346,24 @@ impl Jit {
         let target = self.blocks.get(&to_pc).ok_or(JitError::UnknownBlock(to_pc))?;
         let entry = target.entry_addr();
         let from = self.blocks.get(&from_pc).ok_or(JitError::UnknownBlock(from_pc))?;
-        let mut patched = 0;
-        for p in &from.patches {
-            if p.target_pc == to_pc {
-                from.buffer.patch_rel32(p.disp_off as usize, entry)?;
-                patched += 1;
+        let from_buf = Arc::clone(&from.buffer);
+        let slots: Vec<u32> = {
+            let mut v = Vec::new();
+            for p in &from.patches {
+                if p.target_pc != to_pc { continue; }
+                let off = p.disp_off as usize;
+                if off + 4 > from.code.len() || !patch_slot_is_branch(&from.code, off, p.kind) {
+                    return Err(JitError::BadPatchOffset(off));
+                }
+                v.push(p.disp_off);
             }
+            v
+        };
+        let mut patched = 0;
+        for off in slots {
+            from_buf.patch_rel32(off as usize, entry)?;
+            self.chained.insert((from_pc, off, to_pc));
+            patched += 1;
         }
         Ok(patched)
     }
