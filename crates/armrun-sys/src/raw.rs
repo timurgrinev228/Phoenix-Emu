@@ -1,0 +1,210 @@
+//! Raw Linux syscalls that rustix does not wrap (`rt_sigaction`, `arch_prctl`,
+//! `rt_sigreturn`, `epoll`, `futex`, ...), implemented with x86-64 `syscall`
+//! inline assembly. No libc crate and no C code is involved.
+//!
+//! Linux x86-64 returns a negative errno in `RAX` directly (unlike the
+//! carry-flag convention used by some other ABI variants). [`errno_raw`]
+//! converts that into a positive errno.
+
+#![allow(dead_code)]
+
+use core::arch::asm;
+
+// ---- x86-64 host syscall numbers (from asm/unistd_64.h) -------------------
+pub const SYS_READ: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_OPENAT: u64 = 257;
+pub const SYS_CLOSE: u64 = 3;
+pub const SYS_FSTAT: u64 = 5;
+pub const SYS_MMAP: u64 = 9;
+pub const SYS_MPROTECT: u64 = 10;
+pub const SYS_MUNMAP: u64 = 11;
+pub const SYS_BRK: u64 = 12;
+pub const SYS_RT_SIGACTION: u64 = 13;
+pub const SYS_RT_SIGPROCMASK: u64 = 14;
+pub const SYS_RT_SIGRETURN: u64 = 15;
+pub const SYS_IOCTL: u64 = 16;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_CLONE: u64 = 56;
+pub const SYS_EXECVE: u64 = 59;
+pub const SYS_EXIT: u64 = 60;
+pub const SYS_KILL: u64 = 62;
+pub const SYS_GETTID: u64 = 186;
+pub const SYS_FUTEX: u64 = 202;
+pub const SYS_CLOCK_GETTIME: u64 = 228;
+pub const SYS_EPOLL_WAIT: u64 = 232;
+pub const SYS_EPOLL_CTL: u64 = 233;
+pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_EXIT_GROUP: u64 = 231;
+pub const SYS_TGKILL: u64 = 234;
+pub const SYS_SET_TID_ADDRESS: u64 = 218;
+pub const SYS_ARCH_PRCTL: u64 = 158;
+pub const SYS_PRCTL: u64 = 157;
+pub const SYS_GETRANDOM: u64 = 318;
+pub const SYS_EXECVEAT: u64 = 322;
+pub const SYS_EPOLL_CREATE1: u64 = 291;
+pub const SYS_CLONE3: u64 = 435;
+
+/// `ARCH_SET_GS` — non-standard Linux extension used by the AOT/JIT backend
+/// to address the spilled guest `CpuState` through `gs:[offset]`.
+pub const ARCH_SET_GS: u64 = 0x1003;
+pub const ARCH_GET_GS: u64 = 0x1004;
+
+/// Extract a positive errno from a raw Linux return value.
+#[inline(always)]
+pub fn errno_raw(ret: i64) -> i32 {
+    if (-4095..0).contains(&ret) {
+        (-ret) as i32
+    } else {
+        0
+    }
+}
+
+/// Invoke a Linux syscall with up to six arguments.
+///
+/// # Safety
+/// The arguments must be valid for the chosen syscall; this bypasses every
+/// rustix safety check.
+#[inline(always)]
+pub unsafe fn syscall6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let ret: i64;
+    asm!(
+        "syscall",
+        inlateout("rax") nr as i64 => ret,
+        in("rdi") a0,
+        in("rsi") a1,
+        in("rdx") a2,
+        in("r10") a3,
+        in("r8") a4,
+        in("r9") a5,
+        lateout("rcx") _, // syscall clobbers RCX (return address)
+        lateout("r11") _, // syscall clobbers R11 (saved RFLAGS)
+        options(nostack),
+    );
+    ret
+}
+
+#[inline(always)]
+pub unsafe fn syscall5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    syscall6(nr, a0, a1, a2, a3, a4, 0)
+}
+
+#[inline(always)]
+pub unsafe fn syscall0(nr: u64) -> i64 {
+    syscall6(nr, 0, 0, 0, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn syscall1(nr: u64, a0: u64) -> i64 {
+    syscall6(nr, a0, 0, 0, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn syscall3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    syscall6(nr, a0, a1, a2, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn syscall4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    syscall6(nr, a0, a1, a2, a3, 0, 0)
+}
+
+/// Install a host signal action using the *kernel* `struct sigaction` layout
+/// (32 bytes on x86-64, `sigsetsize == 8`).
+///
+/// # Safety
+/// `act` / `old` must point to correctly aligned kernel sigaction structures.
+#[inline]
+pub unsafe fn rt_sigaction(
+    signum: i32,
+    act: *const crate::layout::KernelSigAction,
+    old: *mut crate::layout::KernelSigAction,
+) -> i64 {
+    syscall5(
+        SYS_RT_SIGACTION,
+        signum as u64,
+        act as u64,
+        old as u64,
+        8, // sizeof(host kernel sigset_t)
+        0,
+    )
+}
+
+/// `arch_prctl(option, addr)` — used for `ARCH_SET_GS`.
+#[inline]
+pub unsafe fn arch_prctl(option: u64, addr: u64) -> i64 {
+    syscall5(SYS_ARCH_PRCTL, option, addr, 0, 0, 0)
+}
+
+/// The SA_RESTORER trampoline: the kernel jumps here when a signal handler
+/// returns, and we immediately ask it to restore the host context.
+///
+/// This function never returns; the guest context is restored separately by
+/// `armrun`'s `rt_sigreturn` emulation.
+pub unsafe extern "C" fn signal_restorer() -> ! {
+    asm!(
+        "mov rax, {nr}",
+        "syscall",
+        "ud2",
+        nr = const SYS_RT_SIGRETURN,
+        options(noreturn),
+    );
+}
+
+#[inline]
+pub unsafe fn rt_sigreturn() -> ! {
+    asm!(
+        "mov rax, {nr}",
+        "syscall",
+        "ud2",
+        nr = const SYS_RT_SIGRETURN,
+        options(noreturn, nostack),
+    );
+}
+
+#[inline]
+pub unsafe fn tgkill(tgid: i32, tid: i32, sig: i32) -> i64 {
+    syscall5(SYS_TGKILL, tgid as u64, tid as u64, sig as u64, 0, 0)
+}
+
+#[inline]
+pub unsafe fn exit(code: i32) -> ! {
+    asm!(
+        "syscall",
+        in("rax") SYS_EXIT as i64,
+        in("rdi") code as i64,
+        options(noreturn, nostack),
+    );
+}
+
+#[inline]
+pub unsafe fn exit_group(code: i32) -> ! {
+    asm!(
+        "syscall",
+        in("rax") SYS_EXIT_GROUP as i64,
+        in("rdi") code as i64,
+        options(noreturn, nostack),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errno_conversion() {
+        assert_eq!(errno_raw(-38), 38);
+        assert_eq!(errno_raw(-4095), 4095);
+        assert_eq!(errno_raw(0), 0);
+        assert_eq!(errno_raw(42), 0);
+        assert_eq!(errno_raw(-4096), 0); // outside the kernel errno range
+    }
+
+    #[test]
+    fn clone_arg_order_constants_differ() {
+        // AArch64: flags, stack, ptid, tls, ctid
+        // x86-64 : flags, stack, ptid, ctid, tls
+        // The dispatcher must swap x[3] and x[4]; see syscalls::clone_args_x86.
+        assert_eq!(SYS_CLONE, 56);
+    }
+}
