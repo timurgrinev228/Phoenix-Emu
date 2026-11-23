@@ -24,7 +24,7 @@ const FAR: u64 = 0x4000_0000;
 /// non-address bits occupy bits[63:32]. Clearing only the top byte (the old
 /// shl8/shr8 policy) leaves bogus PCs such as 0x0000_2fff_f000_1f80. Untag by
 /// clearing everything above bit 31 before any registry lookup.
-const GUEST_TAG_BITS: u32 = 32;
+const GUEST_TAG_BITS: u32 = 8;
 
 const OFF_SP: usize = core::mem::offset_of!(CpuState, sp);
 const OFF_NZCV: usize = core::mem::offset_of!(CpuState, nzcv);
