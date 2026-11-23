@@ -37,6 +37,7 @@ const CR0_PE: u64 = 1 << 0;
 const CR0_MP: u64 = 1 << 1;
 const CR0_NE: u64 = 1 << 5;
 const CR0_PG: u64 = 1 << 31;
+const CR4_PAE: u64 = 1 << 5;
 const EFER_SCE: u64 = 1 << 0;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
@@ -102,7 +103,13 @@ impl Kvm {
     }
 
     pub fn check_extension(&self, ext: u32) -> Result<bool> {
-        Ok(unsafe { ioctl(self.fd.as_fd(), CheckExtension(ext)) }? != 0)
+        Ok(self.check_extension_raw(ext)? != 0)
+    }
+
+    /// Raw `KVM_CHECK_EXTENSION` result: some capabilities return a count
+    /// (e.g. `KVM_CAP_MAX_VCPUS`), not a boolean.
+    pub fn check_extension_raw(&self, ext: u32) -> Result<i32> {
+        Ok(unsafe { ioctl(self.fd.as_fd(), CheckExtension(ext)) }?)
     }
 
     pub fn create_vm(&self, machine_type: u32) -> Result<Vm> {
@@ -130,10 +137,13 @@ pub struct Vm {
 }
 
 impl Vm {
-    /// Apply the x86 long-mode prerequisites: TSS address, PIT2 and clock.
+    /// Apply the x86 long-mode prerequisites: TSS address and clock.
+    ///
+    /// No in-kernel irqchip is created (this guest has no interrupts), so
+    /// `KVM_CREATE_PIT2` is deliberately not issued: on modern kernels it
+    /// requires `KVM_CREATE_IRQCHIP` and would fail VM setup.
     pub fn setup_long_mode(&self, tss_addr: u64) -> Result<()> {
         unsafe { ioctl(self.fd.as_fd(), SetTssAddr(tss_addr)) }?;
-        unsafe { ioctl(self.fd.as_fd(), CreatePit2(kvm_pit_config::default())) }?;
         unsafe { ioctl(self.fd.as_fd(), SetClock(kvm_clock_data::default())) }?;
         Ok(())
     }
@@ -355,6 +365,15 @@ impl VmRunner {
         if version < 12 {
             return Err(Error::InvalidConfig(format!("KVM API version {version} < 12")));
         }
+        // Fail before spawning threads: a late KVM_CREATE_VCPU error would
+        // otherwise leave running vCPU threads using RAM/VM we then drop.
+        let max_vcpus = kvm.check_extension_raw(KVM_CAP_MAX_VCPUS).unwrap_or(0);
+        if max_vcpus > 0 && config.cores > max_vcpus as usize {
+            return Err(Error::InvalidConfig(format!(
+                "--cores {} exceeds KVM max {max_vcpus}",
+                config.cores
+            )));
+        }
         let vm = kvm.create_vm(KVM_VM_X86_64)?;
         vm.setup_long_mode(config.tss_addr)?;
 
@@ -545,7 +564,8 @@ pub fn long_mode_sregs(guest_phys: GuestVaddr, _entry: GuestVaddr, _ram_bytes: u
         cr0: CR0_PE | CR0_MP | CR0_NE | CR0_PG,
         cr2: 0,
         cr3: guest_phys + PML4_OFFSET,
-        cr4: 0,
+        // KVM rejects sregs with EFER.LME|CR0.PG but CR4.PAE clear (-EINVAL).
+        cr4: CR4_PAE,
         cr8: 0,
         efer: EFER_SCE | EFER_LME | EFER_LMA,
         apic_base: 0,
@@ -597,6 +617,7 @@ mod tests {
         assert_eq!(s.cs.selector, 0x08);
         assert_ne!(s.efer & EFER_LME, 0);
         assert_ne!(s.cr0 & CR0_PG, 0);
+        assert_ne!(s.cr4 & CR4_PAE, 0);
         assert_eq!(s.cr3, PML4_OFFSET);
     }
 
