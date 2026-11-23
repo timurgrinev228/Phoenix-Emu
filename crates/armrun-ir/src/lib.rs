@@ -10,7 +10,9 @@ use alloc::vec::Vec;
 
 pub type GuestVaddr = u64;
 pub type HostVaddr = u64;
-pub type RegIndex = u8; // 0..=30 = X0..X30; 31 is encoded as ZR/SP by the decoder.
+/// 0..=30 = X0..X30, 31 = XZR, 32 = SP. Memory bases and ADD/SUB operands in
+/// which AArch64 encoding 31 means SP are mapped to 32 by the decoder.
+pub type RegIndex = u8;
 
 /// Architectural condition codes (AArch64 `cond` field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +90,24 @@ pub struct CpuState {
     /// Epoch counter for self-modifying-code invalidation.
     pub epoch: u32,
 }
+
+// These offsets are baked into JIT code through `gs:[offset]`. Any field
+// reordering must fail at compile time, not corrupt a running guest.
+const _: () = {
+    assert!(core::mem::offset_of!(CpuState, x) == 0);
+    assert!(core::mem::offset_of!(CpuState, sp) == 248);
+    assert!(core::mem::offset_of!(CpuState, pc) == 256);
+    assert!(core::mem::offset_of!(CpuState, nzcv) == 264);
+    assert!(core::mem::offset_of!(CpuState, tpidr_el0) == 272);
+    assert!(core::mem::offset_of!(CpuState, cntvct_el0) == 280);
+    assert!(core::mem::offset_of!(CpuState, fpsr) == 288);
+    assert!(core::mem::offset_of!(CpuState, host_eflags) == 296);
+    assert!(core::mem::offset_of!(CpuState, excl_addr) == 304);
+    assert!(core::mem::offset_of!(CpuState, excl_val) == 312);
+    assert!(core::mem::offset_of!(CpuState, pending_signal) == 320);
+    assert!(core::mem::offset_of!(CpuState, epoch) == 324);
+    assert!(core::mem::size_of::<CpuState>() == 384);
+};
 
 impl CpuState {
     pub fn new(entry: GuestVaddr, sp: GuestVaddr, tls: GuestVaddr) -> Self {
@@ -168,6 +188,8 @@ pub enum IrOp {
     AddImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     SubImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
+    AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, sub: bool },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
@@ -175,6 +197,7 @@ pub enum IrOp {
     AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
     Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    Movn { rd: RegIndex, imm: u64 },
     Movz { rd: RegIndex, imm: u16, shift: u32 },
     Movk { rd: RegIndex, imm: u16, shift: u32 },
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
@@ -182,6 +205,10 @@ pub enum IrOp {
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
     Cmp { rn: RegIndex, rm: RegIndex },
+    /// Conditional compare with an immediate: `ccmp Rn, #imm, #nzcv, cond`.
+    CcmpImm { rn: RegIndex, imm: u64, nzcv: u32, cond: Cond, wide: bool },
+    /// No architectural side effect (NOP, DC ZVA, hints).
+    Nop,
     Csel { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond },
     Cset { rd: RegIndex, cond: Cond },
 
@@ -189,9 +216,23 @@ pub enum IrOp {
     Load { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
     /// Post-indexed load: load from [base], then base += disp.
     LoadPost { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
+    /// Register-offset access `[base, index, extend #amount]`.
+    /// `extend`: 0 = LSL, 1 = UXTW, 2 = SXTW, 3 = SXTX.
+    LoadRegOff { rt: RegIndex, base: RegIndex, index: RegIndex, size: u32, signed: bool, extend: u8, amount: u32 },
+    StoreRegOff { rt: RegIndex, base: RegIndex, index: RegIndex, size: u32, extend: u8, amount: u32 },
     Store { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
+    /// Post-indexed store: store to [base], then base += disp.
+    StorePost { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
     LoadPair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
     StorePair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    /// Write back the base before accessing: `[base, #disp]!`.
+    StorePairPre { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    LoadPairPre { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    /// Access `[base]`, then add `disp` to the base: `[base], #disp`.
+    StorePairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    LoadPairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    /// `add/sub xN, xM, <extend>(wR), #amount` used by glibc startup.
+    AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, amount: u32, sub: bool },
     Adr { rd: RegIndex, target: GuestVaddr },
 
     // ---- control flow ----
@@ -223,6 +264,14 @@ pub enum IrOp {
     NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8 },
     NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8 },
     NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8 },
+    /// Vector pair load/store. `mode`: 0 = signed offset, 1 = pre-index,
+    /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
+    NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8 },
+    NeonStorePair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8 },
+    /// DUP Vd.16B, Wn: broadcast the low byte of a GPR to all lanes.
+    NeonDup { vd: u8, rn: RegIndex },
+    /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.
+    NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32 },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32 },
 
