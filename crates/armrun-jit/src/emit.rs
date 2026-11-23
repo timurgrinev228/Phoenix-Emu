@@ -695,6 +695,19 @@ impl Emitter {
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
             }
+            IrOp::TestImm { rn, imm, wide } => {
+                // ANDS with Rd == XZR: the x86 AND sets SF/ZF and clears CF/OF,
+                // which matches AArch64 ANDS-immediate for both widths.
+                let _ = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                if *wide {
+                    a.and(rax, *imm as i32)?;
+                } else {
+                    a.and(eax, *imm as i32)?;
+                }
+                self.flags_live = true;
+                self.carry_inverted = false;
+            }
             IrOp::AndImm { rd, rn, imm } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
