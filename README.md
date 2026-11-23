@@ -117,6 +117,16 @@ implementation. The near-native Android and virtual-KVM paths explore the same
 4. Build out the user-space virtual KVM shim, then virtio-gpu blob resources
    with DMA-BUF and explicit sync for zero-copy presentation.
 
+## Acknowledgements
+
+Architecture ideas for the syscall, filesystem and signal layers were studied
+from [FEX-Emu](https://github.com/FEX-Emu/FEX) (MIT license), in particular its
+`ThunkLibs` interface policies, `Source/Tools/LinuxEmulation` procfs/auxv and
+signal-delegation patterns, and `FEXCore` translation-cache invalidation.
+No FEX source code was copied: the guest/CPU context layouts are different
+(FEX emulates x86 on ARM64; Phoenix-Emu does the reverse), so these are
+reimplemented as clean Rust modules with our own AArch64 guest state.
+
 ## License
 
 GPL-3.0-or-later. See `LICENSE` for details.
