@@ -136,6 +136,27 @@ pub unsafe fn arch_prctl(option: u64, addr: u64) -> i64 {
     syscall5(SYS_ARCH_PRCTL, option, addr, 0, 0, 0)
 }
 
+/// CPUID leaf 7 / EBX bit 0: the FSGSBASE instructions are available.
+#[inline]
+pub unsafe fn has_fsgsbase() -> bool {
+    let info = core::arch::x86_64::__cpuid_count(7, 0);
+    info.ebx & 1 != 0
+}
+
+/// Set the GS base directly. Ring 3 may use this when CR4.FSGSBASE is enabled.
+#[inline]
+pub unsafe fn wrgsbase(addr: u64) {
+    asm!("wrgsbase {}", in(reg) addr, options(nomem, nostack));
+}
+
+/// Read the current GS base directly.
+#[inline]
+pub unsafe fn rdgsbase() -> u64 {
+    let value: u64;
+    asm!("rdgsbase {}", out(reg) value, options(nomem, nostack));
+    value
+}
+
 /// The SA_RESTORER trampoline: the kernel jumps here when a signal handler
 /// returns, and we immediately ask it to restore the host context.
 ///
