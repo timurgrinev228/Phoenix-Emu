@@ -648,7 +648,7 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::AddRegShift { rd, rn, rm, amount, asr, sub } => {
+            IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
                 let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
@@ -665,11 +665,18 @@ impl Emitter {
                 }
                 if *sub {
                     a.sub(rax, rdx)?;
-                    self.store_reg(&mut a, *rd, rax)?;
-                    self.end_clobber(&mut a, saved)?;
                 } else {
                     a.lea(rax, rax + rdx)?;
-                    self.store_reg(&mut a, *rd, rax)?;
+                }
+                // AArch64 32-bit ops zero the upper half of the destination X
+                // register; keeping stale high bits broke ld.so's DT_* index
+                // normalization (`sub w0, w0, w4, asr #1`).
+                if !*wide {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                if *sub {
+                    self.end_clobber(&mut a, saved)?;
                 }
             }
             IrOp::AddExt { rd, rn, rm, signed, narrow, amount, sub } => {
