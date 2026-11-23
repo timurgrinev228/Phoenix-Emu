@@ -680,6 +680,21 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
 }
 
 fn decode_neon(word: u32) -> Option<IrOp> {
+    // ---- MOVI Vd.<T>, #0 -------------------------------------------------
+    // AArch64 ASIMD modified-immediate group:
+    //   0 Q op 0 11111 00000 cmode 01 0 defgh Vd   (zero immediate)
+    // Q and op only select the lane layout (8B/16B, 4H/8H, 2S/4S, 2D); for
+    // an all-zero immediate every layout produces the same bit pattern.
+    // The observed Bionic startup instruction is 0x6f00e400 (movi v0.2d, #0).
+    if (word & 0x1F00_0000) == 0x0F00_0000
+        && (word & 0x00F8_0000) == 0
+        && (word & 0x0000_0400) == 0x0000_0400
+        && (word & 0x0000_03E0) == 0
+        && matches!((word >> 12) & 0xF, 0x0 | 0x8 | 0xE)
+    {
+        return Some(IrOp::NeonZero { vd: (word & 0x1F) as u8 });
+    }
+
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
     if (word & 0xDF20_0000) == 0x4E20_0000 {
@@ -1111,6 +1126,25 @@ mod tests {
         assert!(matches!(d(0xd5033fdf), IrOp::Barrier { kind: BarrierKind::Isb }));
         assert!(matches!(d(0xd4200000), IrOp::Brk { imm: 0 }));
         assert!(matches!(d(0xd4400000), IrOp::Hlt { imm: 0 }));
+    }
+
+    #[test]
+    #[test]
+    fn movi_zero_all_layouts() {
+        // Encodings produced by llvm-mc for movi Vd.<T>, #0.
+        for word in [
+            0x6f00_e400, // movi v0.2d, #0
+            0x4f00_e400, // movi v0.16b, #0
+            0x0f00_e400, // movi v0.8b, #0
+            0x4f00_8400, // movi v0.8h, #0
+            0x0f00_8400, // movi v0.4h, #0
+            0x4f00_0400, // movi v0.4s, #0
+            0x0f00_0400, // movi v0.2s, #0
+        ] {
+            assert!(matches!(d(word), IrOp::NeonZero { vd: 0 }), "{word:#x}");
+        }
+        // A non-zero immediate must not be misclassified as zero.
+        assert!(!matches!(d(0x6f00_e420), IrOp::NeonZero { .. }));
     }
 
     #[test]
