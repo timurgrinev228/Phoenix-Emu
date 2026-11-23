@@ -144,6 +144,8 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::ARCH_PRCTL => Unsupported { name: "arch_prctl (x86-only; 122 = sched_setaffinity)" },
         g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
         g::UNAME => Translate { name: "uname" },
+        // AArch64 __NR_getcwd = 79, same host number on x86_64.
+        79 => Forward { host_nr: 79, name: "getcwd" },
         _ => return None,
     })
 }
