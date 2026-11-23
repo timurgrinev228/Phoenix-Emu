@@ -27,7 +27,9 @@ they are requested by the guest PC.
 
 ## Building
 
-Rust 1.100 or newer is required. All dependencies are Rust crates; no C
+Tested with Rust 1.100.0. `cargo-msrv` is not available in this environment;
+the installed `+stable` toolchain reports 1.99.1 and builds the workspace
+cleanly, so the true MSRV may be lower. All dependencies are Rust crates; no C
 toolchain, Capstone, dynarmic or LLVM is needed.
 
 ```sh
@@ -63,6 +65,20 @@ the guest executable is located from `AppRun` or `usr/bin`; no FUSE mount or
   host architecture. x86 KVM requests are passed through.
 - Dynamic interpreters (`PT_INTERP`), IFUNC and TLS descriptor relocations are
   not implemented in the ELF loader.
+
+## Known TODO markers
+
+About two dozen `TODO`/`FIXME` markers remain in the tree. They are all local
+to the relevant modules rather than tracked elsewhere:
+
+- `armrun-kvm/src/gpu.rs`: Venus opcode translation, command-buffer recording,
+  modifier negotiation, Wayland registry binding, X11 DRI3 Present, and
+  keyboard/pointer forwarding are classified but not implemented.
+- `armrun-jit`: the default `Raw`/NEON fallback handlers are no-ops; the runner
+  reports an unsupported opcode and exits instead of silently continuing.
+- ELF loader: IFUNC and TLS descriptor relocations, dynamic `PT_INTERP`.
+- Runner: graphics/audio thunk stubs are logged and skipped by returning
+  through guest LR; no host ABI bridge is installed yet.
 
 ## License
 
