@@ -195,6 +195,9 @@ pub enum IrOp {
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
     /// rd == 31 means the stack pointer (SP), not the zero register.
     AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
+    /// TST (ANDS with Rd == XZR): write flags, discard the result.
+    /// `wide` selects the 64-bit form; the 32-bit form zeroes-extends first.
+    TestImm { rn: RegIndex, imm: u64, wide: bool },
     Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Movn { rd: RegIndex, imm: u64 },
