@@ -491,6 +491,20 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     return Some(IrOp::Sext { rd, rn, width: imms + 1 });
                 }
             }
+            0b01 => {
+                // BFM: BFI/BFXIL. The destination keeps its bits outside the
+                // [immr, imms] window; the source supplies the window's low
+                // bits. `bfxil w8, w0, #0, #31` is immr=0, imms=31.
+                if imms >= immr {
+                    return Some(IrOp::Bfi {
+                        rd,
+                        rn,
+                        lsb: immr,
+                        width: imms - immr + 1,
+                        sf,
+                    });
+                }
+            }
             _ => {}
         }
         return Some(IrOp::Raw(word));
@@ -1118,6 +1132,15 @@ mod tests {
         assert!(matches!(
             d(0x721e_013f),
             IrOp::TestImm { rn: 9, imm: 4, wide: false }
+        ));
+    }
+
+    #[test]
+    fn bfxil_is_decoded() {
+        // 0x33007808 = bfxil w8, w0, #0, #31 (seen in Bionic startup).
+        assert!(matches!(
+            d(0x3300_7808),
+            IrOp::Bfi { rd: 8, rn: 0, lsb: 0, width: 31, sf: false }
         ));
     }
 
