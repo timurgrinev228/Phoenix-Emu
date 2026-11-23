@@ -22,6 +22,7 @@ fn add_imm_uses_lea_when_flags_are_dead() {
         rn: 1,
         imm: 8,
         flags: FlagInfo::default(),
+        wide: true,
     }]);
     assert!(contains(&code, &[0x48, 0x8D, 0x40, 0x08]), "lea missing: {:02x?}", code);
 }
@@ -33,9 +34,76 @@ fn add_imm_with_flags_uses_add() {
         rn: 1,
         imm: 8,
         flags: FlagInfo { flags_written: true, ..Default::default() },
+        wide: true,
     }]);
     // iced picks `add rax, imm32` for an i32 operand: 48 05 08 00 00 00
     assert!(contains(&code, &[0x48, 0x05, 0x08, 0x00, 0x00, 0x00]), "add missing: {:02x?}", code);
+}
+
+#[test]
+fn cmn_w_uses_32bit_flags_and_zero_extends() {
+    // cmn w4, #8: add eax, 8 sets CF/SF/ZF from the 32-bit result, then the
+    // zero-extension must reach the destination X register before the store.
+    let code = emit(vec![IrOp::AddImm {
+        rd: 31,
+        rn: 4,
+        imm: 8,
+        flags: FlagInfo { flags_written: true, ..Default::default() },
+        wide: false,
+    }]);
+    assert!(contains(&code, &[0x05, 0x08, 0x00, 0x00, 0x00]), "32-bit add missing: {:02x?}", code);
+    assert!(contains(&code, &[0x89, 0xc0]), "eax zero-extension missing: {:02x?}", code);
+}
+
+#[test]
+fn cmp_w_sub_uses_32bit_flags() {
+    let code = emit(vec![IrOp::SubImm {
+        rd: 31,
+        rn: 4,
+        imm: 5,
+        flags: FlagInfo { flags_written: true, ..Default::default() },
+        wide: false,
+    }]);
+    assert!(contains(&code, &[0x2d, 0x05, 0x00, 0x00, 0x00]), "32-bit sub missing: {:02x?}", code);
+}
+
+#[test]
+fn add_reg_shift_w_zero_extends_before_store() {
+    let code = emit(vec![IrOp::AddRegShift {
+        rd: 0,
+        rn: 8,
+        rm: 4,
+        amount: 1,
+        asr: true,
+        sub: true,
+        wide: false,
+    }]);
+    let zx = code.windows(2).position(|w| w == [0x89, 0xc0]).expect("mov eax,eax");
+    let store = code.windows(3).position(|w| w == [0x48, 0x89, 0xc3]).expect("mov rbx,rax");
+    assert!(zx < store, "zero-extension must precede store: {:02x?}", code);
+}
+
+#[test]
+fn add_reg_w_uses_32bit_add_and_zero_extends() {
+    let code = emit(vec![IrOp::AddReg {
+        rd: 4,
+        rn: 0,
+        rm: 5,
+        flags: FlagInfo::default(),
+        wide: false,
+    }]);
+    assert!(contains(&code, &[0x48, 0x8d, 0x04, 0x10]), "address computation missing: {:02x?}", code);
+    assert!(contains(&code, &[0x89, 0xc0]), "zero-extension missing: {:02x?}", code);
+}
+
+#[test]
+fn cmp_reg_w_uses_32bit_compare() {
+    let code = emit(vec![IrOp::Cmp {
+        rn: 4,
+        rm: 5,
+        wide: false,
+    }]);
+    assert!(contains(&code, &[0x39, 0xd0]), "32-bit cmp missing: {:02x?}", code);
 }
 
 #[test]
