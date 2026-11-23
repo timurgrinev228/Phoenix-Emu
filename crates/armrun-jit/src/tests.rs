@@ -114,6 +114,16 @@ fn pc_map_drift_does_not_corrupt_bl_return_address() {
 }
 
 #[test]
+fn chain_trampoline_spills_hot_regs_before_unwinding() {
+    let t = chain_trampoline(0x1234).unwrap();
+    // SAFETY: `addr()` points at the live RX mapping owned by `t`.
+    let bytes = unsafe { std::slice::from_raw_parts(t.addr() as *const u8, 80) };
+    assert_eq!(bytes[0], 0x65, "trampoline must start with a gs: spill");
+    // pop r15 (41 5f) must come after the eight gs stores (7 GPRs + SP).
+    assert!(bytes[72..74] == [0x41, 0x5f], "unwind before spill: {:02x?}", &bytes[68..78]);
+}
+
+#[test]
 fn cache_compatibility_gates_pc_and_features() {
     let b = block(vec![IrOp::Adr { rd: 0, target: 0x2000 }]);
     let features = CpuFeatures::detect();
