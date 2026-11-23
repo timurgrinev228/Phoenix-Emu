@@ -1,0 +1,770 @@
+//! ELF64 AArch64 loader: PT_LOAD mapping, initial stack, TLS, PIE relocations.
+
+use crate::cgroup::{apply_resource_limits, CgroupGuard};
+use crate::Mapping;
+use armrun_ir::{CpuState, GuestVaddr};
+use goblin::elf::Elf;
+use rustix::mm::{mprotect, MprotectFlags, ProtFlags};
+use std::ffi::c_void;
+use std::fs;
+use std::path::Path;
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PT_PHDR: u32 = 6;
+const PT_TLS: u32 = 7;
+
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+
+const EM_AARCH64: u16 = 183;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
+
+// Dynamic tags (ELF64).
+const DT_NULL: u64 = 0;
+const DT_STRTAB: u64 = 5;
+const DT_SYMTAB: u64 = 6;
+const DT_SYMENT: u64 = 11;
+const DT_RELA: u64 = 7;
+const DT_RELASZ: u64 = 8;
+const DT_RELAENT: u64 = 9;
+const DT_REL: u64 = 17;
+const DT_RELSZ: u64 = 18;
+const DT_RELENT: u64 = 19;
+const DT_PLTRELSZ: u64 = 2;
+const DT_PLTREL: u64 = 20;
+const DT_JMPREL: u64 = 23;
+
+// AArch64 relocation types.
+const R_AARCH64_ABS64: u64 = 0x101;
+const R_AARCH64_RELATIVE: u64 = 0x403;
+const R_AARCH64_GLOB_DAT: u64 = 0x406;
+const R_AARCH64_JUMP_SLOT: u64 = 0x407;
+const R_AARCH64_IRELATIVE: u64 = 0x40b;
+
+/// Errors produced by the ELF loader.
+#[derive(Debug)]
+pub enum LoadError {
+    Io(std::io::Error),
+    Parse(String),
+    Unsupported(String),
+    Overflow,
+}
+
+impl From<std::io::Error> for LoadError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Parsed ELF header fields needed for AppImage payload detection and tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ElfHeaderInfo {
+    pub class: u8,
+    pub data: u8,
+    pub e_type: u16,
+    pub e_machine: u16,
+    pub e_entry: u64,
+    pub e_phoff: u64,
+    pub e_phentsize: u16,
+    pub e_phnum: u16,
+    pub e_shoff: u64,
+    pub e_shentsize: u16,
+    pub e_shnum: u16,
+}
+
+fn rd_u16(b: &[u8], off: usize) -> Result<u16, LoadError> {
+    let s = b.get(off..off + 2).ok_or(LoadError::Overflow)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn rd_u64(b: &[u8], off: usize) -> Result<u64, LoadError> {
+    let s = b.get(off..off + 8).ok_or(LoadError::Overflow)?;
+    Ok(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
+}
+
+/// Parse the ELF header. Enforces ELF64 + little-endian + AArch64.
+pub fn parse_elf_header(bytes: &[u8]) -> Result<ElfHeaderInfo, LoadError> {
+    if bytes.len() < 64 {
+        return Err(LoadError::Parse("ELF header is shorter than 64 bytes".into()));
+    }
+    if &bytes[0..4] != b"\x7fELF" {
+        return Err(LoadError::Parse("bad ELF magic".into()));
+    }
+    let class = bytes[4];
+    let data = bytes[5];
+    if class != 2 {
+        return Err(LoadError::Unsupported(format!("only ELF64 is supported (class {class})")));
+    }
+    if data != 1 {
+        return Err(LoadError::Unsupported(format!("only little-endian ELF is supported (data {data})")));
+    }
+    let info = ElfHeaderInfo {
+        class,
+        data,
+        e_type: rd_u16(bytes, 16)?,
+        e_machine: rd_u16(bytes, 18)?,
+        e_entry: rd_u64(bytes, 24)?,
+        e_phoff: rd_u64(bytes, 32)?,
+        e_shoff: rd_u64(bytes, 40)?,
+        e_phentsize: rd_u16(bytes, 54)?,
+        e_phnum: rd_u16(bytes, 56)?,
+        e_shentsize: rd_u16(bytes, 58)?,
+        e_shnum: rd_u16(bytes, 60)?,
+    };
+    if info.e_machine != EM_AARCH64 {
+        return Err(LoadError::Unsupported(format!(
+            "only EM_AARCH64 (183) is supported, got {}",
+            info.e_machine
+        )));
+    }
+    if info.e_type != ET_EXEC && info.e_type != ET_DYN {
+        return Err(LoadError::Unsupported(format!("unsupported ELF type {}", info.e_type)));
+    }
+    Ok(info)
+}
+
+/// Compute the AppImage payload offset purely from ELF section/program headers.
+///
+/// This deliberately does **not** scan for the `hsqs` magic: a byte string in
+/// the ELF body could otherwise be mistaken for the squashfs superblock.
+pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
+    let h = parse_elf_header(bytes)?;
+    let mut end = 0u64;
+
+    if h.e_shoff != 0 && h.e_shentsize >= 64 && h.e_shnum != 0 {
+        end = end.max(
+            h.e_shoff
+                .checked_add(u64::from(h.e_shentsize) * u64::from(h.e_shnum))
+                .ok_or(LoadError::Overflow)?,
+        );
+        for i in 0..h.e_shnum {
+            let off = h
+                .e_shoff
+                .checked_add(u64::from(i) * u64::from(h.e_shentsize))
+                .ok_or(LoadError::Overflow)?;
+            let sh = bytes
+                .get(off as usize..off as usize + 64)
+                .ok_or_else(|| LoadError::Parse("section header out of bounds".into()))?;
+            // Elf64_Shdr: sh_offset at +24, sh_size at +32.
+            let sh_offset = u64::from_le_bytes(sh[24..32].try_into().unwrap());
+            let sh_size = u64::from_le_bytes(sh[32..40].try_into().unwrap());
+            end = end
+                .max(sh_offset.checked_add(sh_size).ok_or(LoadError::Overflow)?);
+        }
+    }
+
+    // Fallback / additional bound for binaries without a section table.
+    if h.e_phoff != 0 && h.e_phentsize >= 56 {
+        let count = if h.e_phnum == 0xffff { 65535 } else { h.e_phnum };
+        end = end.max(
+            h.e_phoff
+                .checked_add(u64::from(h.e_phentsize) * u64::from(count))
+                .ok_or(LoadError::Overflow)?,
+        );
+        for i in 0..count {
+            let off = h
+                .e_phoff
+                .checked_add(u64::from(i) * u64::from(h.e_phentsize))
+                .ok_or(LoadError::Overflow)?;
+            let ph = bytes
+                .get(off as usize..off as usize + 56)
+                .ok_or_else(|| LoadError::Parse("program header out of bounds".into()))?;
+            // Elf64_Phdr: p_offset at +8, p_filesz at +32.
+            let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
+            let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
+            end = end
+                .max(p_offset.checked_add(p_filesz).ok_or(LoadError::Overflow)?);
+        }
+    }
+
+    if end == 0 {
+        return Err(LoadError::Parse("cannot determine AppImage payload offset".into()));
+    }
+    Ok(end)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageKind {
+    /// ET_EXEC: fixed virtual addresses, no load bias.
+    Exec,
+    /// ET_DYN (PIE / shared object): relocated by `load_bias`.
+    Dyn,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Prot {
+    Read,
+    ReadWrite,
+    ReadExec,
+}
+
+/// A guest PT_LOAD segment. `base`/`len` are in guest virtual address space.
+#[derive(Clone, Copy, Debug)]
+pub struct SegmentInfo {
+    pub guest_base: u64,
+    pub len: usize,
+    pub prot: Prot,
+    pub p_type: u32,
+}
+
+/// The fully loaded guest image.
+///
+/// All anonymous mappings are owned by this value and are unmapped on drop.
+#[derive(Debug)]
+pub struct LoadedImage {
+    pub entry: GuestVaddr,
+    pub sp: GuestVaddr,
+    pub stack_top: GuestVaddr,
+    /// TLS block address; assign this to `CpuState::tpidr_el0`.
+    pub tls: GuestVaddr,
+    pub tls_len: usize,
+    pub load_bias: u64,
+    pub image_base: u64,
+    pub phdr: GuestVaddr,
+    pub phentsize: u16,
+    pub phnum: u16,
+    pub pagesz: usize,
+    pub kind: ImageKind,
+    pub segments: Vec<SegmentInfo>,
+    pub interpreter: Option<String>,
+    /// Cgroup v2 guard; kept alive with the image.
+    pub resources: Option<CgroupGuard>,
+    /// Anonymous mappings, in allocation order.
+    mappings: Vec<Mapping>,
+}
+
+impl LoadedImage {
+    /// Build the initial `CpuState` (entry, SP and TPIDR_EL0 are pre-filled).
+    pub fn cpu_state(&self) -> CpuState {
+        CpuState::new(self.entry, self.sp, self.tls)
+    }
+
+    /// Translate a guest address to a host pointer inside one of our mappings.
+    pub fn host_ptr(&self, guest: GuestVaddr) -> Option<*mut u8> {
+        // Mappings must stay alive for as long as this image is used.
+        if !self.mappings.iter().any(|m| {
+            guest >= (m.base as u64) && guest - (m.base as u64) < (m.len as u64)
+        }) {
+            return None;
+        }
+        for seg in &self.segments {
+            if guest >= seg.guest_base && guest - seg.guest_base < seg.len as u64 {
+                return Some((guest as usize) as *mut u8);
+            }
+        }
+        if guest >= self.tls && guest - self.tls < self.tls_len as u64 {
+            return Some((guest as usize) as *mut u8);
+        }
+        if guest <= self.stack_top && self.stack_top - guest <= STACK_SIZE as u64 {
+            return Some((guest as usize) as *mut u8);
+        }
+        None
+    }
+}
+
+const STACK_SIZE: usize = 8 * 1024 * 1024;
+
+fn align_down(v: u64, a: u64) -> u64 {
+    v & !(a - 1)
+}
+
+fn align_up(v: u64, a: u64) -> u64 {
+    (v + a - 1) & !(a - 1)
+}
+
+/// Fallible implementation behind [`crate::load_elf`].
+pub fn try_load_elf(
+    path: impl AsRef<Path>,
+    argv: &[String],
+    envp: &[String],
+    cores: usize,
+    ram: usize,
+) -> Result<LoadedImage, LoadError> {
+    let path = path.as_ref();
+    let bytes = fs::read(path)?;
+    let header = parse_elf_header(&bytes)?;
+
+    // Apply cgroup/affinity limits requested via `--cores` / `--ram`.
+    let resources = apply_resource_limits(cores, ram);
+
+    let elf = Elf::parse(&bytes).map_err(|e| LoadError::Parse(format!("goblin: {e}")))?;
+    if elf.header.e_machine != EM_AARCH64 || !elf.little_endian {
+        return Err(LoadError::Unsupported("ELF must be little-endian AArch64".into()));
+    }
+
+    let kind = if header.e_type == ET_EXEC {
+        ImageKind::Exec
+    } else {
+        ImageKind::Dyn
+    };
+    let pagesz = rustix::param::page_size() as u64;
+    let mut mappings: Vec<Mapping> = Vec::new();
+
+    let loads: Vec<_> = elf
+        .program_headers
+        .iter()
+        .filter(|p| p.p_type == PT_LOAD && p.p_memsz > 0)
+        .collect();
+    if loads.is_empty() {
+        return Err(LoadError::Parse("no PT_LOAD segments".into()));
+    }
+
+    let min_vaddr = loads.iter().map(|p| align_down(p.p_vaddr, pagesz)).min().unwrap();
+    let max_vaddr = loads
+        .iter()
+        .map(|p| align_up(p.p_vaddr + p.p_memsz, pagesz))
+        .max()
+        .unwrap();
+
+    // For ET_DYN reserve one contiguous PROT_NONE region first, so MAP_FIXED
+    // can never clobber an unrelated host mapping.
+    let load_bias = if kind == ImageKind::Dyn {
+        let span = (max_vaddr - min_vaddr) as usize;
+        if span == 0 {
+            return Err(LoadError::Parse("empty ET_DYN address span".into()));
+        }
+        let reservation = Mapping::new(span, ProtFlags::empty(), None)?;
+        let bias = (reservation.base as u64)
+            .checked_sub(min_vaddr)
+            .ok_or(LoadError::Overflow)?;
+        mappings.push(reservation);
+        bias
+    } else {
+        0u64
+    };
+
+    for p in &loads {
+        let start = align_down(p.p_vaddr + load_bias, pagesz);
+        let end = align_up(p.p_vaddr + load_bias + p.p_memsz, pagesz);
+        let len = (end - start) as usize;
+        let map = Mapping::new(len, ProtFlags::READ | ProtFlags::WRITE, Some(start as usize))?;
+        mappings.push(map);
+
+        let dst = (start + (p.p_vaddr + load_bias - start)) as *mut u8;
+        let filesz = p.p_filesz as usize;
+        let memsz = p.p_memsz as usize;
+        let file_off = p.p_offset as usize;
+        if file_off
+            .checked_add(filesz)
+            .map_or(true, |x| x > bytes.len())
+        {
+            return Err(LoadError::Parse("PT_LOAD file range out of bounds".into()));
+        }
+        if filesz > memsz {
+            return Err(LoadError::Parse("PT_LOAD p_filesz > p_memsz".into()));
+        }
+        // SAFETY: `dst` points into a freshly allocated anonymous mapping of
+        // at least `memsz` bytes; source bytes come from the immutable file.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr().add(file_off), dst, filesz);
+            if memsz > filesz {
+                std::ptr::write_bytes(dst.add(filesz), 0, memsz - filesz);
+            }
+        }
+    }
+
+    // Apply dynamic relocations while writable segments are still RW.
+    apply_relocations(&bytes, &elf, load_bias)?;
+
+    // W^X: downgrade executable segments to RX and drop write on data.
+    let mut segments = Vec::new();
+    for (p, map) in loads.iter().zip(mappings.iter().skip(if kind == ImageKind::Dyn { 1 } else { 0 })) {
+        let prot = if p.p_flags & PF_X != 0 {
+            Prot::ReadExec
+        } else if p.p_flags & PF_W != 0 {
+            Prot::ReadWrite
+        } else {
+            Prot::Read
+        };
+        let mflags = if p.p_flags & PF_X != 0 {
+            MprotectFlags::READ | MprotectFlags::EXEC
+        } else if p.p_flags & PF_W != 0 {
+            MprotectFlags::READ | MprotectFlags::WRITE
+        } else {
+            MprotectFlags::READ
+        };
+        // SAFETY: `map.base`/`map.len` describe a live mapping.
+        unsafe {
+            mprotect(map.base as *mut c_void, map.len, mflags)
+                .map_err(|e| LoadError::Io(e.into()))?;
+        }
+        segments.push(SegmentInfo {
+            guest_base: p.p_vaddr + load_bias,
+            len: p.p_memsz as usize,
+            prot,
+            p_type: p.p_type,
+        });
+    }
+
+    // Static TLS block (AArch64 TLS variant I: TCB is 16 bytes, data follows).
+    let (tls, tls_len) = setup_tls(&bytes, &elf, load_bias, &mut mappings)?;
+
+    // Initial stack.
+    let stack = Mapping::new(STACK_SIZE, ProtFlags::READ | ProtFlags::WRITE, None)?;
+    let stack_top = (stack.base + STACK_SIZE) as u64;
+    let phdr_vaddr = if let Some(p) = elf.program_headers.iter().find(|p| p.p_type == PT_PHDR) {
+        p.p_vaddr + load_bias
+    } else {
+        header.e_phoff + load_bias
+    };
+    let sp = setup_stack(
+        &stack,
+        argv,
+        envp,
+        phdr_vaddr,
+        header.e_phentsize,
+        header.e_phnum,
+        header.e_entry + load_bias,
+        load_bias,
+        pagesz,
+    )?;
+
+    Ok(LoadedImage {
+        entry: header.e_entry + load_bias,
+        sp,
+        stack_top,
+        tls,
+        tls_len,
+        load_bias,
+        image_base: load_bias + min_vaddr,
+        phdr: phdr_vaddr,
+        phentsize: header.e_phentsize,
+        phnum: header.e_phnum,
+        pagesz: pagesz as usize,
+        kind,
+        segments,
+        interpreter: elf.interpreter.map(str::to_owned),
+        resources,
+        mappings,
+    })
+}
+
+fn vaddr_to_file_offset(elf: &Elf, vaddr: u64) -> Option<usize> {
+    for p in &elf.program_headers {
+        if p.p_type == PT_LOAD && vaddr >= p.p_vaddr && vaddr - p.p_vaddr < p.p_filesz {
+            return Some((p.p_offset + (vaddr - p.p_vaddr)) as usize);
+        }
+    }
+    None
+}
+
+fn read_u64_at(bytes: &[u8], off: usize) -> Result<u64, LoadError> {
+    bytes
+        .get(off..off + 8)
+        .map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+        .ok_or_else(|| LoadError::Parse("relocation table out of bounds".into()))
+}
+
+#[allow(clippy::too_many_lines)]
+fn apply_relocations(bytes: &[u8], elf: &Elf, bias: u64) -> Result<(), LoadError> {
+    let dyn_ph = match elf.program_headers.iter().find(|p| p.p_type == PT_DYNAMIC) {
+        Some(p) => p,
+        None => return Ok(()),
+    };
+    let dyn_off = dyn_ph.p_offset as usize;
+    let dyn_len = dyn_ph.p_filesz as usize;
+    if dyn_off > bytes.len() || dyn_len > bytes.len() - dyn_off {
+        return Err(LoadError::Parse("PT_DYNAMIC out of bounds".into()));
+    }
+
+    let mut rela = (0u64, 0u64, 24u64); // (vaddr, size, entsize)
+    let mut rel = (0u64, 0u64, 16u64);
+    let mut jmprel = (0u64, 0u64, 0u64); // (vaddr, size, PLTREL)
+    let mut symtab = 0u64;
+    let mut syment = 24u64;
+
+    for chunk in bytes[dyn_off..dyn_off + dyn_len].chunks_exact(16) {
+        let tag = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
+        let val = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
+        match tag {
+            DT_NULL => break,
+            DT_RELA => rela.0 = val,
+            DT_RELASZ => rela.1 = val,
+            DT_RELAENT => rela.2 = val,
+            DT_REL => rel.0 = val,
+            DT_RELSZ => rel.1 = val,
+            DT_RELENT => rel.2 = val,
+            DT_JMPREL => jmprel.0 = val,
+            DT_PLTRELSZ => jmprel.1 = val,
+            DT_PLTREL => jmprel.2 = val,
+            DT_SYMTAB => symtab = val,
+            DT_STRTAB => {}
+            DT_SYMENT => syment = val,
+            _ => {}
+        }
+    }
+
+    let mut done: Vec<(u64, u64, bool)> = Vec::new(); // (vaddr, size, has_addend)
+    if rela.0 != 0 && rela.1 != 0 {
+        done.push((rela.0, rela.1, true));
+    }
+    if rel.0 != 0 && rel.1 != 0 {
+        done.push((rel.0, rel.1, false));
+    }
+    if jmprel.0 != 0 && jmprel.1 != 0 {
+        done.push((jmprel.0, jmprel.1, jmprel.2 == DT_RELA));
+    }
+
+    let mut count = 0usize;
+    for (table_vaddr, size, has_addend) in done {
+        let table_off = vaddr_to_file_offset(elf, table_vaddr)
+            .ok_or_else(|| LoadError::Parse("relocation table not backed by a PT_LOAD".into()))?;
+        let entsize = if has_addend { 24 } else { 16 };
+        let n = (size as usize) / entsize;
+        for i in 0..n {
+            let r = table_off + i * entsize;
+            let r_offset = read_u64_at(bytes, r)?;
+            let r_info = read_u64_at(bytes, r + 8)?;
+            let sym_index = (r_info >> 32) as usize;
+            let r_type = r_info & 0xffff_ffff;
+            let target = (r_offset + bias) as *mut u64;
+            let addend = if has_addend {
+                read_u64_at(bytes, r + 16)? as i64
+            } else {
+                // REL: implicit addend is the current contents of the slot.
+                (unsafe { std::ptr::read_unaligned(target) }) as i64
+            };
+
+            let value = match r_type {
+                R_AARCH64_RELATIVE => bias.wrapping_add(addend as u64),
+                R_AARCH64_ABS64 | R_AARCH64_GLOB_DAT | R_AARCH64_JUMP_SLOT => {
+                    if symtab == 0 {
+                        return Err(LoadError::Parse("symbol relocation without DT_SYMTAB".into()));
+                    }
+                    let sym_off = vaddr_to_file_offset(elf, symtab)
+                        .ok_or_else(|| LoadError::Parse("DT_SYMTAB not mapped".into()))?
+                        + sym_index * syment as usize;
+                    let st_value = read_u64_at(bytes, sym_off + 8)?;
+                    let st_shndx = u16::from_le_bytes(
+                        bytes
+                            .get(sym_off + 6..sym_off + 8)
+                            .ok_or(LoadError::Overflow)?
+                            .try_into()
+                            .unwrap(),
+                    );
+                    if st_shndx == 0 {
+                        // Undefined external symbol: leave a zero slot. The
+                        // thunk layer resolves PLT calls later (TODO).
+                        0
+                    } else {
+                        bias.wrapping_add(st_value)
+                    }
+                }
+                R_AARCH64_IRELATIVE => {
+                    // TODO: call the IFUNC resolver; not needed for typical AppImages.
+                    return Err(LoadError::Unsupported("R_AARCH64_IRELATIVE".into()));
+                }
+                0x411 => return Err(LoadError::Unsupported("R_AARCH64_COPY".into())),
+                other => return Err(LoadError::Unsupported(format!("AArch64 relocation {other:#x}"))),
+            };
+            // SAFETY: the target was copied into a writable anonymous mapping
+            // above and relocations run before the W^X mprotect.
+            unsafe { std::ptr::write_unaligned(target, value) };
+            count += 1;
+        }
+    }
+    let _ = count;
+    Ok(())
+}
+
+fn setup_tls(
+    bytes: &[u8],
+    elf: &Elf,
+    bias: u64,
+    mappings: &mut Vec<Mapping>,
+) -> Result<(u64, usize), LoadError> {
+    let tls_ph = match elf.program_headers.iter().find(|p| p.p_type == PT_TLS) {
+        Some(p) => p.clone(),
+        None => return Ok((0, 0)),
+    };
+    let align = if tls_ph.p_align > 1 { tls_ph.p_align } else { 16 };
+    let align = align.max(16);
+    let data_len = align_up(tls_ph.p_memsz, align) as usize;
+    let total = data_len + align as usize;
+    let map = Mapping::new(total, ProtFlags::READ | ProtFlags::WRITE, None)?;
+    let tp = align_up(map.base as u64, align);
+    let data = tp + 16;
+    let len = total - (tp - map.base as u64) as usize;
+    let file_off = tls_ph.p_offset as usize;
+    let filesz = tls_ph.p_filesz as usize;
+    if file_off > bytes.len() || filesz > bytes.len() - file_off {
+        return Err(LoadError::Parse("PT_TLS out of bounds".into()));
+    }
+    // SAFETY: `data` is inside the freshly allocated TLS mapping.
+    unsafe {
+        std::ptr::write_bytes(tp as *mut u8, 0, len);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr().add(file_off), data as *mut u8, filesz);
+    }
+    let _ = bias; // The TLS initializer is already at its link-time address.
+    mappings.push(map);
+    Ok((tp, len))
+}
+
+fn random_bytes() -> [u8; 16] {
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        let mut out = [0u8; 16];
+        use std::io::Read;
+        if f.read_exact(&mut out).is_ok() {
+            return out;
+        }
+    }
+    // Deterministic fallback: still unpredictable enough to fill AT_RANDOM.
+    let mut x = (std::process::id() as u64)
+        ^ std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64);
+    let mut out = [0u8; 16];
+    for b in &mut out {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x as u8;
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn setup_stack(
+    stack: &Mapping,
+    argv: &[String],
+    envp: &[String],
+    phdr: u64,
+    phentsize: u16,
+    phnum: u16,
+    entry: u64,
+    base: u64,
+    pagesz: u64,
+) -> Result<u64, LoadError> {
+    let mut sp = (stack.base + STACK_SIZE) as u64;
+
+    fn push(sp: &mut u64, src: &[u8]) {
+        *sp -= src.len() as u64;
+        // SAFETY: stack mapping is at least STACK_SIZE bytes and all pushes
+        // together stay far below that bound.
+        unsafe { std::ptr::copy_nonoverlapping(src.as_ptr(), *sp as *mut u8, src.len()) };
+    }
+    fn push_u64(sp: &mut u64, v: u64) {
+        let b = v.to_le_bytes();
+        push(sp, &b);
+    }
+    fn push_str(sp: &mut u64, s: &str) -> u64 {
+        let addr = *sp - s.len() as u64 - 1;
+        push(sp, s.as_bytes());
+        push(sp, &[0]);
+        addr
+    }
+
+    let rand = random_bytes();
+    let random_addr = { let a = sp - 16; push(&mut sp, &rand); a };
+    let platform_addr = push_str(&mut sp, "aarch64");
+
+    let env_addrs: Vec<u64> = envp.iter().map(|s| push_str(&mut sp, s)).collect();
+    let argv_addrs: Vec<u64> = argv.iter().map(|s| push_str(&mut sp, s)).collect();
+
+    sp &= !15;
+
+    // AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY,
+    // AT_PLATFORM, AT_HWCAP, AT_RANDOM, AT_NULL.
+    let aux: [(u64, u64); 10] = [
+        (3, phdr),
+        (4, u64::from(phentsize)),
+        (5, u64::from(phnum)),
+        (6, pagesz),
+        (7, base),
+        (9, entry),
+        (15, platform_addr),
+        (16, 0), // AT_HWCAP: no feature bits advertised by the emulated CPU.
+        (25, random_addr),
+        (0, 0),
+    ];
+    for (tag, val) in aux.iter().rev() {
+        push_u64(&mut sp, *val);
+        push_u64(&mut sp, *tag);
+    }
+    push_u64(&mut sp, 0); // end of envp
+    for a in env_addrs.iter().rev() {
+        push_u64(&mut sp, *a);
+    }
+    push_u64(&mut sp, 0); // end of argv
+    for a in argv_addrs.iter().rev() {
+        push_u64(&mut sp, *a);
+    }
+    // SP itself must be 16-byte aligned on AArch64 entry; argc lives at SP.
+    sp = (sp - 8) & !15;
+    unsafe { std::ptr::write_unaligned(sp as *mut u64, argv.len() as u64) };
+    Ok(sp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_elf() -> Vec<u8> {
+        // Minimal ELF64 AArch64 ET_EXEC header with one PHDR and one SHDR.
+        let mut b = vec![0u8; 512];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELF64
+        b[5] = 1; // LE
+        b[6] = 1; // version
+        b[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        b[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes());
+        b[24..32].copy_from_slice(&0x400_000u64.to_le_bytes()); // e_entry
+        b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[40..48].copy_from_slice(&256u64.to_le_bytes()); // e_shoff
+        b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        b[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
+        b[60..62].copy_from_slice(&1u16.to_le_bytes()); // e_shnum
+        // PHDR: PT_LOAD, offset 0, vaddr 0x400000, filesz/memsz 0x100.
+        b[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        b[68..72].copy_from_slice(&(4u32 | PF_X).to_le_bytes()); // PF_R | PF_X
+        b[72..80].copy_from_slice(&0u64.to_le_bytes());
+        b[80..88].copy_from_slice(&0x400_000u64.to_le_bytes());
+        b[88..96].copy_from_slice(&0u64.to_le_bytes());
+        b[96..104].copy_from_slice(&0x100u64.to_le_bytes());
+        b[104..112].copy_from_slice(&0x100u64.to_le_bytes());
+        // SHDR at 256: sh_offset = 320, sh_size = 64.
+        b[256 + 24..256 + 32].copy_from_slice(&320u64.to_le_bytes());
+        b[256 + 32..256 + 40].copy_from_slice(&64u64.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn parses_elf_header() {
+        let h = parse_elf_header(&synthetic_elf()).unwrap();
+        assert_eq!(h.class, 2);
+        assert_eq!(h.data, 1);
+        assert_eq!(h.e_machine, EM_AARCH64);
+        assert_eq!(h.e_type, ET_EXEC);
+        assert_eq!(h.e_entry, 0x400_000);
+        assert_eq!(h.e_phoff, 64);
+        assert_eq!(h.e_shoff, 256);
+        assert_eq!(h.e_phnum, 1);
+    }
+
+    #[test]
+    fn rejects_wrong_machine_and_endianness() {
+        let mut b = synthetic_elf();
+        b[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        assert!(matches!(parse_elf_header(&b), Err(LoadError::Unsupported(_))));
+        let mut b = synthetic_elf();
+        b[5] = 2; // big endian
+        assert!(matches!(parse_elf_header(&b), Err(LoadError::Unsupported(_))));
+    }
+
+    #[test]
+    fn computes_payload_offset_from_headers() {
+        // shoff + shentsize*shnum = 256+64 = 320; sh_offset+sh_size = 384;
+        // phoff + phentsize*phnum = 64+56 = 120; ph file end = 256.
+        assert_eq!(compute_payload_offset(&synthetic_elf()).unwrap(), 384);
+    }
+
+    #[test]
+    fn alignment_helpers() {
+        assert_eq!(align_down(0x4003, 0x1000), 0x4000);
+        assert_eq!(align_up(0x4001, 0x1000), 0x5000);
+    }
+}
