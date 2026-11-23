@@ -7,6 +7,7 @@ use goblin::elf::Elf;
 use rustix::mm::{mprotect, MapFlags, MprotectFlags, ProtFlags};
 use std::ffi::c_void;
 use std::fs;
+use std::path::PathBuf;
 use std::path::Path;
 
 const PT_LOAD: u32 = 1;
@@ -37,6 +38,7 @@ const DT_PLTREL: u64 = 20;
 const DT_JMPREL: u64 = 23;
 
 // AArch64 relocation types.
+const PT_INTERP: u32 = 3;
 const R_AARCH64_ABS64: u64 = 0x101;
 const R_AARCH64_COPY: u64 = 0x401;
 const R_AARCH64_GLOB_DAT: u64 = 0x402;
@@ -256,6 +258,10 @@ pub struct LoadedImage {
     pub kind: ImageKind,
     pub segments: Vec<SegmentInfo>,
     pub interpreter: Option<String>,
+    /// Entry point of the guest dynamic loader, if PT_INTERP was present.
+    pub loader_entry: Option<u64>,
+    /// Load bias of the guest dynamic loader (AT_BASE when present).
+    pub loader_bias: u64,
     /// `(GOT slot address, IFUNC resolver PC)` pairs from R_AARCH64_IRELATIVE.
     pub irelative: Vec<(u64, u64)>,
     /// Cgroup v2 guard; kept alive with the image.
@@ -267,7 +273,7 @@ pub struct LoadedImage {
 impl LoadedImage {
     /// Build the initial `CpuState` (entry, SP and TPIDR_EL0 are pre-filled).
     pub fn cpu_state(&self) -> CpuState {
-        CpuState::new(self.entry, self.sp, self.tls)
+        CpuState::new(self.loader_entry.unwrap_or(self.entry), self.sp, self.tls)
     }
 
     /// Translate a guest address to a host pointer inside one of our mappings.
@@ -448,10 +454,78 @@ pub fn try_load_elf(
         }
     }
 
+    let mut segments: Vec<SegmentInfo> = Vec::new();
+
     // Apply dynamic relocations while the image is still RW. IFUNC resolvers
     // are deferred until the JIT is running; record their GOT slots here.
     let mut irelative: Vec<(u64, u64)> = Vec::new();
     apply_relocations(&bytes, &elf, load_bias, &mut irelative)?;
+
+    // PT_INTERP: load the guest's AArch64 dynamic linker as a second image and
+    // start execution there. Its relocations are applied with its own bias.
+    let interp_path = elf.program_headers.iter().find(|p| p.p_type == PT_INTERP).and_then(|p| {
+        let off = p.p_offset as usize;
+        let len = p.p_filesz as usize;
+        bytes.get(off..off + len).and_then(|s| {
+            s.iter().position(|&b| b == 0).map(|n| String::from_utf8_lossy(&s[..n]).into_owned())
+        })
+    });
+    let mut loader_entry: Option<u64> = None;
+    let mut loader_bias = 0u64;
+    if let Some(interp) = interp_path.clone() {
+        let tail = interp.trim_start_matches('/');
+        let mut candidates = vec![PathBuf::from(&interp)];
+        if let Some(appdir) = std::env::var_os("APPDIR") {
+            candidates.push(PathBuf::from(appdir).join(tail));
+        }
+        candidates.push(PathBuf::from("/usr/aarch64-linux-gnu").join(tail));
+        for candidate in candidates {
+            let Ok(loader_bytes) = fs::read(&candidate) else { continue };
+            let Ok(loader_elf) = Elf::parse(&loader_bytes) else { continue };
+            if loader_elf.header.e_machine != EM_AARCH64 {
+                continue;
+            }
+            let lloads: Vec<_> = loader_elf.program_headers.iter()
+                .filter(|p| p.p_type == PT_LOAD && p.p_memsz > 0).collect();
+            let lmin = lloads.iter().map(|p| align_down(p.p_vaddr, pagesz)).min().unwrap_or(0);
+            let lmax = lloads.iter().fold(0u64, |m, p| {
+                m.max(align_up_checked(p.p_vaddr + p.p_memsz, pagesz).unwrap_or(p.p_vaddr + p.p_memsz))
+            });
+            let lspan = match usize::try_from(lmax.saturating_sub(lmin)) {
+                Ok(v) if v > 0 => v,
+                _ => continue,
+            };
+            let Ok(map) = map_image(lspan, None) else { continue };
+            let bias = map.base as u64 - lmin;
+            for p in &lloads {
+                let dst_off = (p.p_vaddr - lmin) as usize;
+                let filesz = p.p_filesz as usize;
+                let memsz = p.p_memsz as usize;
+                if dst_off + memsz > lspan || filesz > memsz { continue; }
+                let dst = (map.base + dst_off) as *mut u8;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(loader_bytes.as_ptr().add(p.p_offset as usize), dst, filesz);
+                    std::ptr::write_bytes(dst.add(filesz), 0, memsz - filesz);
+                }
+            }
+            let mut lifunc = Vec::new();
+            if apply_relocations(&loader_bytes, &loader_elf, bias, &mut lifunc).is_ok() {
+                irelative.extend(lifunc.into_iter().map(|(slot, r)| (slot, r)));
+                loader_bias = bias;
+                loader_entry = Some(bias + loader_elf.header.e_entry);
+                for p in &lloads {
+                    segments.push(SegmentInfo {
+                        guest_base: p.p_vaddr + bias,
+                        len: p.p_memsz as usize,
+                        prot: Prot::ReadWrite,
+                        p_type: p.p_type,
+                    });
+                }
+                mappings.push(map);
+            }
+            break;
+        }
+    }
 
     // W^X: make gaps inaccessible, then give each segment its final protection.
     // With page-sharing segments the last protection wins, matching the kernel.
@@ -460,7 +534,6 @@ pub fn try_load_elf(
         mprotect(image_base as *mut c_void, span_usize, MprotectFlags::empty())
             .map_err(|e| LoadError::Io(e.into()))?;
     }
-    let mut segments = Vec::new();
     for p in &loads {
         let prot = if p.p_flags & PF_X != 0 {
             Prot::ReadExec
@@ -518,7 +591,7 @@ pub fn try_load_elf(
         header.e_phentsize,
         header.e_phnum,
         header.e_entry + load_bias,
-        load_bias,
+        if loader_entry.is_some() { loader_bias } else { load_bias },
         pagesz,
     )?;
     // Keep the stack alive for the whole run. Previously this mapping was
@@ -540,7 +613,9 @@ pub fn try_load_elf(
         pagesz: pagesz as usize,
         kind,
         segments,
-        interpreter: elf.interpreter.map(str::to_owned),
+        interpreter: elf.interpreter.map(str::to_owned).or(interp_path),
+        loader_entry,
+        loader_bias,
         irelative,
         resources,
         mappings,
