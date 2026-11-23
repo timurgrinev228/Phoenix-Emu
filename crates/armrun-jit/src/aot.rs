@@ -1,6 +1,6 @@
 //! AOT cache: `blake3(guest code bytes)` -> rkyv-serialized native bytes.
 //!
-//! Files live at `~/.cache/armrun/<hex-key>-<features>-v<version>.rkyv`, are
+//! Files live at `~/.cache/phoenix-emu/<hex-key>-<features>-v<version>.rkyv`, are
 //! written atomically (temp file in the same directory + fsync + rename) and
 //! carry a format version plus the host CPU feature mask. The file starts with
 //! a 32-byte blake3 digest of the rkyv payload, so a byte flip that still
@@ -39,7 +39,7 @@ pub(crate) fn cache_dir() -> PathBuf {
         return PathBuf::from(p);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    PathBuf::from(home).join(".cache").join("armrun")
+    PathBuf::from(home).join(".cache").join("phoenix-emu")
 }
 
 fn hex_key(key: &[u8; 32]) -> String {
