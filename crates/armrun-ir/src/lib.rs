@@ -203,6 +203,8 @@ pub enum IrOp {
     Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     /// ORR/EOR with an expanded AArch64 bitmask immediate.
     OrrImm { rd: RegIndex, rn: RegIndex, imm: u64, sf: bool, eor: bool },
+    /// CSINC/CSINV/CSNEG: select rn on true, otherwise rm+1 / ~rm / -rm.
+    CsInc { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond, kind: u8 },
     Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Movn { rd: RegIndex, imm: u64 },
     Movz { rd: RegIndex, imm: u16, shift: u32 },
