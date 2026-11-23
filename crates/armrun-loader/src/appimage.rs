@@ -197,6 +197,9 @@ fn read_elf_header(file: &mut fs::File, file_len: u64) -> Result<Vec<u8>, AppIma
                 .saturating_add(info.e_phoff),
         )
         .max(64)
+        // Include a few bytes of the payload so the SquashFS magic at the
+        // computed offset can be verified without a second read.
+        .saturating_add(16)
         .min(file_len);
     let mut buf = vec![0u8; need as usize];
     file.seek(SeekFrom::Start(0))?;
