@@ -313,7 +313,11 @@ pub fn host_return_to_guest(cpu: &mut CpuState, fp: &mut FpRegs, ret: AbiType, b
 pub fn guest_return_to_host(cpu: &CpuState, fp: &FpRegs, ret: AbiType) -> ReturnBits {
     match ret {
         AbiType::Void => ReturnBits::default(),
-        AbiType::F32 => ReturnBits { fp: fp.v[0] as u64, ..Default::default() },
+        // AAPCS64 writes the float result to the low 32 bits of v0; the upper
+        // bits of the NEON register are unspecified. SysV returns f32 in the
+        // low 32 bits of xmm0, so strip the garbage before building ReturnBits
+        // (the trampoline materializes it as an f64 image).
+        AbiType::F32 => ReturnBits { fp: (fp.v[0] as u32) as u64, ..Default::default() },
         AbiType::F64 => ReturnBits { fp: fp.v[0] as u64, ..Default::default() },
         AbiType::Struct { size, float_aggregate } => {
             if float_aggregate {
@@ -462,6 +466,9 @@ mod tests {
         host_return_to_guest(&mut cpu, &mut fp, F64, ReturnBits { fp: 2.5f64.to_bits(), ..Default::default() });
         assert_eq!(fp.v[0] as u64, 2.5f64.to_bits());
         assert_eq!(guest_return_to_host(&cpu, &fp, F64).fp, 2.5f64.to_bits());
+        // AAPCS64 f32 return: high 32 bits of v0 are garbage.
+        fp.v[0] = 0xDEAD_BEEF_0000_0000u128 | (1.5f32.to_bits() as u64) as u128;
+        assert_eq!(guest_return_to_host(&cpu, &fp, F32).fp, 1.5f32.to_bits() as u64);
         cpu.x[0] = 0x1234;
         assert_eq!(guest_return_to_host(&cpu, &fp, Ptr).int, 0x1234);
     }
