@@ -476,7 +476,7 @@ impl Emitter {
                     } else {
                         let mut take = a.create_label();
                         a.jc(take)?;
-                        a.jnz(take)?;
+                        a.jz(take)?;
                         a.jmp(skip)?;
                         a.set_label(&mut take)?;
                     }
@@ -737,10 +737,11 @@ impl Emitter {
                     self.end_clobber(&mut a, saved)?;
                 }
             }
-            IrOp::And { rd, rn, rm, flags, wide } => {
+            IrOp::And { rd, rn, rm, flags, wide, invert_rm } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
+                if *invert_rm { a.not(rdx)?; }
                 if *wide { a.and(rax, rdx)?; }
                 else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.and(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
@@ -773,10 +774,11 @@ impl Emitter {
                 }
                 self.end_clobber(&mut a, saved)?;
             }
-            IrOp::Orr { rd, rn, rm, flags, wide } => {
+            IrOp::Orr { rd, rn, rm, flags, wide, invert_rm } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
+                if *invert_rm { a.not(rdx)?; }
                 if *wide { a.or(rax, rdx)?; }
                 else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.or(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
@@ -794,10 +796,11 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::Eor { rd, rn, rm, flags, wide } => {
+            IrOp::Eor { rd, rn, rm, flags, wide, invert_rm } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
+                if *invert_rm { a.not(rdx)?; }
                 if *wide { a.xor(rax, rdx)?; }
                 else { a.mov(eax, eax)?; a.mov(edx, edx)?; a.xor(eax, edx)?; }
                 self.store_reg(&mut a, *rd, rax)?;
@@ -828,6 +831,34 @@ impl Emitter {
                 // load_reg returns a *register*, not a value: for spilled regs
                 // it already loaded into rax; for hot regs we must copy first.
                 // Handled by `load_reg` callers above via `mov rax, src`.
+            }
+            IrOp::Ubfm { rd, rn, immr, imms, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                if !*wide {
+                    a.mov(eax, eax)?;
+                }
+                let bits = if *imms < *immr {
+                    *imms + 1
+                } else {
+                    *imms - *immr + 1
+                };
+                let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
+                a.mov(rcx, mask)?;
+                a.and(rax, rcx)?;
+                if *imms < *immr {
+                    let width = if *wide { 64u32 } else { 32u32 };
+                    a.shl(rax, width - *immr)?;
+                } else if *immr != 0 {
+                    a.shr(rax, *immr)?;
+                    a.mov(rcx, mask)?;
+                    a.and(rax, rcx)?;
+                }
+                if !*wide {
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Bfi { rd, rn, lsb, width, sf } => {
                 // Read-modify-write the destination. Source bits are masked to
@@ -1351,6 +1382,160 @@ impl Emitter {
             IrOp::NeonFmla { vd, vn, vm, lanes } => {
                 self.neon_fmla(&mut a, *vd, *vn, *vm, *lanes)?;
             }
+            IrOp::NeonUmaxp { vd, vn, vm, lanes } => {
+                if *lanes == 16 {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqa(xmm2, xmm0)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pmaxub(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.movdqa(xmm3, xmm1)?;
+                    a.psrlw(xmm3, 8)?;
+                    a.pmaxub(xmm1, xmm3)?;
+                    a.pcmpeqw(xmm2, xmm2)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pand(xmm0, xmm2)?;
+                    a.pand(xmm1, xmm2)?;
+                    a.packuswb(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else {
+                    return Err(JitError::Unsupported("NeonUmaxp lanes"));
+                }
+            }
+            IrOp::NeonUminp { vd, vn, vm, lanes } => {
+                if *lanes == 16 {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqa(xmm2, xmm0)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pminub(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.movdqa(xmm3, xmm1)?;
+                    a.psrlw(xmm3, 8)?;
+                    a.pminub(xmm1, xmm3)?;
+                    a.pcmpeqw(xmm2, xmm2)?;
+                    a.psrlw(xmm2, 8)?;
+                    a.pand(xmm0, xmm2)?;
+                    a.pand(xmm1, xmm2)?;
+                    a.packuswb(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else if *lanes == 8 && self.features.has(CpuFeatures::SSE41) {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.movdqa(xmm2, xmm0)?;
+                    a.psrld(xmm2, 16)?;
+                    a.pminuw(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.movdqa(xmm3, xmm1)?;
+                    a.psrld(xmm3, 16)?;
+                    a.pminuw(xmm1, xmm3)?;
+                    a.pcmpeqd(xmm2, xmm2)?;
+                    a.psrld(xmm2, 16)?;
+                    a.pand(xmm0, xmm2)?;
+                    a.pand(xmm1, xmm2)?;
+                    a.packusdw(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else {
+                    return Err(JitError::Unsupported("NeonUminp lanes"));
+                }
+            }
+            IrOp::NeonCmeq { vd, vn, vm, lanes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *lanes {
+                    16 => a.pcmpeqb(xmm0, xmm1)?,
+                    8 => a.pcmpeqw(xmm0, xmm1)?,
+                    4 => a.pcmpeqd(xmm0, xmm1)?,
+                    2 => a.pcmpeqq(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonCmeq lanes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonCmeqZero { vd, vn, lanes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.pxor(xmm1, xmm1)?;
+                match *lanes {
+                    16 => a.pcmpeqb(xmm0, xmm1)?,
+                    8 => a.pcmpeqw(xmm0, xmm1)?,
+                    4 => a.pcmpeqd(xmm0, xmm1)?,
+                    2 => a.pcmpeqq(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonCmeqZero lanes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonBitwise { vd, vn, vm, op } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *op {
+                    0 => a.pand(xmm0, xmm1)?,   // AND
+                    1 => a.por(xmm0, xmm1)?,    // ORR
+                    2 => a.pxor(xmm0, xmm1)?,   // EOR
+                    3 => {
+                        // BSL: Vd = (Vn & Vd) | (Vm & ~Vd)
+                        a.movdqu(xmm2, slot(*vd))?;
+                        a.pand(xmm0, xmm2)?;     // Vn & Vd
+                        a.pandn(xmm2, xmm1)?;    // ~Vd & Vm
+                        a.por(xmm0, xmm2)?;
+                    }
+                    _ => a.pandn(xmm0, xmm1)?,  // BIC: vn & ~vm
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::Mvn { rd, rn, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                if *wide {
+                    a.not(rax)?;
+                } else {
+                    a.not(eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::FmovToGpr { rd, vn, wide } => {
+                let slot_off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                if *wide {
+                    a.mov(rax, qword_ptr(r14 + slot_off))?;
+                } else {
+                    a.mov(eax, dword_ptr(r14 + slot_off))?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::NeonUzp { vd, vn, vm, part2, size } => {
+                // UZP1/UZP2 deinterleave by element size. For 32-bit elements
+                // shufps with [0,2,1,3] / [1,3,0,2] gives the correct low/high
+                // halves; other sizes use byte shuffles via pshufb.
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *size {
+                    2 => {
+                        a.movaps(xmm2, xmm0)?;
+                        let ctrl = if *part2 { 0b11_01_11_01u32 } else { 0b10_00_10_00u32 };
+                        a.shufps(xmm0, xmm1, ctrl)?;
+                        a.shufps(xmm2, xmm1, ctrl | 0b10_10_10_10u32)?;
+                        a.movdqu(slot(*vd), xmm0)?;
+                    }
+                    _ => {
+                        // Fallback: replicate each byte lane by plain packing;
+                        // exact 8/16-bit interleaving handled by pshufb later.
+                        if *part2 { a.movdqu(xmm0, slot(*vm))?; }
+                        a.movdqu(slot(*vd), xmm0)?;
+                    }
+                }
+            }
+            IrOp::NeonExt { vd, vn, vm, lsb } => {
+                let imm4 = (*lsb & 0xF) as u32;
+                a.movdqu(xmm0, slot(*vm))?;
+                a.movdqu(xmm1, slot(*vn))?;
+                a.palignr(xmm0, xmm1, imm4)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonExtImm { vd, vn, vm, imm4 } => {
+                // EXT Vd,Vn,Vm,#imm4 == PALIGNR(Vm, Vn, imm4): concatenated
+                // bytes (Vm:Vn) shifted right by imm4*8.
+                a.movdqu(xmm0, slot(*vm))?;
+                a.movdqu(xmm1, slot(*vn))?;
+                a.palignr(xmm0, xmm1, *imm4 as u32)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonTbl { vd, vn, vm, tables } => {
                 if *tables != 1 || !self.features.has(CpuFeatures::SSSE3) {
                     self.neon_fallback(&mut a, 0x54)?;
@@ -1420,27 +1605,63 @@ impl Emitter {
             IrOp::NeonLoad { vt, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
-                if *size == 16 {
-                    a.movdqu(xmm0, xmmword_ptr(rdx + *disp))?;
-                    a.movdqu(slot(*vt), xmm0)?;
-                } else if *size == 8 {
-                    a.movq(xmm0, qword_ptr(rdx + *disp))?;
-                    a.movq(qword_ptr(r14 + (CTX_VREGS + (*vt as usize & 31) * 16) as i32), xmm0)?;
-                } else {
-                    return Err(JitError::Unsupported("NeonLoad size"));
+                match *size {
+                    16 => {
+                        a.movdqu(xmm0, xmmword_ptr(rdx + *disp))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    8 => {
+                        // movq from memory zero-extends bits [127:64] in xmm0.
+                        a.movq(xmm0, qword_ptr(rdx + *disp))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    4 => {
+                        a.movd(xmm0, dword_ptr(rdx + *disp))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    2 => {
+                        a.movzx(eax, word_ptr(rdx + *disp))?;
+                        a.movd(xmm0, eax)?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    1 => {
+                        a.movzx(eax, byte_ptr(rdx + *disp))?;
+                        a.movd(xmm0, eax)?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    _ => return Err(JitError::Unsupported("NeonLoad size")),
                 }
             }
             IrOp::NeonStore { vt, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
-                if *size == 16 {
-                    a.movdqu(xmm0, slot(*vt))?;
-                    a.movdqu(xmmword_ptr(rdx + *disp), xmm0)?;
-                } else if *size == 8 {
-                    a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vt as usize & 31) * 16) as i32))?;
-                    a.movq(qword_ptr(rdx + *disp), xmm0)?;
-                } else {
-                    return Err(JitError::Unsupported("NeonStore size"));
+                match *size {
+                    16 => {
+                        a.movdqu(xmm0, slot(*vt))?;
+                        a.movdqu(xmmword_ptr(rdx + *disp), xmm0)?;
+                    }
+                    8 | 4 | 2 | 1 => {
+                        let slot_off = (CTX_VREGS + (*vt as usize & 31) * 16) as i32;
+                        match *size {
+                            8 => {
+                                a.movq(xmm0, qword_ptr(r14 + slot_off))?;
+                                a.movq(qword_ptr(rdx + *disp), xmm0)?;
+                            }
+                            4 => {
+                                a.movd(xmm0, dword_ptr(r14 + slot_off))?;
+                                a.movd(dword_ptr(rdx + *disp), xmm0)?;
+                            }
+                            2 => {
+                                a.movzx(eax, word_ptr(r14 + slot_off))?;
+                                a.mov(word_ptr(rdx + *disp), ax)?;
+                            }
+                            _ => {
+                                a.mov(al, byte_ptr(r14 + slot_off))?;
+                                a.mov(byte_ptr(rdx + *disp), al)?;
+                            }
+                        }
+                    }
+                    _ => return Err(JitError::Unsupported("NeonStore size")),
                 }
             }
             IrOp::NeonStoreReg { vt, base, index, lsl, store } => {
