@@ -10,8 +10,8 @@
 #![allow(dead_code)]
 
 use crate::layout::{
-    host_epoll_to_guest, guest_epoll_to_host, CloneArgs, GuestEpollEvent, GuestSigAction,
-    GuestStat, HostEpollEvent,
+    host_epoll_to_guest, guest_epoll_to_host, CloneArgs, GuestEpollEvent, GuestKernelSigAction,
+    GuestSigAction, GuestStat, HostEpollEvent,
 };
 use crate::{exec, kvm, memory, raw, signal};
 use crate::state::{self, GuestArch};
@@ -20,18 +20,26 @@ use armrun_ir::CpuState;
 use core::ffi::CStr;
 use rustix::fd::{BorrowedFd, IntoRawFd};
 
-// Guest AArch64 syscall numbers not present in armrun-ir.
+// Guest AArch64 syscall numbers not present in armrun-ir (asm-generic/unistd.h).
 pub const GUEST_EPOLL_CREATE1: u64 = 20;
 pub const GUEST_EPOLL_CTL: u64 = 21;
 pub const GUEST_EPOLL_PWAIT: u64 = 22;
-// Some guests built against x86-style tables emit these numbers instead.
+/// AArch64 `fstat` is `__NR3264_fstat` (80). `armrun_ir::syscalls::FSTAT`
+/// (62) is `__NR_lseek` on AArch64 and must never be treated as fstat.
+pub const GUEST_FSTAT_AARCH64: u64 = 80;
+
+// Legacy x86-64 numbers. These are NOT valid for an AArch64 guest: in
+// asm-generic/unistd.h 232 is mincore, 233 is madvise and 291 is statx.
+// Kept only for source compatibility; map_syscall deliberately ignores them.
 pub const GUEST_EPOLL_WAIT_ALT: u64 = 232;
 pub const GUEST_EPOLL_CTL_ALT: u64 = 233;
 pub const GUEST_EPOLL_CREATE1_ALT: u64 = 291;
-// True AArch64 numbers for the two constants that armrun-ir borrowed from
-// x86-64 (see the report at the end of the task): accept both spellings.
-pub const GUEST_CLOCK_GETTIME_AARCH64: u64 = 113;
-pub const GUEST_GETTID_AARCH64: u64 = 178;
+
+// armrun-ir already uses the correct AArch64 numbers for these two. The
+// aliases stay in the public API but are defined in terms of the IR constants
+// so they cannot drift (and no longer produce unreachable patterns).
+pub const GUEST_CLOCK_GETTIME_AARCH64: u64 = g::CLOCK_GETTIME;
+pub const GUEST_GETTID_AARCH64: u64 = g::GETTID;
 
 pub const ENOSYS: i32 = 38;
 pub const EFAULT: i32 = 14;
@@ -56,11 +64,12 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::WRITE => Forward { host_nr: raw::SYS_WRITE, name: "write" },
         g::OPENAT => Translate { name: "openat" },
         g::CLOSE => Translate { name: "close" },
-        g::FSTAT => Translate { name: "fstat" },
+        GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
+        // 62 is AArch64 lseek; g::FSTAT is wrong. Leave it unmapped -> -ENOSYS.
         48 => Translate { name: "faccessat" },
-        GUEST_EPOLL_CREATE1 | GUEST_EPOLL_CREATE1_ALT => Translate { name: "epoll_create1" },
-        GUEST_EPOLL_CTL | GUEST_EPOLL_CTL_ALT => Translate { name: "epoll_ctl" },
-        GUEST_EPOLL_PWAIT | GUEST_EPOLL_WAIT_ALT => Translate { name: "epoll_wait/pwait" },
+        GUEST_EPOLL_CREATE1 => Translate { name: "epoll_create1" },
+        GUEST_EPOLL_CTL => Translate { name: "epoll_ctl" },
+        GUEST_EPOLL_PWAIT => Translate { name: "epoll_wait/pwait" },
         g::IOCTL => Translate { name: "ioctl" },
         g::MMAP => Forward { host_nr: raw::SYS_MMAP, name: "mmap" },
         g::MPROTECT => Forward { host_nr: raw::SYS_MPROTECT, name: "mprotect" },
@@ -77,13 +86,13 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::EXIT => Forward { host_nr: raw::SYS_EXIT, name: "exit" },
         g::EXIT_GROUP => Forward { host_nr: raw::SYS_EXIT_GROUP, name: "exit_group" },
         g::GETPID => Forward { host_nr: raw::SYS_GETPID, name: "getpid" },
-        g::GETTID | GUEST_GETTID_AARCH64 => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
-        g::CLOCK_GETTIME | GUEST_CLOCK_GETTIME_AARCH64 => {
-            Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" }
-        }
+        g::GETTID => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
+        g::CLOCK_GETTIME => Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" },
         g::GETRANDOM => Forward { host_nr: raw::SYS_GETRANDOM, name: "getrandom" },
         g::SET_TID_ADDRESS => Forward { host_nr: raw::SYS_SET_TID_ADDRESS, name: "set_tid_address" },
-        g::ARCH_PRCTL => Translate { name: "arch_prctl" },
+        // AArch64 has no arch_prctl syscall: 122 is sched_setaffinity. Never
+        // forward it to the x86-only host arch_prctl (158).
+        g::ARCH_PRCTL => Unsupported { name: "arch_prctl (x86-only; 122 = sched_setaffinity)" },
         g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
         _ => return None,
     })
@@ -139,7 +148,6 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "clone3" => handle_clone3(a),
             "execve" => exec::handle_exec(c as *mut CpuState, false),
             "execveat" => exec::handle_exec(c as *mut CpuState, true),
-            "arch_prctl" => handle_arch_prctl(a),
             _ => {
                 log_unsupported_name(nr, name);
                 -(ENOSYS as i64)
@@ -157,7 +165,14 @@ unsafe fn handle_rw(fd: u64, buf: u64, len: u64, is_read: bool) -> i64 {
     if buf == 0 && len != 0 {
         return -(EFAULT as i64);
     }
-    let slice = core::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
+    // A zero-length read/write may legally pass a null guest pointer; a
+    // Rust slice still requires a non-null, aligned pointer even when empty.
+    let ptr = if buf == 0 {
+        core::ptr::NonNull::<u8>::dangling().as_ptr()
+    } else {
+        buf as *mut u8
+    };
+    let slice = core::slice::from_raw_parts_mut(ptr, len as usize);
     let result = if is_read {
         rustix::io::read(fd, slice)
     } else {
@@ -261,37 +276,56 @@ unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
     if signum <= 0 || signum >= 65 {
         return -(EINVAL as i64);
     }
-    let mut guest = core::mem::zeroed::<GuestSigAction>();
+    // glibc converts its 152-byte struct sigaction to the AArch64 *kernel*
+    // layout before `svc #0`: handler @0, flags @8, restorer @16, 8-byte mask
+    // @24. Reading the glibc layout here would take garbage from the guest
+    // stack and write 152 bytes over a 32-byte out-parameter.
+    let mut kernel_act = core::mem::zeroed::<GuestKernelSigAction>();
     if a[1] != 0
         && memory::read_guest(
             a[1],
-            &mut guest as *mut GuestSigAction as *mut u8,
-            core::mem::size_of::<GuestSigAction>(),
+            &mut kernel_act as *mut GuestKernelSigAction as *mut u8,
+            core::mem::size_of::<GuestKernelSigAction>(),
         ) != 0
     {
         return -(EFAULT as i64);
     }
+    let mut guest = core::mem::zeroed::<GuestSigAction>();
+    guest.sa_handler = kernel_act.sa_handler;
+    guest.sa_mask[0] = kernel_act.sa_mask;
+    guest.sa_flags = kernel_act.sa_flags as u32;
+    guest.sa_restorer = kernel_act.sa_restorer;
     let host = signal::translate_guest_sigaction(&guest);
     let mut old = core::mem::zeroed::<crate::layout::KernelSigAction>();
+    // A query-only call (act == NULL) must not replace the installed host
+    // action; only oldact is written in that case.
     let ret = raw::rt_sigaction(
         signum,
-        &host,
+        if a[1] != 0 { &host as *const _ } else { core::ptr::null() },
         if a[2] != 0 { &mut old } else { core::ptr::null_mut() },
     );
     if raw::errno_raw(ret) != 0 {
         return -((raw::errno_raw(ret)) as i64);
     }
-    state::set_guest_handler(
-        signum as usize,
-        guest.sa_handler,
-        guest.sa_flags as u64,
-    );
+    if a[1] != 0 {
+        state::set_guest_handler(
+            signum as usize,
+            kernel_act.sa_handler,
+            kernel_act.sa_flags,
+        );
+    }
     if a[2] != 0 {
         let old_guest = signal::translate_host_sigaction(&old);
+        let old_kernel = GuestKernelSigAction {
+            sa_handler: old_guest.sa_handler,
+            sa_flags: old_guest.sa_flags as u64,
+            sa_restorer: old_guest.sa_restorer,
+            sa_mask: old_guest.sa_mask[0],
+        };
         if memory::write_guest(
             a[2],
-            &old_guest as *const GuestSigAction as *const u8,
-            core::mem::size_of::<GuestSigAction>(),
+            &old_kernel as *const GuestKernelSigAction as *const u8,
+            core::mem::size_of::<GuestKernelSigAction>(),
         ) != 0
         {
             return -(EFAULT as i64);
@@ -333,22 +367,31 @@ unsafe fn handle_rt_sigprocmask(a: &[u64; 6]) -> i64 {
 // ---------------------------------------------------------------------------
 
 unsafe fn handle_epoll_ctl(a: &[u64; 6]) -> i64 {
+    const EPOLL_CTL_DEL: u64 = 2;
     let mut guest = core::mem::zeroed::<GuestEpollEvent>();
-    if memory::read_guest(
-        a[3],
-        &mut guest as *mut GuestEpollEvent as *mut u8,
-        core::mem::size_of::<GuestEpollEvent>(),
-    ) != 0
-    {
-        return -(EFAULT as i64);
-    }
-    let host = guest_epoll_to_host(guest);
+    let mut host = HostEpollEvent::default();
+    let event_ptr = if a[1] == EPOLL_CTL_DEL {
+        // The kernel ignores the event argument for DEL and glibc passes NULL.
+        core::ptr::null::<HostEpollEvent>()
+    } else {
+        if a[3] == 0
+            || memory::read_guest(
+                a[3],
+                &mut guest as *mut GuestEpollEvent as *mut u8,
+                core::mem::size_of::<GuestEpollEvent>(),
+            ) != 0
+        {
+            return -(EFAULT as i64);
+        }
+        host = guest_epoll_to_host(guest);
+        &host as *const HostEpollEvent
+    };
     raw::syscall5(
         raw::SYS_EPOLL_CTL,
         a[0],
         a[1],
         a[2],
-        &host as *const HostEpollEvent as u64,
+        event_ptr as u64,
         0,
     )
 }
@@ -359,13 +402,26 @@ unsafe fn handle_epoll_wait(a: &[u64; 6]) -> i64 {
         return -(EINVAL as i64);
     }
     let mut host_buf = vec![HostEpollEvent::default(); maxevents];
-    let ret = raw::syscall5(
+    // AArch64 glibc implements epoll_wait() via epoll_pwait(..., NULL). Honour
+    // x[4] for real epoll_pwait calls: guest sigset_t is 128 bytes, but signal
+    // numbers 1..=64 live in the first 8 bytes understood by the host kernel.
+    let mut mask = 0u64;
+    let (sigmask_ptr, sigsetsize) = if a[4] != 0 {
+        if memory::read_guest(a[4], &mut mask as *mut u64 as *mut u8, 8) != 0 {
+            return -(EFAULT as i64);
+        }
+        (&mask as *const u64 as u64, 8u64)
+    } else {
+        (0, 0)
+    };
+    let ret = raw::syscall6(
         raw::SYS_EPOLL_PWAIT,
         a[0],
         host_buf.as_mut_ptr() as u64,
         a[2],
         a[3],
-        0, // guest `epoll_wait` has no sigmask; guest `epoll_pwait` uses x[4]
+        sigmask_ptr,
+        sigsetsize,
     );
     let n = match raw::errno_raw(ret) {
         0 => ret as usize,
@@ -426,27 +482,23 @@ unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
 }
 
 unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
-    let mut args = core::mem::zeroed::<CloneArgs>();
-    if memory::read_guest(
-        a[0],
-        &mut args as *mut CloneArgs as *mut u8,
-        core::mem::size_of::<CloneArgs>(),
-    ) != 0
-    {
-        return -(EFAULT as i64);
-    }
-    if a[1] != core::mem::size_of::<CloneArgs>() as u64 {
+    // The host kernel must never see a guest virtual address here: copy the
+    // struct into host memory and pass that pointer. The kernel also accepts
+    // sizes smaller than sizeof(CloneArgs), zero-filling the rest.
+    let size = a[1] as usize;
+    if size == 0 || size > core::mem::size_of::<CloneArgs>() {
         return -(EINVAL as i64);
     }
-    raw::syscall3(raw::SYS_CLONE3, a[0], a[1], a[2])
-}
-
-unsafe fn handle_arch_prctl(a: &[u64; 6]) -> i64 {
-    if a[0] == raw::ARCH_SET_GS {
-        // The JIT keeps CpuState in GS; set it through the raw syscall.
-        return raw::arch_prctl(raw::ARCH_SET_GS, a[1]);
+    let mut args = core::mem::zeroed::<CloneArgs>();
+    if memory::read_guest(a[0], &mut args as *mut CloneArgs as *mut u8, size) != 0 {
+        return -(EFAULT as i64);
     }
-    raw::arch_prctl(a[0], a[1])
+    raw::syscall3(
+        raw::SYS_CLONE3,
+        &args as *const CloneArgs as u64,
+        size as u64,
+        a[2],
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -482,7 +534,8 @@ mod tests {
             (g::WRITE, Some(SyscallAction::Forward { host_nr: 1, name: "write" })),
             (g::OPENAT, Some(SyscallAction::Translate { name: "openat" })),
             (g::CLOSE, Some(SyscallAction::Translate { name: "close" })),
-            (g::FSTAT, Some(SyscallAction::Translate { name: "fstat" })),
+            (g::FSTAT, None), // 62 is lseek on AArch64, not fstat
+            (GUEST_FSTAT_AARCH64, Some(SyscallAction::Translate { name: "fstat" })),
             (g::MMAP, Some(SyscallAction::Forward { host_nr: 9, name: "mmap" })),
             (g::CLONE3, Some(SyscallAction::Translate { name: "clone3" })),
             (g::EXECVE, Some(SyscallAction::Translate { name: "execve" })),
@@ -506,5 +559,22 @@ mod tests {
     fn epoll_guest_numbers() {
         assert_eq!(map_syscall(GUEST_EPOLL_CTL), Some(SyscallAction::Translate { name: "epoll_ctl" }));
         assert_eq!(map_syscall(GUEST_EPOLL_PWAIT), Some(SyscallAction::Translate { name: "epoll_wait/pwait" }));
+        // x86-64 numbers collide with aarch64 mincore/madvise/statx.
+        assert_eq!(map_syscall(GUEST_EPOLL_WAIT_ALT), None);
+        assert_eq!(map_syscall(GUEST_EPOLL_CTL_ALT), None);
+        assert_eq!(map_syscall(GUEST_EPOLL_CREATE1_ALT), None);
+    }
+
+    #[test]
+    fn aliases_match_ir_constants() {
+        assert_eq!(GUEST_GETTID_AARCH64, g::GETTID);
+        assert_eq!(GUEST_CLOCK_GETTIME_AARCH64, g::CLOCK_GETTIME);
+        assert_eq!(map_syscall(g::GETTID), Some(SyscallAction::Forward { host_nr: raw::SYS_GETTID, name: "gettid" }));
+        assert_eq!(map_syscall(g::CLOCK_GETTIME), Some(SyscallAction::Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" }));
+    }
+
+    #[test]
+    fn arch_prctl_is_not_an_aarch64_syscall() {
+        assert!(matches!(map_syscall(g::ARCH_PRCTL), Some(SyscallAction::Unsupported { .. })));
     }
 }
