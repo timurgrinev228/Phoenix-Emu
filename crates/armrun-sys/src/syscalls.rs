@@ -1,0 +1,510 @@
+//! AArch64 → x86-64 syscall dispatcher.
+//!
+//! # Error convention
+//! AArch64 Linux reports syscall failures as a **negative errno in X0** (e.g.
+//! `-ENOSYS == -38`). It does *not* use the carry flag — that convention only
+//! exists in a few non-Linux ABI variants. Consequently `CpuState.nzcv` is
+//! never used as an error channel: this dispatcher writes the result into
+//! `ctx.x[0]` and leaves NZCV untouched.
+
+#![allow(dead_code)]
+
+use crate::layout::{
+    host_epoll_to_guest, guest_epoll_to_host, CloneArgs, GuestEpollEvent, GuestSigAction,
+    GuestStat, HostEpollEvent,
+};
+use crate::{exec, kvm, memory, raw, signal};
+use crate::state::{self, GuestArch};
+use armrun_ir::syscalls as g;
+use armrun_ir::CpuState;
+use core::ffi::CStr;
+use rustix::fd::{BorrowedFd, IntoRawFd};
+
+// Guest AArch64 syscall numbers not present in armrun-ir.
+pub const GUEST_EPOLL_CREATE1: u64 = 20;
+pub const GUEST_EPOLL_CTL: u64 = 21;
+pub const GUEST_EPOLL_PWAIT: u64 = 22;
+// Some guests built against x86-style tables emit these numbers instead.
+pub const GUEST_EPOLL_WAIT_ALT: u64 = 232;
+pub const GUEST_EPOLL_CTL_ALT: u64 = 233;
+pub const GUEST_EPOLL_CREATE1_ALT: u64 = 291;
+// True AArch64 numbers for the two constants that armrun-ir borrowed from
+// x86-64 (see the report at the end of the task): accept both spellings.
+pub const GUEST_CLOCK_GETTIME_AARCH64: u64 = 113;
+pub const GUEST_GETTID_AARCH64: u64 = 178;
+
+pub const ENOSYS: i32 = 38;
+pub const EFAULT: i32 = 14;
+pub const EINVAL: i32 = 22;
+
+/// What the dispatcher does with a guest syscall number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyscallAction {
+    /// Forward to the host syscall with the same register argument order.
+    Forward { host_nr: u64, name: &'static str },
+    /// Needs struct/argument translation or special handling.
+    Translate { name: &'static str },
+    /// Deliberately not implemented; returns -ENOSYS and logs.
+    Unsupported { name: &'static str },
+}
+
+/// The syscall-number mapping table (AArch64 guest number → host action).
+pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
+    use SyscallAction::*;
+    Some(match nr {
+        g::READ => Forward { host_nr: raw::SYS_READ, name: "read" },
+        g::WRITE => Forward { host_nr: raw::SYS_WRITE, name: "write" },
+        g::OPENAT => Translate { name: "openat" },
+        g::CLOSE => Translate { name: "close" },
+        g::FSTAT => Translate { name: "fstat" },
+        48 => Translate { name: "faccessat" },
+        GUEST_EPOLL_CREATE1 | GUEST_EPOLL_CREATE1_ALT => Translate { name: "epoll_create1" },
+        GUEST_EPOLL_CTL | GUEST_EPOLL_CTL_ALT => Translate { name: "epoll_ctl" },
+        GUEST_EPOLL_PWAIT | GUEST_EPOLL_WAIT_ALT => Translate { name: "epoll_wait/pwait" },
+        g::IOCTL => Translate { name: "ioctl" },
+        g::MMAP => Forward { host_nr: raw::SYS_MMAP, name: "mmap" },
+        g::MPROTECT => Forward { host_nr: raw::SYS_MPROTECT, name: "mprotect" },
+        g::MUNMAP => Forward { host_nr: raw::SYS_MUNMAP, name: "munmap" },
+        g::BRK => Forward { host_nr: raw::SYS_BRK, name: "brk" },
+        g::RT_SIGACTION => Translate { name: "rt_sigaction" },
+        g::RT_SIGPROCMASK => Translate { name: "rt_sigprocmask" },
+        g::RT_SIGRETURN => Translate { name: "rt_sigreturn" },
+        g::FUTEX => Translate { name: "futex" },
+        g::CLONE => Translate { name: "clone" },
+        g::CLONE3 => Translate { name: "clone3" },
+        g::EXECVE => Translate { name: "execve" },
+        g::EXECVEAT => Translate { name: "execveat" },
+        g::EXIT => Forward { host_nr: raw::SYS_EXIT, name: "exit" },
+        g::EXIT_GROUP => Forward { host_nr: raw::SYS_EXIT_GROUP, name: "exit_group" },
+        g::GETPID => Forward { host_nr: raw::SYS_GETPID, name: "getpid" },
+        g::GETTID | GUEST_GETTID_AARCH64 => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
+        g::CLOCK_GETTIME | GUEST_CLOCK_GETTIME_AARCH64 => {
+            Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" }
+        }
+        g::GETRANDOM => Forward { host_nr: raw::SYS_GETRANDOM, name: "getrandom" },
+        g::SET_TID_ADDRESS => Forward { host_nr: raw::SYS_SET_TID_ADDRESS, name: "set_tid_address" },
+        g::ARCH_PRCTL => Translate { name: "arch_prctl" },
+        g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
+        _ => return None,
+    })
+}
+
+/// Central dispatcher. Called by the JIT for every guest `svc #0`.
+///
+/// # Safety
+/// `ctx` must point to a live, correctly aligned `CpuState`.
+pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
+    let c = &mut *ctx;
+    let a = [
+        c.x[0], c.x[1], c.x[2], c.x[3], c.x[4], c.x[5],
+    ];
+    let ret = dispatch_inner(c, nr, &a);
+    // AArch64 Linux: errors are negative errno values in X0. NZCV is
+    // untouched; the carry flag is not part of the error convention.
+    c.x[0] = ret as u64;
+    ret
+}
+
+unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
+    let action = match map_syscall(nr) {
+        Some(a) => a,
+        None => {
+            log_unsupported(nr);
+            return -(ENOSYS as i64);
+        }
+    };
+    match action {
+        SyscallAction::Unsupported { name } => {
+            log_unsupported_name(nr, name);
+            return -(ENOSYS as i64);
+        }
+        SyscallAction::Forward { host_nr, .. } => raw::syscall6(
+            host_nr, a[0], a[1], a[2], a[3], a[4], a[5],
+        ),
+        SyscallAction::Translate { name } => match name {
+            "read" => handle_rw(a[0], a[1], a[2], true),
+            "write" => handle_rw(a[0], a[1], a[2], false),
+            "openat" => handle_openat(a),
+            "close" => unsafe_close(a[0] as i32),
+            "fstat" => handle_fstat(a[0] as i32, a[1]),
+            "ioctl" => handle_ioctl(a),
+            "epoll_create1" => raw::syscall1(raw::SYS_EPOLL_CREATE1, a[0]),
+            "epoll_ctl" => handle_epoll_ctl(a),
+            "epoll_wait/pwait" => handle_epoll_wait(a),
+            "rt_sigaction" => handle_rt_sigaction(a),
+            "rt_sigprocmask" => handle_rt_sigprocmask(a),
+            "rt_sigreturn" => signal::handle_rt_sigreturn(c as *mut CpuState),
+            "futex" => handle_futex(a),
+            "clone" => handle_clone(a),
+            "clone3" => handle_clone3(a),
+            "execve" => exec::handle_exec(c as *mut CpuState, false),
+            "execveat" => exec::handle_exec(c as *mut CpuState, true),
+            "arch_prctl" => handle_arch_prctl(a),
+            _ => {
+                log_unsupported_name(nr, name);
+                -(ENOSYS as i64)
+            }
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// I/O (rustix wrappers)
+// ---------------------------------------------------------------------------
+
+unsafe fn handle_rw(fd: u64, buf: u64, len: u64, is_read: bool) -> i64 {
+    let fd = BorrowedFd::borrow_raw(fd as i32);
+    if buf == 0 && len != 0 {
+        return -(EFAULT as i64);
+    }
+    let slice = core::slice::from_raw_parts_mut(buf as *mut u8, len as usize);
+    let result = if is_read {
+        rustix::io::read(fd, slice)
+    } else {
+        rustix::io::write(fd, slice)
+    };
+    match result {
+        Ok(n) => n as i64,
+        Err(e) => -(e.raw_os_error() as i64),
+    }
+}
+
+unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let cstr = match CStr::from_bytes_until_nul(&path) {
+        Ok(s) => s,
+        Err(_) => return -(EINVAL as i64),
+    };
+    let dirfd = if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
+        rustix::fs::CWD
+    } else {
+        // SAFETY: the guest supplied an fd; validity is the guest's concern.
+        let fd = BorrowedFd::borrow_raw(a[0] as i32);
+        // BorrowedFd has the lifetime of this call only; openat uses it now.
+        return match rustix::fs::openat(
+            fd,
+            cstr,
+            rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+            rustix::fs::Mode::from_bits_retain(a[3] as u32),
+        ) {
+            Ok(owned) => owned.into_raw_fd() as i64,
+            Err(e) => -(e.raw_os_error() as i64),
+        };
+    };
+    match rustix::fs::openat(
+        dirfd,
+        cstr,
+        rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+        rustix::fs::Mode::from_bits_retain(a[3] as u32),
+    ) {
+        Ok(owned) => owned.into_raw_fd() as i64,
+        Err(e) => -(e.raw_os_error() as i64),
+    }
+}
+
+unsafe fn unsafe_close(fd: i32) -> i64 {
+    rustix::io::close(fd);
+    0
+}
+
+/// Translate a host x86-64 `struct stat` into the guest AArch64 layout.
+fn host_stat_to_guest(h: &rustix::fs::Stat) -> GuestStat {
+    GuestStat {
+        st_dev: h.st_dev,
+        st_ino: h.st_ino,
+        st_mode: h.st_mode,
+        st_nlink: h.st_nlink as u32,
+        st_uid: h.st_uid,
+        st_gid: h.st_gid,
+        st_rdev: h.st_rdev,
+        _pad1: 0,
+        st_size: h.st_size,
+        st_blksize: h.st_blksize as i32,
+        _pad2: 0,
+        st_blocks: h.st_blocks,
+        st_atime: h.st_atime,
+        st_atime_nsec: h.st_atime_nsec,
+        st_mtime: h.st_mtime,
+        st_mtime_nsec: h.st_mtime_nsec,
+        st_ctime: h.st_ctime,
+        st_ctime_nsec: h.st_ctime_nsec,
+        _unused4: 0,
+        _unused5: 0,
+    }
+}
+
+unsafe fn handle_fstat(fd: i32, out: u64) -> i64 {
+    let h = match rustix::fs::fstat(BorrowedFd::borrow_raw(fd)) {
+        Ok(s) => s,
+        Err(e) => return -(e.raw_os_error() as i64),
+    };
+    let g = host_stat_to_guest(&h);
+    if memory::write_guest(out, &g as *const GuestStat as *const u8, core::mem::size_of::<GuestStat>()) != 0 {
+        return -(EFAULT as i64);
+    }
+    0
+}
+
+unsafe fn handle_ioctl(a: &[u64; 6]) -> i64 {
+    kvm::forward_ioctl(a[0] as i32, a[1], a[2])
+}
+
+// ---------------------------------------------------------------------------
+// Signals
+// ---------------------------------------------------------------------------
+
+unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
+    let signum = a[0] as i32;
+    if signum <= 0 || signum >= 65 {
+        return -(EINVAL as i64);
+    }
+    let mut guest = core::mem::zeroed::<GuestSigAction>();
+    if a[1] != 0
+        && memory::read_guest(
+            a[1],
+            &mut guest as *mut GuestSigAction as *mut u8,
+            core::mem::size_of::<GuestSigAction>(),
+        ) != 0
+    {
+        return -(EFAULT as i64);
+    }
+    let host = signal::translate_guest_sigaction(&guest);
+    let mut old = core::mem::zeroed::<crate::layout::KernelSigAction>();
+    let ret = raw::rt_sigaction(
+        signum,
+        &host,
+        if a[2] != 0 { &mut old } else { core::ptr::null_mut() },
+    );
+    if raw::errno_raw(ret) != 0 {
+        return -((raw::errno_raw(ret)) as i64);
+    }
+    state::set_guest_handler(
+        signum as usize,
+        guest.sa_handler,
+        guest.sa_flags as u64,
+    );
+    if a[2] != 0 {
+        let old_guest = signal::translate_host_sigaction(&old);
+        if memory::write_guest(
+            a[2],
+            &old_guest as *const GuestSigAction as *const u8,
+            core::mem::size_of::<GuestSigAction>(),
+        ) != 0
+        {
+            return -(EFAULT as i64);
+        }
+    }
+    0
+}
+
+unsafe fn handle_rt_sigprocmask(a: &[u64; 6]) -> i64 {
+    // Guest sigset_t is 128 bytes; host kernel sigset_t is 8 bytes.
+    let mut host_set = 0u64;
+    if a[1] != 0 && memory::read_guest(a[1], &mut host_set as *mut u64 as *mut u8, 8) != 0 {
+        return -(EFAULT as i64);
+    }
+    let mut old_set = 0u64;
+    let ret = raw::syscall5(
+        raw::SYS_RT_SIGPROCMASK,
+        a[0],
+        &host_set as *const u64 as u64,
+        if a[2] != 0 { &mut old_set as *mut u64 as u64 } else { 0 },
+        8,
+        0,
+    );
+    if raw::errno_raw(ret) != 0 {
+        return -(raw::errno_raw(ret) as i64);
+    }
+    if a[2] != 0 {
+        let mut buf = [0u8; 128];
+        buf[..8].copy_from_slice(&old_set.to_ne_bytes());
+        if memory::write_guest(a[2], buf.as_ptr(), buf.len()) != 0 {
+            return -(EFAULT as i64);
+        }
+    }
+    0
+}
+
+// ---------------------------------------------------------------------------
+// epoll — guest AArch64 epoll_event (16 bytes) vs host (12 bytes)
+// ---------------------------------------------------------------------------
+
+unsafe fn handle_epoll_ctl(a: &[u64; 6]) -> i64 {
+    let mut guest = core::mem::zeroed::<GuestEpollEvent>();
+    if memory::read_guest(
+        a[3],
+        &mut guest as *mut GuestEpollEvent as *mut u8,
+        core::mem::size_of::<GuestEpollEvent>(),
+    ) != 0
+    {
+        return -(EFAULT as i64);
+    }
+    let host = guest_epoll_to_host(guest);
+    raw::syscall5(
+        raw::SYS_EPOLL_CTL,
+        a[0],
+        a[1],
+        a[2],
+        &host as *const HostEpollEvent as u64,
+        0,
+    )
+}
+
+unsafe fn handle_epoll_wait(a: &[u64; 6]) -> i64 {
+    let maxevents = a[2] as usize;
+    if maxevents == 0 || maxevents > 65_536 {
+        return -(EINVAL as i64);
+    }
+    let mut host_buf = vec![HostEpollEvent::default(); maxevents];
+    let ret = raw::syscall5(
+        raw::SYS_EPOLL_PWAIT,
+        a[0],
+        host_buf.as_mut_ptr() as u64,
+        a[2],
+        a[3],
+        0, // guest `epoll_wait` has no sigmask; guest `epoll_pwait` uses x[4]
+    );
+    let n = match raw::errno_raw(ret) {
+        0 => ret as usize,
+        e => return -(e as i64),
+    };
+    for i in 0..n {
+        let g = host_epoll_to_guest(host_buf[i]);
+        if memory::write_guest(
+            a[1] + (i as u64) * core::mem::size_of::<GuestEpollEvent>() as u64,
+            &g as *const GuestEpollEvent as *const u8,
+            core::mem::size_of::<GuestEpollEvent>(),
+        ) != 0
+        {
+            return -(EFAULT as i64);
+        }
+    }
+    ret
+}
+
+// ---------------------------------------------------------------------------
+// futex / clone / arch_prctl
+// ---------------------------------------------------------------------------
+
+/// Normalize a guest futex op. The command bits are identical on AArch64 and
+/// x86-64, but we mask off unknown bits and reject ops that do not exist on
+/// the host kernel rather than passing garbage through.
+pub const fn translate_futex_op(op: u32) -> Option<u32> {
+    const PRIVATE: u32 = 128;
+    const CLOCK_REALTIME: u32 = 256;
+    const CMD_MASK: u32 = 0x7f;
+    let flags = op & (PRIVATE | CLOCK_REALTIME);
+    let cmd = op & CMD_MASK;
+    match cmd {
+        0..=13 => Some(cmd | flags),
+        _ => None, // FUTEX_*2 and newer multi-wait ops are not forwarded
+    }
+}
+
+unsafe fn handle_futex(a: &[u64; 6]) -> i64 {
+    let Some(op) = translate_futex_op(a[1] as u32) else {
+        return -(ENOSYS as i64);
+    };
+    raw::syscall6(
+        raw::SYS_FUTEX,
+        a[0],
+        op as u64,
+        a[2],
+        a[3],
+        a[4],
+        a[5],
+    )
+}
+
+unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
+    // AArch64: (flags, stack, ptid, tls, ctid); x86-64: (ctid, tls) swapped.
+    let x = crate::layout::clone_args_x86([a[0], a[1], a[2], a[3], a[4]]);
+    raw::syscall5(raw::SYS_CLONE, x[0], x[1], x[2], x[3], x[4])
+}
+
+unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
+    let mut args = core::mem::zeroed::<CloneArgs>();
+    if memory::read_guest(
+        a[0],
+        &mut args as *mut CloneArgs as *mut u8,
+        core::mem::size_of::<CloneArgs>(),
+    ) != 0
+    {
+        return -(EFAULT as i64);
+    }
+    if a[1] != core::mem::size_of::<CloneArgs>() as u64 {
+        return -(EINVAL as i64);
+    }
+    raw::syscall3(raw::SYS_CLONE3, a[0], a[1], a[2])
+}
+
+unsafe fn handle_arch_prctl(a: &[u64; 6]) -> i64 {
+    if a[0] == raw::ARCH_SET_GS {
+        // The JIT keeps CpuState in GS; set it through the raw syscall.
+        return raw::arch_prctl(raw::ARCH_SET_GS, a[1]);
+    }
+    raw::arch_prctl(a[0], a[1])
+}
+
+// ---------------------------------------------------------------------------
+// registration / logging
+// ---------------------------------------------------------------------------
+
+/// Select the guest architecture, which affects KVM forwarding and execve.
+pub fn set_guest_arch(arch: GuestArch) {
+    state::set_guest_arch(arch);
+}
+
+#[inline]
+fn log_unsupported(nr: u64) {
+    let msg = alloc::format!("armrun-sys: unsupported guest syscall #{nr} -> -ENOSYS\n");
+    state::log_bytes(msg.as_bytes());
+}
+
+#[inline]
+fn log_unsupported_name(nr: u64, name: &str) {
+    let msg = alloc::format!("armrun-sys: unsupported guest syscall {name} (#{nr}) -> -ENOSYS\n");
+    state::log_bytes(msg.as_bytes());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapping_table_covers_ir_constants() {
+        use armrun_ir::syscalls as g;
+        let pairs = [
+            (g::READ, Some(SyscallAction::Forward { host_nr: 0, name: "read" })),
+            (g::WRITE, Some(SyscallAction::Forward { host_nr: 1, name: "write" })),
+            (g::OPENAT, Some(SyscallAction::Translate { name: "openat" })),
+            (g::CLOSE, Some(SyscallAction::Translate { name: "close" })),
+            (g::FSTAT, Some(SyscallAction::Translate { name: "fstat" })),
+            (g::MMAP, Some(SyscallAction::Forward { host_nr: 9, name: "mmap" })),
+            (g::CLONE3, Some(SyscallAction::Translate { name: "clone3" })),
+            (g::EXECVE, Some(SyscallAction::Translate { name: "execve" })),
+            (g::RT_SIGRETURN, Some(SyscallAction::Translate { name: "rt_sigreturn" })),
+        ];
+        for (guest, expected) in pairs {
+            assert_eq!(map_syscall(guest), expected, "nr={guest}");
+        }
+        assert_eq!(map_syscall(u64::MAX), None);
+    }
+
+    #[test]
+    fn futex_op_translation() {
+        assert_eq!(translate_futex_op(0), Some(0)); // FUTEX_WAIT
+        assert_eq!(translate_futex_op(0 | 128), Some(128)); // WAIT_PRIVATE
+        assert_eq!(translate_futex_op(9 | 128 | 256), Some(393)); // WAIT_BITSET | PRIVATE | CLOCK
+        assert_eq!(translate_futex_op(0x40), None);
+    }
+
+    #[test]
+    fn epoll_guest_numbers() {
+        assert_eq!(map_syscall(GUEST_EPOLL_CTL), Some(SyscallAction::Translate { name: "epoll_ctl" }));
+        assert_eq!(map_syscall(GUEST_EPOLL_PWAIT), Some(SyscallAction::Translate { name: "epoll_wait/pwait" }));
+    }
+}
