@@ -3,6 +3,10 @@
 //!
 //! The JIT-generated x86-64 code runs natively inside the vCPU.  MMIO/IO
 //! exits are the only virtualization boundary; there is no software MMU.
+//!
+//! This driver never handles AArch64 KVM requests: those are emulated in
+//! `armrun-sys::kvm` for system-mode guests. Extending this file to model
+//! AArch64 EL1 registers and a software stage-1 MMU is future work.
 
 use crate::ioctl::*;
 use crate::mem::SharedRam;
