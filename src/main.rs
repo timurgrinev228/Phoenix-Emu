@@ -7,8 +7,8 @@ use armrun_ir::{CpuState, GuestVaddr};
 use armrun_jit::{ExitReason, Jit};
 use armrun_loader::{try_load_elf, try_open_appimage, LoadedImage};
 use armrun_sys::{
-    dispatch, install_handlers, set_current_context, set_gs_base, set_guest_arch,
-    GuestArch, HostCallbacks, PcMapEntry,
+    dispatch, install_handlers, set_current_context, set_guest_process_info, set_gs_base,
+    set_guest_arch, GuestArch, HostCallbacks, PcMapEntry,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -402,6 +402,50 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         CTX_PTR.store(state_ptr, Ordering::Release);
     }
 
+    // Run IFUNC resolvers as guest code before the main dispatch loop. Their
+    // results are written straight into the GOT; otherwise PLT calls would
+    // jump into the resolver itself and leave X0 as the next target.
+    if !image.irelative.is_empty() {
+        let saved = unsafe { (*state_ptr).clone() };
+        for &(slot, resolver) in &image.irelative {
+            let state = unsafe { &mut *state_ptr };
+            state.pc = resolver;
+            state.x.fill(0);
+            state.x[0] = 3; // AT_HWCAP passed to the resolver
+            state.x[30] = 0; // trap when the resolver returns
+            let mut steps = 0usize;
+            loop {
+                let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
+                if jit.lookup(state.pc).is_none() {
+                    if let Err(e) = compile_at(jit, image, state.pc) {
+                        eprintln!("armrun: IFUNC compile at {:#x}: {e}", state.pc);
+                        break;
+                    }
+                }
+                let reason = jit.enter(state);
+                steps += 1;
+                match reason {
+                    ExitReason::BlockEnd(pc) => state.pc = pc,
+                    ExitReason::Svc { .. } => state.pc += 4,
+                    ExitReason::Miss(0) => break, // returned through the zero LR
+                    ExitReason::Miss(pc) => state.pc = pc,
+                    other => {
+                        eprintln!("armrun: IFUNC resolver {resolver:#x}: unexpected exit {other:?}");
+                        break;
+                    }
+                }
+                if steps > 10_000 {
+                    eprintln!("armrun: IFUNC resolver {resolver:#x} exceeded step limit");
+                    break;
+                }
+            }
+            let resolved = state.x[0];
+            eprintln!("armrun: IFUNC {resolver:#x} -> {resolved:#x} (GOT {slot:#x})");
+            unsafe { std::ptr::write_unaligned(slot as *mut u64, resolved) };
+        }
+        unsafe { *state_ptr = saved };
+    }
+
     let mut code = 0;
     let mut pending_chain: Option<GuestVaddr> = None;
     loop {
@@ -777,8 +821,18 @@ fn main() {
     }
 
     trace!("guest: {} {:?}", target.display(), opts.args);
-    let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
-    let image = match try_load_elf(&target, &opts.args_string(), &envp, opts.cores, opts.ram_mb) {
+    // Do not leak emulator-internal markers or the host's native-architecture
+    // toolchain hints into the guest environment.
+    let envp: Vec<String> = std::env::vars()
+        .filter(|(k, _)| !k.starts_with("ARMRUN_"))
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect();
+    // AArch64 entry ABI requires argc >= 1: argv[0] is the guest path itself.
+    // Without it glibc's startup skips a NULL and finds auxv 8 bytes off.
+    let mut guest_argv = vec![target.to_string_lossy().into_owned()];
+    guest_argv.extend(opts.args_string());
+    set_guest_process_info(&guest_argv[0], &guest_argv[1..]);
+    let image = match try_load_elf(&target, &guest_argv, &envp, opts.cores, opts.ram_mb) {
         Ok(i) => i,
         Err(e) => {
             eprintln!("armrun: ELF load failed: {e}");
@@ -786,6 +840,12 @@ fn main() {
         }
     };
 
+    if let Some(interp) = &image.interpreter {
+        eprintln!(
+            "armrun: guest requests dynamic loader {interp}; PT_INTERP translation is not implemented"
+        );
+        trace!("PT_INTERP {interp} is not translated; dynamic guests will fail at their first PLT call");
+    }
     let state = Box::new(image.cpu_state());
     let code = run_image(state, &image);
     std::process::exit(code);
