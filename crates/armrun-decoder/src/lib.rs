@@ -407,7 +407,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     // sf opc 100100 N immr imms Rn Rd
     if (word & 0x1F80_0000) == 0x1200_0000 {
         let opc = field(word, 29, 0x3);
-        if opc == 0 {
+        if opc == 0 || opc == 3 {
             let n = (word >> 22) & 1;
             let immr = field(word, 16, 0x3F);
             let imms = field(word, 10, 0x3F);
@@ -415,6 +415,14 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             if let Some(imm) = bitmask_immediate(sf, n, immr, imms) {
                 let rd = (word & 0x1F) as RegIndex; // 31 = SP for logical ops
                 let rn = field(word, 5, 0x1F) as RegIndex;
+                if opc == 3 {
+                    // ANDS: Rd == 31 is XZR (TST), not SP. Bionic startup uses
+                    // `tst w9, #4` immediately after its entry point.
+                    if rd == 31 {
+                        return Some(IrOp::TestImm { rn, imm, wide: sf });
+                    }
+                    return Some(IrOp::Raw(word));
+                }
                 return Some(IrOp::AndImm { rd, rn, imm });
             }
         }
@@ -1077,6 +1085,15 @@ mod tests {
         assert!(matches!(
             d(0x8b21cc42),
             IrOp::AddExt { rd: 2, rn: 2, rm: 1, signed: true, narrow: true, amount: 3, sub: false }
+        ));
+    }
+
+    #[test]
+    fn tst_immediate_is_decoded() {
+        // 0x721e013f = tst w9, #4 (Bionic linker64 entry).
+        assert!(matches!(
+            d(0x721e_013f),
+            IrOp::TestImm { rn: 9, imm: 4, wide: false }
         ));
     }
 
