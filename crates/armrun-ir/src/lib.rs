@@ -185,30 +185,30 @@ pub type Result<T, E = Fault> = core::result::Result<T, E>;
 #[derive(Clone, Debug)]
 pub enum IrOp {
     // ---- integer / logical ----
-    AddImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
-    SubImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
-    AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    AddImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo, wide: bool },
+    SubImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo, wide: bool },
+    AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     /// MADD/MSUB: rd = ra +/- rn * rm (low 32 bits when `sf` is false).
     Madd { rd: RegIndex, rn: RegIndex, rm: RegIndex, ra: RegIndex, sf: bool, sub: bool },
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool },
-    SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
-    And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
+    And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
     /// rd == 31 means the stack pointer (SP), not the zero register.
     AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
     /// TST (ANDS with Rd == XZR): write flags, discard the result.
     /// `wide` selects the 64-bit form; the 32-bit form zeroes-extends first.
     TestImm { rn: RegIndex, imm: u64, wide: bool },
-    Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     /// ORR/EOR with an expanded AArch64 bitmask immediate.
     OrrImm { rd: RegIndex, rn: RegIndex, imm: u64, sf: bool, eor: bool },
     /// CSINC/CSINV/CSNEG: select rn on true, otherwise rm+1 / ~rm / -rm.
     CsInc { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond, kind: u8 },
-    Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
-    Movn { rd: RegIndex, imm: u64 },
-    Movz { rd: RegIndex, imm: u16, shift: u32 },
-    Movk { rd: RegIndex, imm: u16, shift: u32 },
+    Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
+    Movn { rd: RegIndex, imm: u64, wide: bool },
+    Movz { rd: RegIndex, imm: u16, shift: u32, wide: bool },
+    Movk { rd: RegIndex, imm: u16, shift: u32, wide: bool },
     /// UXTB/UXTH/UXTW: zero-extend a narrow subregister.
     Uxt { rd: RegIndex, rn: RegIndex, width: u32 },
     /// BFM/BFXIL/BFI: insert `width` low bits of rn at bit `lsb` of rd.
@@ -217,7 +217,7 @@ pub enum IrOp {
     LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
-    Cmp { rn: RegIndex, rm: RegIndex },
+    Cmp { rn: RegIndex, rm: RegIndex, wide: bool },
     /// Conditional compare with an immediate: `ccmp Rn, #imm, #nzcv, cond`.
     CcmpImm { rn: RegIndex, imm: u64, nzcv: u32, cond: Cond, wide: bool },
     /// No architectural side effect (NOP, DC ZVA, hints).
