@@ -532,12 +532,11 @@ impl Emitter {
         } else {
             self.load_reg(a, reg, rsi)?;
         }
-        // TBI top-byte tags and AArch64 PAC signatures live above the guest VA.
-        // Masking only the top byte leaves PAC bits behind (0x0000_2fff_f000_1f80
-        // is still bogus). Strip the whole tag field before any lookup.
-        a.shl(rsi, GUEST_TAG_BITS)?;
-        a.shr(rsi, GUEST_TAG_BITS)?;
+        // Pass the full 64-bit target to the Rust dispatcher: it tries the
+        // exact address first and only then a top-byte-ignored form. Never
+        // truncate to u32 here — 48-bit guest addresses must survive intact.
         let _ = pc;
+        let _ = GUEST_TAG_BITS;
         Ok(())
     }
 
