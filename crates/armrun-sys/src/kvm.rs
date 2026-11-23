@@ -42,7 +42,8 @@ unsafe impl Ioctl for RawKvmIoctl {
     const IS_MUTATING: bool = true;
 
     fn opcode(&self) -> Opcode {
-        self.request
+        // `Opcode` is u32 with rustix's linux_raw backend and u64 with libc.
+        self.request as Opcode
     }
 
     fn as_ptr(&mut self) -> *mut c_void {
@@ -63,7 +64,8 @@ pub unsafe fn forward_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
     if is_kvm_request(request) {
         if state::guest_arch() == GuestArch::AArch64 {
             state::log_str(
-                "armrun-sys: KVM_CREATE_VM for an AArch64 guest is unsupported; \
+                "armrun-sys: KVM ioctls for an AArch64 guest are unsupported \
+                 (KVM_CREATE_VM needs a matching host architecture); \
                  use armrun's JIT backend instead of KVM\n",
             );
             return -(ENOTSUP as i64);
