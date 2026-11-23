@@ -1,0 +1,11 @@
+[package]
+name = "armrun-kvm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+armrun-ir = { path = "../armrun-ir" }
+rustix = { version = "1", features = ["fs", "mm", "event", "process", "thread"] }
+ash = { version = "0.38", default-features = false, features = ["loaded"] }
