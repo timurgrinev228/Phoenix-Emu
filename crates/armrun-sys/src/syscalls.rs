@@ -19,6 +19,8 @@ use armrun_ir::syscalls as g;
 use armrun_ir::CpuState;
 use core::ffi::CStr;
 use rustix::fd::{BorrowedFd, IntoRawFd};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 // Guest AArch64 syscall numbers not present in armrun-ir (asm-generic/unistd.h).
 pub const GUEST_EPOLL_CREATE1: u64 = 20;
@@ -44,6 +46,53 @@ pub const GUEST_GETTID_AARCH64: u64 = g::GETTID;
 pub const ENOSYS: i32 = 38;
 pub const EFAULT: i32 = 14;
 pub const EINVAL: i32 = 22;
+pub const EBADF: i32 = 9;
+
+struct VirtualFile {
+    data: Vec<u8>,
+    pos: usize,
+}
+
+const VIRTUAL_FD_BASE: u64 = 0x7000_0000;
+static VIRTUAL_FILES: OnceLock<Mutex<HashMap<u64, VirtualFile>>> = OnceLock::new();
+
+fn virtual_files() -> &'static Mutex<HashMap<u64, VirtualFile>> {
+    VIRTUAL_FILES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+static GUEST_CMDLINE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static GUEST_EXE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// Tell the syscall layer which executable and argv the *guest* believes it
+/// has, so `/proc/self/cmdline` and friends do not leak host details.
+pub fn set_guest_process_info(exe: &str, args: &[String]) {
+    let mut cmdline = Vec::new();
+    for arg in std::iter::once(exe).chain(args.iter().map(String::as_str)) {
+        cmdline.extend_from_slice(arg.as_bytes());
+        cmdline.push(0);
+    }
+    *GUEST_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()) = cmdline;
+    *GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner()) = exe.as_bytes().to_vec();
+}
+
+fn virtual_content(path: &str) -> Option<Vec<u8>> {
+    let text = match path {
+        "/proc/self/cmdline" => {
+            return Some(GUEST_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+        "/proc/self/exe" => {
+            return Some(GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner()).clone())
+        }
+        "/proc/self/maps" => format!(
+            "00400000-00439000 r-xp 00000000 00:00 0 {}\n",
+            String::from_utf8_lossy(&GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner())).to_string()
+        ),
+        "/proc/self/auxv" => String::new(),
+        "/proc/cpuinfo" => "Processor\t: ARMv8-A\nHardware\t: ARMv8\nFlags\t: fp asimd crc32 atomics\n".to_string(),
+        "/proc/version" => "Linux version 6.6.0-aarch64\n".to_string(),
+        _ => return None,
+    };
+    Some(text.into_bytes())
+}
 
 /// What the dispatcher does with a guest syscall number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,6 +143,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         // forward it to the x86-only host arch_prctl (158).
         g::ARCH_PRCTL => Unsupported { name: "arch_prctl (x86-only; 122 = sched_setaffinity)" },
         g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
+        g::UNAME => Translate { name: "uname" },
         _ => return None,
     })
 }
@@ -135,6 +185,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "write" => handle_rw(a[0], a[1], a[2], false),
             "openat" => handle_openat(a),
             "close" => unsafe_close(a[0] as i32),
+            "uname" => handle_uname(a),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "ioctl" => handle_ioctl(a),
             "epoll_create1" => raw::syscall1(raw::SYS_EPOLL_CREATE1, a[0]),
@@ -161,6 +212,24 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
 // ---------------------------------------------------------------------------
 
 unsafe fn handle_rw(fd: u64, buf: u64, len: u64, is_read: bool) -> i64 {
+    if is_read {
+        let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = files.get_mut(&fd) {
+            if buf == 0 && len != 0 {
+                return -(EFAULT as i64);
+            }
+            let n = (len as usize).min(v.data.len().saturating_sub(v.pos));
+            if n != 0 {
+                let dst = core::slice::from_raw_parts_mut(buf as *mut u8, n);
+                dst.copy_from_slice(&v.data[v.pos..v.pos + n]);
+                v.pos += n;
+            }
+            return n as i64;
+        }
+    }
+    if !is_read && virtual_files().lock().unwrap_or_else(|e| e.into_inner()).contains_key(&fd) {
+        return -(EBADF as i64);
+    }
     let fd = BorrowedFd::borrow_raw(fd as i32);
     if buf == 0 && len != 0 {
         return -(EFAULT as i64);
@@ -184,6 +253,26 @@ unsafe fn handle_rw(fd: u64, buf: u64, len: u64, is_read: bool) -> i64 {
     }
 }
 
+/// Host `uname` has the same field layout but reports `x86_64`; overwrite the
+/// machine name so the guest sees an AArch64 system.
+unsafe fn handle_uname(a: &[u64; 6]) -> i64 {
+    if a[0] == 0 {
+        return -(EFAULT as i64);
+    }
+    let ret = raw::syscall1(raw::SYS_UNAME, a[0]);
+    if ret < 0 {
+        return ret;
+    }
+    // struct utsname: sysname[65], nodename[65], release[65], version[65],
+    // machine[65] -> byte offset 2*65*2 + 65 = 130.
+    const MACHINE_OFFSET: u64 = 130;
+    const MACHINE: &[u8] = b"aarch64\0";
+    if memory::write_guest(a[0] + MACHINE_OFFSET, MACHINE.as_ptr(), MACHINE.len()) != 0 {
+        return -(EFAULT as i64);
+    }
+    ret
+}
+
 unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     let path = match memory::read_cstring(a[1], 8192) {
         Ok(p) => p,
@@ -193,6 +282,14 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         Ok(s) => s,
         Err(_) => return -(EINVAL as i64),
     };
+    if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
+        if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
+            let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+            let fd = VIRTUAL_FD_BASE + files.len() as u64;
+            files.insert(fd, VirtualFile { data, pos: 0 });
+            return fd as i64;
+        }
+    }
     let dirfd = if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
         rustix::fs::CWD
     } else {
@@ -221,6 +318,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
 }
 
 unsafe fn unsafe_close(fd: i32) -> i64 {
+    virtual_files()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(fd as u64));
     rustix::io::close(fd);
     0
 }
@@ -525,6 +626,26 @@ fn log_unsupported_name(nr: u64, name: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use armrun_ir::syscalls as g;
+
+    #[test]
+    fn uname_is_translated_and_procfs_is_virtualized() {
+        assert_eq!(
+            map_syscall(g::UNAME),
+            Some(SyscallAction::Translate { name: "uname" })
+        );
+        set_guest_process_info("/app/ai.opencode", &["--flag".to_string()]);
+        assert_eq!(
+            virtual_content("/proc/self/cmdline").unwrap(),
+            b"/app/ai.opencode\0--flag\0"
+        );
+        assert_eq!(virtual_content("/proc/self/exe").unwrap(), b"/app/ai.opencode");
+        let cpu = String::from_utf8(virtual_content("/proc/cpuinfo").unwrap()).unwrap();
+        assert!(cpu.contains("ARMv8-A") && cpu.contains("atomics"));
+        let ver = String::from_utf8(virtual_content("/proc/version").unwrap()).unwrap();
+        assert!(ver.contains("aarch64"));
+        assert!(virtual_content("/etc/passwd").is_none());
+    }
 
     #[test]
     fn mapping_table_covers_ir_constants() {
