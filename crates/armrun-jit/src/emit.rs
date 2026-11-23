@@ -281,6 +281,11 @@ impl Emitter {
 
     fn prologue(&mut self) -> Result<(), JitError> {
         let mut a = CodeAssembler::new(64)?;
+        // The emitter uses callee-saved registers as guest state. Preserve them
+        // across generated blocks so the Rust caller keeps its own values.
+        for reg in [rbx, rbp, r12, r13, r14, r15] {
+            a.push(reg)?;
+        }
         a.mov(r15, rdi)?; // state
         a.mov(r14, rsi)?; // context
         self.flags_from_nzcv(&mut a, false)?;
@@ -318,12 +323,20 @@ impl Emitter {
         Ok(())
     }
 
+    fn return_to_host(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        for reg in [r15, r14, r13, r12, rbp, rbx] {
+            a.pop(reg)?;
+        }
+        a.ret()?;
+        Ok(())
+    }
+
     fn epilogue(&mut self, fallthrough: u64) -> Result<(), JitError> {
         let mut a = CodeAssembler::new(64)?;
         self.spill_all(&mut a)?;
         a.mov(rax, exit::BLOCK_END)?;
         a.mov(rdx, fallthrough)?;
-        a.ret()?;
+        self.return_to_host(&mut a)?;
         self.commit(&mut a, &[])?;
         Ok(())
     }
@@ -335,7 +348,7 @@ impl Emitter {
             let mut a = CodeAssembler::new(64)?;
             a.mov(rdx, target)?;
             a.mov(rax, exit::BLOCK_END)?;
-            a.ret()?;
+            self.return_to_host(&mut a)?;
             let off = self.commit(&mut a, &[])?;
             self.stubs.push((off, target));
         }
@@ -355,7 +368,7 @@ impl Emitter {
     fn exit_with(&self, a: &mut CodeAssembler, reason: u64, payload: u64) -> Result<(), JitError> {
         a.mov(rax, reason)?;
         a.mov(rdx, payload)?;
-        a.ret()?;
+        self.return_to_host(a)?;
         Ok(())
     }
 
@@ -494,6 +507,10 @@ impl Emitter {
         } else {
             self.load_reg(a, reg, rsi)?;
         }
+        // AArch64 code may keep a tag in the top byte of a function pointer
+        // (TBI). Guest addresses are untagged before lookup.
+        a.shl(rsi, 8u32)?;
+        a.shr(rsi, 8u32)?;
         let _ = pc;
         Ok(())
     }
@@ -537,7 +554,7 @@ impl Emitter {
         a.set_label(&mut miss)?;
         a.mov(rdx, rbx)?; // miss payload = guest target PC
         a.mov(rax, exit::MISS)?;
-        a.ret()?;
+        self.return_to_host(a)?;
         Ok(())
     }
 
@@ -707,6 +724,22 @@ impl Emitter {
                 a.mov(rdx, b)?;
                 load_mem(&mut a, rax, rdx, *disp, *size, *signed)?;
                 self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::LoadPost { rt, base, disp, size, signed } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+                // Post-index: advance the base after the access.
+                if *base == 31 {
+                    a.mov(rbp, gs(OFF_SP))?;
+                    a.add(rbp, *disp as i32)?;
+                    a.mov(gs(OFF_SP), rbp)?;
+                } else {
+                    self.load_reg(&mut a, *base, rcx)?;
+                    a.add(rcx, *disp as i32)?;
+                    self.store_reg(&mut a, *base, rcx)?;
+                }
             }
             IrOp::Store { rt, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
