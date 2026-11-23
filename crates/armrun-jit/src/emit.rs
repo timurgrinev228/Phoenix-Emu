@@ -924,6 +924,26 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::CsInc { rd, rn, rm, cond, kind } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                // Evaluate the condition into a register before modifying the
+                // second operand (add/not/neg all clobber EFLAGS).
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
+                match *kind {
+                    0 => { a.add(rdx, 1i32)?; }
+                    1 => { a.not(rdx)?; }
+                    _ => { a.neg(rdx)?; }
+                }
+                a.test(rcx, rcx)?;
+                a.cmovne(rax, rdx)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::Cset { rd, cond } => {
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(rax, al)?;
