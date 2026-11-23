@@ -130,6 +130,27 @@ pub unsafe fn rt_sigaction(
     )
 }
 
+/// Unblock `signo` in the calling thread's signal mask.
+///
+/// Needed before re-raising a fatal signal: guest `rt_sigprocmask` is forwarded
+/// to the host, so a blocked SIGSEGV would otherwise leave the re-raise queued
+/// while the faulting instruction keeps faulting.
+#[inline]
+pub unsafe fn unblock_signal(signo: i32) {
+    if signo <= 0 || signo >= 65 {
+        return;
+    }
+    let mut set: u64 = 1u64 << ((signo as u64 - 1) % 64);
+    syscall5(
+        SYS_RT_SIGPROCMASK,
+        1, // SIG_UNBLOCK
+        &mut set as *mut u64 as u64,
+        0,
+        8,
+        0,
+    );
+}
+
 /// `arch_prctl(option, addr)` — used for `ARCH_SET_GS`.
 #[inline]
 pub unsafe fn arch_prctl(option: u64, addr: u64) -> i64 {
