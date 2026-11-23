@@ -1248,12 +1248,23 @@ impl Emitter {
                 self.load_reg(&mut a, *base, rdx)?;
                 self.load_reg(&mut a, *rs, rax)?;
                 self.load_reg(&mut a, *rt, rcx)?;
-                if *size == 4 {
-                    a.lock().cmpxchg(dword_ptr(rdx), ecx)?;
-                } else if *size == 8 {
-                    a.lock().cmpxchg(qword_ptr(rdx), rcx)?;
-                } else {
-                    return Err(JitError::Unsupported("CAS size"));
+                match *size {
+                    1 => {
+                        a.lock().cmpxchg(byte_ptr(rdx), cl)?;
+                        a.movzx(eax, al)?;
+                    }
+                    2 => {
+                        a.lock().cmpxchg(word_ptr(rdx), cx)?;
+                        a.movzx(eax, ax)?;
+                    }
+                    4 => {
+                        a.lock().cmpxchg(dword_ptr(rdx), ecx)?;
+                        a.mov(eax, eax)?;
+                    }
+                    8 => {
+                        a.lock().cmpxchg(qword_ptr(rdx), rcx)?;
+                    }
+                    _ => return Err(JitError::Unsupported("CAS size")),
                 }
                 // cmpxchg returns the old value in rax (ARM CAS writes it to Rs).
                 a.mov(gs(OFF_EXCL_VAL), rax)?;
