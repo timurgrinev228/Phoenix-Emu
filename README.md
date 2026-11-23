@@ -63,8 +63,12 @@ the guest executable is located from `AppRun` or `usr/bin`; no FUSE mount or
   runtime; they are resolved with `dlopen` and are not linked at build time.
 - AArch64 `KVM_CREATE_VM` is explicitly unsupported because KVM needs a matching
   host architecture. x86 KVM requests are passed through.
-- Dynamic interpreters (`PT_INTERP`), IFUNC and TLS descriptor relocations are
-  not implemented in the ELF loader.
+- Dynamic interpreters (`PT_INTERP`) are **not translated**. The opencode
+  AppImage requests `/lib/ld-linux-aarch64.so.1`, but its AppDir does not ship
+  an AArch64 loader and an x86-64 host cannot provide one. The runner now
+  prints a loud warning for such guests; they fail at their first unresolved
+  PLT call. IFUNC resolvers are executed as guest code and their results are
+  written back to the GOT. TLS descriptor relocations remain unsupported.
 
 ## Known TODO markers
 
