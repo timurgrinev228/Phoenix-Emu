@@ -625,7 +625,7 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::AddRegShift { rd, rn, rm, amount, sub } => {
+            IrOp::AddRegShift { rd, rn, rm, amount, asr, sub } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
                 let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
@@ -634,7 +634,11 @@ impl Emitter {
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
                 if *amount != 0 {
-                    a.shl(rdx, *amount)?;
+                    if *asr {
+                        a.sar(rdx, *amount)?;
+                    } else {
+                        a.shl(rdx, *amount)?;
+                    }
                 }
                 if *sub {
                     a.sub(rax, rdx)?;
