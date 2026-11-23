@@ -756,6 +756,17 @@ impl Emitter {
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
             }
+            IrOp::OrrImm { rd, rn, imm, sf, eor } => {
+                self.load_reg(&mut a, *rn, rax)?;
+                if *sf {
+                    a.mov(rcx, *imm)?;
+                    if *eor { a.xor(rax, rcx)?; } else { a.or(rax, rcx)?; }
+                } else {
+                    if *eor { a.xor(eax, *imm as i32)?; } else { a.or(eax, *imm as i32)?; }
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Eor { rd, rn, rm, flags } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
@@ -1353,6 +1364,25 @@ impl Emitter {
                 } else {
                     return Err(JitError::Unsupported("NeonStore size"));
                 }
+            }
+            IrOp::NeonStoreReg { vt, base, index, lsl, store } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let b = self.load_reg(&mut a, *base, rax)?;
+                let i = self.load_reg(&mut a, *index, rdx)?;
+                a.mov(rax, b)?;
+                a.mov(rdx, i)?;
+                if *lsl != 0 {
+                    a.shl(rdx, *lsl)?;
+                }
+                a.add(rax, rdx)?;
+                if *store {
+                    a.movdqu(xmm0, slot(*vt))?;
+                    a.movdqu(xmmword_ptr(rax), xmm0)?;
+                } else {
+                    a.movdqu(xmm0, xmmword_ptr(rax))?;
+                    a.movdqu(slot(*vt), xmm0)?;
+                }
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Raw(insn) => {
                 self.cur_op = IrOpName::Raw;
