@@ -201,6 +201,8 @@ pub enum IrOp {
     /// `wide` selects the 64-bit form; the 32-bit form zeroes-extends first.
     TestImm { rn: RegIndex, imm: u64, wide: bool },
     Orr { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    /// ORR/EOR with an expanded AArch64 bitmask immediate.
+    OrrImm { rd: RegIndex, rn: RegIndex, imm: u64, sf: bool, eor: bool },
     Eor { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
     Movn { rd: RegIndex, imm: u64 },
     Movz { rd: RegIndex, imm: u16, shift: u32 },
@@ -285,6 +287,8 @@ pub enum IrOp {
     NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32 },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32 },
+    /// Vector load/store with a register offset: [base + (index << lsl)].
+    NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool },
     /// MOVI Vd.<T>, #0: zero the whole 128-bit vector register.
     NeonZero { vd: u8 },
 
