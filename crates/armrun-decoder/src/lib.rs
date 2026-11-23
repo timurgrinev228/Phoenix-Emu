@@ -331,9 +331,10 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     IrOp::AddReg { rd, rn, rm, flags }
                 });
             }
-            // LSL by an immediate amount: `add x2, x19, x2, lsl #3`.
-            if shift == 0 && !setflags && imm6 < 64 {
-                return Some(IrOp::AddRegShift { rd, rn, rm, amount: imm6, sub });
+            // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
+            // `add x10, x0, x10, asr #29` (seen in Bionic's startup).
+            if (shift == 0 || shift == 2) && !setflags && imm6 < 64 {
+                return Some(IrOp::AddRegShift { rd, rn, rm, amount: imm6, asr: shift == 2, sub });
             }
         } else {
             // ADD/SUB (extended register). UXTX #0 is the plain alias; the
@@ -761,6 +762,25 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         return Some(IrOp::NeonTbl { vd, vn, vm, tables });
     }
 
+    // ---- scalar FP/NEON STR/LDR (unsigned unscaled immediate) -------------
+    // stur d1, [x29, #-48] = 0xfc1d03a1. size=3 selects the 64-bit D form;
+    // the 9-bit displacement is byte-based, not scaled by the access size.
+    if (word & 0x3F00_0000) == 0x3C00_0000 {
+        let size_bits = field(word, 30, 0x3);
+        let opc = field(word, 22, 0x3);
+        if size_bits == 3 && opc <= 1 {
+            let disp = sx(field(word, 12, 0x1FF) as u64, 9);
+            let vt = (word & 0x1F) as u8;
+            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+            return Some(if opc == 0 {
+                IrOp::NeonStore { vt, base, disp, size: 8 }
+            } else {
+                IrOp::NeonLoad { vt, base, disp, size: 8 }
+            });
+        }
+        return Some(IrOp::Raw(word));
+    }
+
     // ---- LD1 / ST1 (single structure, no writeback) ------------------------
     // 0 Q 0 01100 1 L 0 Rm=0 opcode=0111 size Rn Rt
     for load in [false, true] {
@@ -982,7 +1002,11 @@ mod tests {
         assert!(matches!(d(0xf8410c20), IrOp::LoadPre { rt: 0, base: 1, disp: 16, size: 8, .. }));
         assert!(matches!(
             d(0x8b020e62),
-            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, sub: false }
+            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, asr: false, sub: false }
+        ));
+        assert!(matches!(
+            d(0x8b8a740a),
+            IrOp::AddRegShift { rd: 10, rn: 0, rm: 10, amount: 29, asr: true, sub: false }
         ));
     }
 
@@ -1094,6 +1118,14 @@ mod tests {
         assert!(matches!(
             d(0x721e_013f),
             IrOp::TestImm { rn: 9, imm: 4, wide: false }
+        ));
+    }
+
+    #[test]
+    fn stur_d_is_decoded() {
+        assert!(matches!(
+            d(0xfc1d_03a1),
+            IrOp::NeonStore { vt: 1, base: 29, disp: -48, size: 8 }
         ));
     }
 
