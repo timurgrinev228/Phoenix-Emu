@@ -792,7 +792,9 @@ impl Emitter {
             IrOp::Svc { imm } => {
                 self.spill_all(&mut a)?;
                 a.mov(rdi, r15)?;
-                a.mov(esi, *imm as i32)?;
+                // AArch64 Linux takes the syscall number from X8, not from the
+                // SVC immediate (which is zero for the normal syscall path).
+                a.mov(rsi, gs(CpuState::reg_offset(8)))?;
                 self.call_helper(&mut a, CTX_SYSCALL_FN)?;
                 a.mov(gs(CpuState::reg_offset(0)), rax)?; // X0 = return value
                 self.reload_all(&mut a)?;
