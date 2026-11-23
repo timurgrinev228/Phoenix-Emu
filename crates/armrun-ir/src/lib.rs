@@ -188,6 +188,8 @@ pub enum IrOp {
     AddImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     SubImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
+    /// MADD/MSUB: rd = ra +/- rn * rm (low 32 bits when `sf` is false).
+    Madd { rd: RegIndex, rn: RegIndex, rm: RegIndex, ra: RegIndex, sf: bool, sub: bool },
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo },
