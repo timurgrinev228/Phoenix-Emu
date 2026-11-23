@@ -66,6 +66,12 @@ pub fn install_handlers(callbacks: HostCallbacks) -> Result<(), crate::SysError>
 /// structure. The guest mask is 128 bytes, the host mask is 8 bytes; the guest
 /// handler/restorer must be replaced with ours for SA_RESTORER to work.
 pub fn translate_guest_sigaction(g: &GuestSigAction) -> KernelSigAction {
+    // The guest's restorer is where AArch64 kernels send X30 on handler entry.
+    // Remember it so the synthetic frame gives the guest handler a valid `ret`.
+    state::set_guest_restorer(g.sa_restorer);
+    state::note_guest_action(
+        g.sa_handler == 0 && g.sa_flags == 0 && g.sa_restorer == 0 && g.sa_mask == [0; 16],
+    );
     let mut flags = (g.sa_flags as u64) & !SA_RESTORER;
     // Preserve SA_SIGINFO; always force our own restorer.
     flags |= SA_RESTORER | SA_SIGINFO;
@@ -82,10 +88,19 @@ pub fn translate_guest_sigaction(g: &GuestSigAction) -> KernelSigAction {
 pub fn translate_host_sigaction(k: &KernelSigAction) -> GuestSigAction {
     let mut mask = [0u64; 16];
     mask[0] = k.sa_mask;
+    // `k` describes *our* host handler, not the guest's. On an install, return
+    // the guest disposition that `set_guest_handler` just replaced; glibc
+    // clears SA_RESTORER from the user-visible oldact itself. A query-only call
+    // has no signum here, so leave the handler zero as before.
+    let (handler, flags) = if state::guest_action_is_query() {
+        (0, 0)
+    } else {
+        state::last_replaced_guest_action()
+    };
     GuestSigAction {
-        sa_handler: 0, // the guest's original handler is stored in our table
+        sa_handler: handler,
         sa_mask: mask,
-        sa_flags: (k.sa_flags & !SA_RESTORER) as u32,
+        sa_flags: (flags & !SA_RESTORER) as u32,
         _pad: 0,
         sa_restorer: 0,
     }
@@ -214,6 +229,13 @@ pub extern "C" fn fault_handler(
         c.x[2] = uc_addr;
         c.sp = new_sp;
         c.pc = handler;
+        // AArch64 kernels put the sigreturn restorer in LR so that the
+        // handler's `ret` enters rt_sigreturn. Without this the guest returns
+        // to whatever LR the faulting code happened to hold.
+        let restorer = state::guest_restorer();
+        if restorer != 0 {
+            c.x[30] = restorer;
+        }
         c.pending_signal = signo as u32;
         if flags & SA_SIGINFO as u64 == 0 {
             // SA_SIGINFO not requested: the handler still gets x1/x2, which
@@ -250,6 +272,7 @@ fn restore_default_and_reraise(signo: i32) {
     };
     unsafe {
         let _ = raw::rt_sigaction(signo, &dfl, core::ptr::null_mut());
+        raw::unblock_signal(signo);
         let pid = raw::syscall0(raw::SYS_GETPID) as i32;
         let tid = raw::syscall0(raw::SYS_GETTID) as i32;
         let _ = raw::tgkill(pid, tid, signo);
