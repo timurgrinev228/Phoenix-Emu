@@ -26,6 +26,7 @@ const FAR: u64 = 0x4000_0000;
 /// clearing everything above bit 31 before any registry lookup.
 const GUEST_TAG_BITS: u32 = 8;
 
+const OFF_PC: usize = core::mem::offset_of!(CpuState, pc);
 const OFF_SP: usize = core::mem::offset_of!(CpuState, sp);
 const OFF_NZCV: usize = core::mem::offset_of!(CpuState, nzcv);
 const OFF_EFLAGS: usize = core::mem::offset_of!(CpuState, host_eflags);
@@ -1151,6 +1152,10 @@ impl Emitter {
                 self.call_helper(&mut a, CTX_SYSCALL_FN)?;
                 a.mov(gs(CpuState::reg_offset(0)), rax)?; // X0 = return value
                 self.reload_all(&mut a)?; // rbx is reloaded with guest X0
+                // Publish the instruction after the SVC. The old dispatcher
+                // blindly did pc += 4 from the block start, which skipped the
+                // wrong number of instructions when the SVC was not first.
+                a.mov(gs(OFF_PC), self.cur_pc.wrapping_add(4))?;
                 let reason = exit::SVC | ((*imm as u64) << 32);
                 // ExitInfo.rdx must carry the syscall result as well: the
                 // constant 0 here used to make ExitReason::Svc.ret always 0.
