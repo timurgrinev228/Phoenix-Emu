@@ -131,10 +131,10 @@ pub fn parse_elf_header(bytes: &[u8]) -> Result<ElfHeaderInfo, LoadError> {
 /// the ELF body could otherwise be mistaken for the squashfs superblock.
 pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
     let h = parse_elf_header(bytes)?;
-    let mut end = 0u64;
+    let mut candidates: Vec<u64> = Vec::new();
 
     if h.e_shoff != 0 && h.e_shentsize >= 64 && h.e_shnum != 0 {
-        end = end.max(
+        candidates.push(
             h.e_shoff
                 .checked_add(u64::from(h.e_shentsize) * u64::from(h.e_shnum))
                 .ok_or(LoadError::Overflow)?,
@@ -147,18 +147,15 @@ pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
             let sh = bytes
                 .get(off as usize..off as usize + 64)
                 .ok_or_else(|| LoadError::Parse("section header out of bounds".into()))?;
-            // Elf64_Shdr: sh_offset at +24, sh_size at +32.
             let sh_offset = u64::from_le_bytes(sh[24..32].try_into().unwrap());
             let sh_size = u64::from_le_bytes(sh[32..40].try_into().unwrap());
-            end = end
-                .max(sh_offset.checked_add(sh_size).ok_or(LoadError::Overflow)?);
+            candidates.push(sh_offset.checked_add(sh_size).ok_or(LoadError::Overflow)?);
         }
     }
 
-    // Fallback / additional bound for binaries without a section table.
     if h.e_phoff != 0 && h.e_phentsize >= 56 {
         let count = if h.e_phnum == 0xffff { 65535 } else { h.e_phnum };
-        end = end.max(
+        candidates.push(
             h.e_phoff
                 .checked_add(u64::from(h.e_phentsize) * u64::from(count))
                 .ok_or(LoadError::Overflow)?,
@@ -171,18 +168,30 @@ pub fn compute_payload_offset(bytes: &[u8]) -> Result<u64, LoadError> {
             let ph = bytes
                 .get(off as usize..off as usize + 56)
                 .ok_or_else(|| LoadError::Parse("program header out of bounds".into()))?;
-            // Elf64_Phdr: p_offset at +8, p_filesz at +32.
             let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
             let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
-            end = end
-                .max(p_offset.checked_add(p_filesz).ok_or(LoadError::Overflow)?);
+            candidates.push(p_offset.checked_add(p_filesz).ok_or(LoadError::Overflow)?);
         }
     }
 
-    if end == 0 {
+    if candidates.is_empty() {
         return Err(LoadError::Parse("cannot determine AppImage payload offset".into()));
     }
-    Ok(end)
+
+    // A section can extend into the payload area, so picking the largest bound
+    // is wrong for some real AppImages. Verify the candidate against the
+    // SquashFS superblock and only fall back to the largest bound if none
+    // matches.
+    for &offset in &candidates {
+        let at = offset as usize;
+        if bytes.get(at..at + 4) == Some(crate::appimage::SQUASHFS_MAGIC.as_slice()) {
+            return Ok(offset);
+        }
+    }
+    candidates
+        .into_iter()
+        .max()
+        .ok_or_else(|| LoadError::Parse("cannot determine AppImage payload offset".into()))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
