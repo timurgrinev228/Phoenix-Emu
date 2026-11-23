@@ -17,6 +17,15 @@ use iced_x86::BlockEncoderOptions;
 /// Far enough that iced cannot shrink a rel32 branch into a rel8.
 const FAR: u64 = 0x4000_0000;
 
+/// Number of high address bits that are tag/PAC bits, not guest VA bits.
+///
+/// This guest runs 32-bit code addresses (ELF load bias 0x400000 etc.). AArch64
+/// puts the TBI tag and the PAC signature above the VA; for this guest those
+/// non-address bits occupy bits[63:32]. Clearing only the top byte (the old
+/// shl8/shr8 policy) leaves bogus PCs such as 0x0000_2fff_f000_1f80. Untag by
+/// clearing everything above bit 31 before any registry lookup.
+const GUEST_TAG_BITS: u32 = 32;
+
 const OFF_SP: usize = core::mem::offset_of!(CpuState, sp);
 const OFF_NZCV: usize = core::mem::offset_of!(CpuState, nzcv);
 const OFF_EFLAGS: usize = core::mem::offset_of!(CpuState, host_eflags);
@@ -149,8 +158,16 @@ impl Emitter {
         r: RegIndex,
         scratch: AsmRegister64,
     ) -> Result<AsmRegister64, JitError> {
+        if r == 32 {
+            // ADD/SUB and address operands use encoding 31 for SP, which the
+            // decoder maps to this sentinel. SP is hot in rbp.
+            a.mov(scratch, gs(OFF_SP))?;
+            return Ok(scratch);
+        }
         if r == 31 {
-            a.xor(scratch, scratch)?;
+            // `mov reg, 0` zeroes without touching EFLAGS; `xor` would destroy
+            // the lazy host flags when XZR is read by a flag-dead instruction.
+            a.mov(scratch, 0u64)?;
             return Ok(scratch);
         }
         if r > 30 {
@@ -172,6 +189,12 @@ impl Emitter {
         r: RegIndex,
         value: AsmRegister64,
     ) -> Result<(), JitError> {
+        if r == 32 {
+            // `add sp, ...` / `sub sp, ...` write the stack pointer, not XZR.
+            a.mov(rbp, value)?;
+            a.mov(gs(OFF_SP), value)?;
+            return Ok(());
+        }
         if r == 31 {
             return Ok(()); // writes to XZR are discarded
         }
@@ -401,7 +424,6 @@ impl Emitter {
                 // CF=1 && ZF=0 has no single setcc. Compute with two setcc and
                 // a local label; all used instructions leave flags untouched.
                 let mut done = a.create_label();
-                let mut yes = a.create_label();
                 a.mov(al, if cond == Cond::Hi { 0i32 } else { 1i32 })?;
                 if inverted {
                     // ARM C == !CF: Hi = CF=0 && ZF=0, Ls = CF=1 || ZF=1.
@@ -411,10 +433,9 @@ impl Emitter {
                     a.jnc(done)?;
                     a.jnz(done)?;
                 }
-                a.set_label(&mut yes)?;
                 a.mov(al, if cond == Cond::Hi { 1i32 } else { 0i32 })?;
                 a.set_label(&mut done)?;
-                let _ = yes; // label kept for clarity of the emitted sequence
+                a.nop()?;
             }
             Cond::Al | Cond::Nv => { a.mov(al, 1i32)?; } // AArch64 NV == AL here
         }
@@ -480,6 +501,9 @@ impl Emitter {
         self.prep_tail_jump(a)?;
         self.push_far_branch(a, specs, 0, target)?;
         a.set_label(&mut skip)?;
+        // iced cannot resolve a label that sits at the very end of an
+        // assembler with no following instruction.
+        a.nop()?;
         // The fallthrough path never clobbered host flags.
         self.flags_live = live_before;
         self.carry_inverted = inverted_before;
@@ -507,10 +531,11 @@ impl Emitter {
         } else {
             self.load_reg(a, reg, rsi)?;
         }
-        // AArch64 code may keep a tag in the top byte of a function pointer
-        // (TBI). Guest addresses are untagged before lookup.
-        a.shl(rsi, 8u32)?;
-        a.shr(rsi, 8u32)?;
+        // TBI top-byte tags and AArch64 PAC signatures live above the guest VA.
+        // Masking only the top byte leaves PAC bits behind (0x0000_2fff_f000_1f80
+        // is still bogus). Strip the whole tag field before any lookup.
+        a.shl(rsi, GUEST_TAG_BITS)?;
+        a.shr(rsi, GUEST_TAG_BITS)?;
         let _ = pc;
         Ok(())
     }
@@ -582,7 +607,9 @@ impl Emitter {
             IrOp::SubImm { rd, rn, imm, flags } => {
                 if flags.flags_written { self.discard_flags(&mut a)?; }
                 self.load_reg(&mut a, *rn, rax)?;
-                self.add_imm(&mut a, rax, (*imm).wrapping_neg(), flags, false)?;
+                // `imm` is the positive subtrahend; add_imm handles the sign.
+                // Passing wrapping_neg() here double-negated the flags path.
+                self.add_imm(&mut a, rax, *imm, flags, false)?;
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::AddReg { rd, rn, rm, flags } => {
@@ -597,6 +624,47 @@ impl Emitter {
                     a.lea(rax, rax + rdx)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::AddRegShift { rd, rn, rm, amount, sub } => {
+                // Spill the lazy flags before loading operands: `spill_flags`
+                // clobbers rax/eax, which would destroy the left operand.
+                let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if *amount != 0 {
+                    a.shl(rdx, *amount)?;
+                }
+                if *sub {
+                    a.sub(rax, rdx)?;
+                    self.store_reg(&mut a, *rd, rax)?;
+                    self.end_clobber(&mut a, saved)?;
+                } else {
+                    a.lea(rax, rax + rdx)?;
+                    self.store_reg(&mut a, *rd, rax)?;
+                }
+            }
+            IrOp::AddExt { rd, rn, rm, signed, amount, sub } => {
+                let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if *signed {
+                    a.movsxd(rdx, edx)?;
+                }
+                if *amount != 0 {
+                    a.shl(rdx, *amount as u32)?;
+                }
+                if *sub {
+                    a.sub(rax, rdx)?;
+                    self.store_reg(&mut a, *rd, rax)?;
+                    self.end_clobber(&mut a, saved)?;
+                } else {
+                    a.lea(rax, rax + rdx)?;
+                    self.store_reg(&mut a, *rd, rax)?;
+                }
             }
             IrOp::SubReg { rd, rn, rm, flags } => {
                 let saved = self.begin_clobber(&mut a)?;
@@ -651,6 +719,10 @@ impl Emitter {
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
             }
+            IrOp::Movn { rd, imm } => {
+                a.mov(rax, *imm)?;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Movz { rd, imm, shift } => {
                 a.mov(rax, (*imm as u64) << (*shift & 63))?;
                 self.store_reg(&mut a, *rd, rax)?;
@@ -670,19 +742,26 @@ impl Emitter {
                 // Handled by `load_reg` callers above via `mov rax, src`.
             }
             IrOp::LslImm { rd, rn, amount } => {
+                // x86 shifts always write EFLAGS; preserve lazy guest flags.
+                let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 a.shl(rax, (*amount & 63) as u32)?;
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::LsrImm { rd, rn, amount } => {
+                let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 a.shr(rax, (*amount & 63) as u32)?;
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::AsrImm { rd, rn, amount } => {
+                let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 a.sar(rax, (*amount & 63) as u32)?;
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Sext { rd, rn, width } => {
                 self.load_reg(&mut a, *rn, rax)?;
@@ -694,6 +773,36 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
+            IrOp::Nop => {
+                a.nop()?;
+            }
+            IrOp::CcmpImm { rn, imm, nzcv, cond, wide } => {
+                // The condition is evaluated from the currently live flags,
+                // then either a compare or the fixed NZCV becomes the new
+                // architectural flag state.
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
+                a.test(ecx, ecx)?;
+                let mut compare = a.create_label();
+                let mut done = a.create_label();
+                a.jnz(compare)?;
+                a.mov(eax, *nzcv as u32)?;
+                a.mov(gs32(OFF_NZCV), eax)?;
+                self.flags_from_nzcv(&mut a, false)?;
+                a.jmp(done)?;
+                a.set_label(&mut compare)?;
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                if *wide {
+                    a.cmp(rax, *imm as i32)?;
+                } else {
+                    a.cmp(eax, *imm as i32)?;
+                }
+                a.set_label(&mut done)?;
+                a.nop()?;
+                self.flags_live = true;
+                self.carry_inverted = true;
+            }
             IrOp::Cmp { rn, rm } => {
                 self.discard_flags(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
@@ -703,16 +812,18 @@ impl Emitter {
                 self.carry_inverted = true;
             }
             IrOp::Csel { rd, rn, rm, cond } => {
+                // Spill before set_cond: begin_clobber's `seto al` overwrites
+                // the condition result that set_cond leaves in AL.
+                let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
-                let saved = self.begin_clobber(&mut a)?;
                 a.test(al, al)?;
                 a.cmovne(rax, rdx)?;
-                self.end_clobber(&mut a, saved)?;
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Cset { rd, cond } => {
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
@@ -726,6 +837,8 @@ impl Emitter {
                 self.store_reg(&mut a, *rt, rax)?;
             }
             IrOp::LoadPost { rt, base, disp, size, signed } => {
+                // The post-index `add` writes EFLAGS; keep lazy flags intact.
+                let saved = self.begin_clobber(&mut a)?;
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
                 load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
@@ -740,6 +853,37 @@ impl Emitter {
                     a.add(rcx, *disp as i32)?;
                     self.store_reg(&mut a, *base, rcx)?;
                 }
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::StorePost { rt, base, disp, size } => {
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rdx, b)?;
+                store_mem(&mut a, rdx, 0, rax, *size)?;
+                a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rsi)?;
+            }
+            IrOp::LoadRegOff { rt, base, index, size, signed, extend, amount } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let i = self.load_reg(&mut a, *index, rcx)?;
+                a.mov(rdx, b)?;
+                a.mov(rcx, i)?;
+                extend_index(&mut a, *extend, *amount)?;
+                a.lea(rdx, rdx + rcx)?;
+                load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::StoreRegOff { rt, base, index, size, extend, amount } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let i = self.load_reg(&mut a, *index, rcx)?;
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                a.mov(rdx, b)?;
+                a.mov(rcx, i)?;
+                a.mov(rax, v)?;
+                extend_index(&mut a, *extend, *amount)?;
+                a.lea(rdx, rdx + rcx)?;
+                store_mem(&mut a, rdx, 0, rax, *size)?;
             }
             IrOp::Store { rt, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
@@ -765,6 +909,52 @@ impl Emitter {
                 a.mov(rcx, v2)?;
                 a.mov(qword_ptr(rdx + *disp), rax)?;
                 a.mov(qword_ptr(rdx + *disp + 8i64), rcx)?;
+            }
+            IrOp::StorePairPre { rt, rt2, base, disp } => {
+                // Snapshot the stored values before the base writeback, in
+                // case the base is also one of the stored registers.
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let v2 = self.load_reg(&mut a, *rt2, rcx)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rcx, v2)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                a.mov(qword_ptr(rdx), rax)?;
+                a.mov(qword_ptr(rdx + 8i64), rcx)?;
+            }
+            IrOp::LoadPairPre { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rdx)?;
+                a.mov(rax, qword_ptr(rdx))?;
+                a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                self.store_reg(&mut a, *rt, rax)?;
+                self.store_reg(&mut a, *rt2, rcx)?;
+            }
+            IrOp::StorePairPost { rt, rt2, base, disp } => {
+                let v = self.load_reg(&mut a, *rt, rax)?;
+                let v2 = self.load_reg(&mut a, *rt2, rcx)?;
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rax, v)?;
+                a.mov(rcx, v2)?;
+                a.mov(rdx, b)?;
+                a.mov(qword_ptr(rdx), rax)?;
+                a.mov(qword_ptr(rdx + 8i64), rcx)?;
+                a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rsi)?;
+            }
+            IrOp::LoadPairPost { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.mov(rax, qword_ptr(rdx))?;
+                a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                self.store_reg(&mut a, *rt, rax)?;
+                self.store_reg(&mut a, *rt2, rcx)?;
+                a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rsi)?;
             }
             IrOp::Adr { rd, target } => {
                 a.mov(rax, *target)?;
@@ -815,6 +1005,7 @@ impl Emitter {
                 self.prep_tail_jump(&mut a)?;
                 self.push_far_branch(&mut a, &mut specs, 0, *target)?;
                 a.set_label(&mut skip)?;
+                a.nop()?; // label must have a following instruction in iced
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::TBz { rn, bit, target, nonzero } => {
@@ -830,6 +1021,7 @@ impl Emitter {
                 self.prep_tail_jump(&mut a)?;
                 self.push_far_branch(&mut a, &mut specs, 0, *target)?;
                 a.set_label(&mut skip)?;
+                a.nop()?; // label must have a following instruction in iced
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::BCond { cond, target } => {
@@ -843,15 +1035,18 @@ impl Emitter {
                 a.mov(rsi, gs(CpuState::reg_offset(8)))?;
                 self.call_helper(&mut a, CTX_SYSCALL_FN)?;
                 a.mov(gs(CpuState::reg_offset(0)), rax)?; // X0 = return value
-                self.reload_all(&mut a)?;
+                self.reload_all(&mut a)?; // rbx is reloaded with guest X0
                 let reason = exit::SVC | ((*imm as u64) << 32);
-                let ret = 0u64; // syscall result is written into X0
-                self.exit_with(&mut a, reason, ret)?;
+                // ExitInfo.rdx must carry the syscall result as well: the
+                // constant 0 here used to make ExitReason::Svc.ret always 0.
+                a.mov(rdx, rbx)?;
+                a.mov(rax, reason)?;
+                self.return_to_host(&mut a)?;
             }
             IrOp::Mrs { rt, sysreg } => {
                 match sysreg {
                     SysReg::TpidrEl0 => { a.mov(rax, gs(OFF_TPIDR))?; }
-                    SysReg::TpidrroEl0 => { a.xor(rax, rax)?; }
+                    SysReg::TpidrroEl0 => { a.mov(rax, 0u64)?; }
                     SysReg::CntvctEl0 => { a.mov(rax, gs(OFF_CNTVCT))?; }
                     SysReg::CntfrqEl0 => { a.mov(rax, 19_200_000u64)?; }
                     SysReg::Nzcv => {
@@ -861,7 +1056,7 @@ impl Emitter {
                     }
                     SysReg::Fpcr => { a.mov(rax, gs32(OFF_FPCR))?; }
                     SysReg::Fpsr => { a.mov(rax, gs32(OFF_FPSR))?; }
-                    SysReg::Other(_) => { a.xor(rax, rax)?; }
+                    SysReg::Other(_) => { a.mov(rax, 0u64)?; }
                 }
                 self.store_reg(&mut a, *rt, rax)?;
             }
@@ -987,19 +1182,79 @@ impl Emitter {
                     a.movdqu(slot(*vd), xmm0)?;
                 }
             }
-            IrOp::NeonLoad { vt, base, disp, size } => {
-                if *size != 16 { return Err(JitError::Unsupported("NeonLoad size")); }
+            IrOp::NeonStorePair { vt, vt2, base, disp, mode } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
-                a.movdqu(xmm0, xmmword_ptr(rdx + *disp))?;
+                if *mode == 1 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rdx)?;
+                }
+                a.movdqu(xmm0, slot(*vt))?;
+                a.movdqu(xmmword_ptr(rdx), xmm0)?;
+                a.movdqu(xmm1, slot(*vt2))?;
+                a.movdqu(xmmword_ptr(rdx + 16i64), xmm1)?;
+                if *mode == 2 {
+                    a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rsi)?;
+                }
+            }
+            IrOp::NeonLoadPair { vt, vt2, base, disp, mode } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                if *mode == 1 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rdx)?;
+                }
+                a.movdqu(xmm0, xmmword_ptr(rdx))?;
+                a.movdqu(xmm1, xmmword_ptr(rdx + 16i64))?;
                 a.movdqu(slot(*vt), xmm0)?;
+                a.movdqu(slot(*vt2), xmm1)?;
+                if *mode == 2 {
+                    a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rsi)?;
+                }
+            }
+            IrOp::NeonDup { vd, rn } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                a.movzx(eax, al)?; // only the low byte is replicated
+                a.movd(xmm0, eax)?;
+                a.punpcklbw(xmm0, xmm0)?;
+                a.punpcklwd(xmm0, xmm0)?;
+                a.punpckldq(xmm0, xmm0)?;
+                a.punpcklqdq(xmm0, xmm0)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonMovFrom { rt, vn } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movq(rax, xmm0)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::NeonLoad { vt, base, disp, size } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                if *size == 16 {
+                    a.movdqu(xmm0, xmmword_ptr(rdx + *disp))?;
+                    a.movdqu(slot(*vt), xmm0)?;
+                } else if *size == 8 {
+                    a.movq(xmm0, qword_ptr(rdx + *disp))?;
+                    a.movq(qword_ptr(r14 + (CTX_VREGS + (*vt as usize & 31) * 16) as i32), xmm0)?;
+                } else {
+                    return Err(JitError::Unsupported("NeonLoad size"));
+                }
             }
             IrOp::NeonStore { vt, base, disp, size } => {
-                if *size != 16 { return Err(JitError::Unsupported("NeonStore size")); }
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
-                a.movdqu(xmm0, slot(*vt))?;
-                a.movdqu(xmmword_ptr(rdx + *disp), xmm0)?;
+                if *size == 16 {
+                    a.movdqu(xmm0, slot(*vt))?;
+                    a.movdqu(xmmword_ptr(rdx + *disp), xmm0)?;
+                } else if *size == 8 {
+                    a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vt as usize & 31) * 16) as i32))?;
+                    a.movq(qword_ptr(rdx + *disp), xmm0)?;
+                } else {
+                    return Err(JitError::Unsupported("NeonStore size"));
+                }
             }
             IrOp::Raw(insn) => {
                 self.cur_op = IrOpName::Raw;
@@ -1028,19 +1283,23 @@ impl Emitter {
         if flags.flags_written {
             if let Ok(v) = i32::try_from(imm as i64) {
                 if add { a.add(dst, v)?; } else { a.sub(dst, v)?; }
-                self.carry_inverted = !add;
             } else {
                 a.mov(rcx, imm)?;
                 if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
-                self.carry_inverted = !add;
             }
+            self.carry_inverted = !add;
             self.flags_live = true;
-        } else if add {
-            let v = imm as i32;
-            a.lea(dst, qword_ptr(dst + v))?;
         } else {
-            let v = (imm as i64) as i32;
-            a.lea(dst, qword_ptr(dst + v))?;
+            // LEA disp32 is sign-extended; only use it when the full 64-bit
+            // delta fits. Otherwise materialise the immediate (flags are dead
+            // on this path, so clobbering EFLAGS is harmless).
+            let delta = if add { imm as i64 } else { (imm as i64).wrapping_neg() };
+            if let Ok(v) = i32::try_from(delta) {
+                a.lea(dst, qword_ptr(dst + v))?;
+            } else {
+                a.mov(rcx, imm)?;
+                if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
+            }
         }
         Ok(())
     }
@@ -1164,6 +1423,21 @@ impl Emitter {
 #[derive(Clone, Copy)]
 enum NeonInt { Add, Sub, Mul }
 
+/// Apply the AArch64 register-offset extend/shift to an index in `rcx`.
+fn extend_index(a: &mut CodeAssembler, extend: u8, amount: u32) -> Result<(), JitError> {
+    match extend {
+        0 => {} // LSL: handled by the caller's shift amount
+        1 => { a.mov(ecx, ecx)?; } // UXTW
+        2 => { a.movsxd(rcx, ecx)?; } // SXTW
+        3 => {} // SXTX: 64-bit value, no extension
+        _ => return Err(JitError::Unsupported("index extend")),
+    }
+    if amount != 0 {
+        a.shl(rcx, amount)?;
+    }
+    Ok(())
+}
+
 fn load_mem(
     a: &mut CodeAssembler,
     dst: AsmRegister64,
@@ -1206,9 +1480,11 @@ fn store_mem(
 pub(crate) fn emit_block(block: &IrBlock, features: CpuFeatures) -> Result<EmitOutput, JitError> {
     let mut e = Emitter::new(block, features);
     e.prologue()?;
-    for op in &block.ops {
+    for (index, op) in block.ops.iter().enumerate() {
         e.pc_map.push((e.code.len() as u32, e.cur_pc));
-        e.emit_op(op)?;
+        e.emit_op(op).map_err(|err| {
+            JitError::Iced(format!("op {index} at {:#x} ({op:?}): {err:?}", e.cur_pc))
+        })?;
         e.cur_pc += 4;
     }
     let fallthrough = e.cur_pc;
