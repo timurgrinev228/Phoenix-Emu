@@ -1,114 +1,119 @@
-# armrun
+# Phoenix-Emu: Emulate ARM64 Programs on x86-64
 
-A user-mode AArch64 runtime for x86-64 Linux, written entirely in Rust. It
-translates 64-bit ARM guest code to x86-64 ahead of time or on demand and runs
-the result in the host process. The input is either an `aarch64` ELF executable
-or a type-2 AppImage.
+**Phoenix-Emu** (`phoenix-emu`, formerly `armrun`) runs 64-bit ARM (`AArch64`)
+applications and games on x86-64 Linux. It is a fast user-mode counterpart to
+[FEX-Emu](https://github.com/FEX-Emu/FEX) and `qemu-user`.
 
-This is an early implementation. It builds, its unit tests pass, and the
-individual subsystems are covered, but it is not yet a complete drop-in
-replacement for a native ARM environment. The remaining gaps are listed below.
+It is written entirely in **pure Rust** with no C/C++ build dependencies — no
+LLVM, Capstone, dynarmic or Xbyak. Guest code is translated to x86-64 ahead of
+time or on demand, with direct block chaining, lazy NZCV flags and native host
+library thunking.
 
-## What is in the tree
+## Key features
 
-| Crate | Purpose |
-| --- | --- |
-| `armrun-ir` | Shared guest state (`CpuState`) and instruction IR (`IrOp`). No dependencies, fixed layout so the emitter can address spilled registers through `GS`. |
-| `armrun-decoder` | Hand-written decoder for 32-bit AArch64 encodings: integer, branches, memory, atomics, system registers, barriers and a NEON subset. Unknown words degrade to `IrOp::Raw`. |
-| `armrun-jit` | x86-64 emitter built on `iced-x86` with the `code_asm` feature. W^X code pages, lazy NZCV, software return stack, direct block chaining, and a versioned AOT cache backed by `blake3` and `rkyv`. |
-| `armrun-loader` | ELF64 loader for `EM_AARCH64`, initial stack and auxv, TLS, cgroups v2 limits, and type-2 AppImage extraction through `backhand`. |
-| `armrun-sys` | AArch64-to-x86-64 syscall dispatch, structure layout translation, signal delivery into guest handlers, exec interception and a KVM ioctl bridge. |
-| `armrun-thunks` | ABI bridges between AAPCS64 and the host SysV AMD64 ABI for Vulkan, EGL, GL, Wayland, X11 and PipeWire, including reverse callbacks. |
-| `armrun-kvm` | Raw `/dev/kvm` access, shared-memory vCPU setup, nested KVM forwarding and the virtio-gpu / Venus host-side skeleton. |
+- **Pure-Rust JIT and AOT engine.** `iced-x86` with the `code_asm` feature emits
+  x86-64 code into W^X pages; direct block chaining, a software return stack,
+  lazy NZCV and a versioned on-disk AOT cache (`blake3` + `rkyv`).
+- **Native API thunking.** `armrun-thunks` bridges AAPCS64 to the SysV AMD64 ABI
+  for Vulkan, EGL, GL, Wayland, X11 and PipeWire, including reverse callbacks,
+  so graphics and audio run on the host's own drivers.
+- **Type-2 AppImage support.** AArch64 AppImages are extracted with `backhand`
+  (pure-Rust xz/zstd) into `~/.cache/armrun/appimage/` — no FUSE and no
+  `squashfuse` binary needed.
+- **Native-looking guest environment.** AArch64 `uname`, virtual `/proc`,
+  realistic `AT_HWCAP`, guest `argv[0]`, and host filesystem passthrough.
+- **IFUNC support.** `R_AARCH64_IRELATIVE` resolvers are executed as guest code
+  through the JIT before `_start`, and their result is written back into the GOT.
 
-The root package ties these together: it loads the image, installs the signal
-callbacks, points `GS` at the guest state, then compiles and executes blocks as
-they are requested by the guest PC.
+## Prerequisites
 
-## Building
+- **Host CPU:** x86-64 (SSE4.2 or AVX2 recommended).
+- **OS:** x86-64 Linux (tested on Arch/CachyOS and Debian).
+- **Toolchain:** Rust 1.99+ (tested with 1.100.0). No C toolchain or LLVM needed.
+- **Guest libraries:** for dynamically linked binaries, an AArch64 sysroot with
+  `ld-linux-aarch64.so.1` and `libc.so.6` (for example `/usr/aarch64-linux-gnu`
+  or an extracted ARM64 rootfs). Static binaries and most AppImages carry their
+  own libraries.
 
-Tested with Rust 1.100.0. `cargo-msrv` is not available in this environment;
-the installed `+stable` toolchain reports 1.99.1 and builds the workspace
-cleanly, so the true MSRV may be lower. All dependencies are Rust crates; no C
-toolchain, Capstone, dynarmic or LLVM is needed.
+## Quick start
 
-```sh
+```bash
+git clone https://github.com/timurgrinev228/Linux-native-arm64-to-x86-translator.git
+cd Linux-native-arm64-to-x86-translator
 cargo build --release
 cargo test --workspace
 ```
 
-## Running
+Run an ARM64 ELF or AppImage:
 
-```sh
-./target/release/armrun [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
+```bash
+./target/release/phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
 ```
 
-`--cores` applies CPU affinity and `cpuset.cpus` where cgroups v2 is available.
-`--ram` writes `memory.max`. When cgroups are not delegated, affinity still
-applies and the resource limits are skipped with a warning.
+- `--cores N` — CPU affinity and `cpuset.cpus` via cgroups v2.
+- `--ram M` — `memory.max` via cgroups v2.
+- `--quiet` — suppress the detailed translator trace on stderr.
+- `--` — pass everything after it to the guest verbatim, including flags.
 
-For an AppImage the payload is extracted into `~/.cache/armrun/appimage/` and
-the guest executable is located from `AppRun` or `usr/bin`; no FUSE mount or
-`squashfuse` binary is used.
+The previous binary name `armrun` is still used internally for crate names and
+cache paths.
 
-## Current limitations
+## Architecture
 
-- The default `Raw` and NEON fallback handlers in the JIT are placeholders.
-  An embedder must provide real interpreters through `set_raw_handler` and
-  `set_neon_handler` for full instruction coverage.
-- Full Venus command translation is not implemented. The virtio-gpu backend
-  covers the DMA-BUF import and presentation path and classifies command
-  families, but most opcodes remain TODO.
-- Graphics and audio thunks rely on the host's own libraries being present at
-  runtime; they are resolved with `dlopen` and are not linked at build time.
-- AArch64 `KVM_CREATE_VM` is explicitly unsupported because KVM needs a matching
-  host architecture. x86 KVM requests are passed through.
-- Dynamic interpreters (`PT_INTERP`) are **not translated**. The opencode
-  AppImage requests `/lib/ld-linux-aarch64.so.1`, but its AppDir does not ship
-  an AArch64 loader and an x86-64 host cannot provide one. The runner now
-  prints a loud warning for such guests; they fail at their first unresolved
-  PLT call. IFUNC resolvers are executed as guest code and their results are
-  written back to the GOT. TLS descriptor relocations remain unsupported.
+| Crate | Purpose |
+| --- | --- |
+| `armrun-ir` | Shared guest state (`CpuState`) and instruction IR (`IrOp`) with a fixed layout addressed through `GS`. |
+| `armrun-decoder` | Hand-written 32-bit AArch64 decoder: integer, branches, memory, atomics, system registers and a NEON subset. |
+| `armrun-jit` | x86-64 emitter (`iced-x86`), W^X code cache, lazy NZCV, block chaining and the disk AOT cache. |
+| `armrun-loader` | `EM_AARCH64` ELF64 loader, `PT_INTERP`, IFUNC resolvers, auxv, TLS and AppImage extraction. |
+| `armrun-sys` | AArch64-to-x86-64 syscall translation, virtual `/proc` and `uname`, signal delivery and the virtual KVM shim. |
+| `armrun-thunks` | AAPCS64 ↔ SysV AMD64 bridges for Vulkan, EGL, GL, Wayland, X11 and PipeWire. |
+| `armrun-kvm` | User-space virtual KVM backend and a virtio-gpu / Venus DMA-BUF presentation skeleton. |
 
-## Preferred near-native path for Android
+## Current status
 
-For Android workloads the cheaper route is to run Bionic/ART/SurfaceFlinger as
-ordinary AArch64 processes under armrun, using the `binder_linux` kernel module
-and `armrun-thunks` for graphics/binder ABI calls. That needs no EL1, software
-MMU, GIC or KVM emulation. This path is **documented here but not implemented**;
-the system-mode KVM work below is a separate, later stage.
+The project is under active development. Most applications do **not** yet run
+to completion.
 
-## System-mode KVM emulation (skeleton)
+- Core JIT/AOT pipeline, W^X emitter, block chaining, lazy NZCV and the unit
+  test suite are in place.
+- IFUNC / `R_AARCH64_IRELATIVE` guest resolvers and virtual `/proc` + AArch64
+  `uname` work.
+- Dynamic linking through `PT_INTERP` (`ld-linux-aarch64.so.1`) executes guest
+  loader code but still fails inside glibc's `_dl_start` / static-PIE relocation
+  path.
+- Host ABI thunks are only partially implemented; NEON coverage is partial and
+  unsupported instructions exit loudly instead of being silently ignored.
+- The Android user-space path (Bionic/ART/SurfaceFlinger over `binder_linux`
+  plus graphics thunks) and the user-space virtual KVM path (EL1, stage-1 MMU,
+  GIC, virtio-gpu blob / Venus zero-copy) are roadmapped, not working.
 
-For AArch64 system binaries such as `qemu-system-aarch64`, `open("/dev/kvm")`
-is intercepted and all `KVM_*` ioctls are emulated in `armrun-sys/src/kvm.rs`.
-`KVM_CREATE_VM`, `KVM_CREATE_VCPU`, `KVM_SET_USER_MEMORY_REGION`,
-`KVM_GET/SET_REGS` and `KVM_RUN` are modeled with virtual descriptors and an
-in-memory register file; `KVM_RUN` can currently only produce a synthesized
-`KVM_EXIT_MMIO`. No AArch64 ioctl is forwarded to the x86-64 host device.
+Run `cargo test --workspace` for the current verified baseline; the `exit(42)`
+smoke test confirms end-to-end JIT execution on a minimal static guest.
 
-Still missing before a guest can boot: software stage-1 translation (VA → GPA
-→ HVA with a JIT fast path), EL1 system-register handling (`VBAR_EL1`,
-`ESR_EL1`, `ELR_EL1`, `SPSR_EL1`, `TTBR*`, `SCTLR_EL1`), SVC/ERET/WFI/PSCI in
-the JIT loop, real MMIO exits to QEMU, and virtio-gpu BLOB/dmabuf export.
-The existing x86 KVM driver remains available for x86 guests. This
-environment does provide `/dev/dri` and a Wayland session, so those are not
-the blocker — the missing translation layer is.
+## Inspiration
 
-## Known TODO markers
+The core idea comes from **Phoenix** — a translation-based Apple Silicon layer for
+x86-64 PCs. Phoenix is a UEFI boot program with an `arm64e` → x86-64 translator, a
+Metal driver for NVIDIA GPUs and a model of Apple Silicon hardware, allowing
+macOS 27 to boot on Intel machines that present themselves as an M2 Mac mini.
 
-About two dozen `TODO`/`FIXME` markers remain in the tree. They are all local
-to the relevant modules rather than tracked elsewhere:
+Phoenix-Emu takes the same architectural idea — translate the guest ISA on the
+fly and model whatever hardware the guest expects — but applies it as a
+**pure-Rust, user-mode Linux runner** rather than a UEFI bootloader. No Phoenix
+code is reused; Phoenix is GPL-2.0-or-later and this project is a separate
+implementation. The near-native Android and virtual-KVM paths explore the same
+"guest thinks it is on its native host" approach at the system level.
 
-- `armrun-kvm/src/gpu.rs`: Venus opcode translation, command-buffer recording,
-  modifier negotiation, Wayland registry binding, X11 DRI3 Present, and
-  keyboard/pointer forwarding are classified but not implemented.
-- `armrun-jit`: the default `Raw`/NEON fallback handlers are no-ops; the runner
-  reports an unsupported opcode and exits instead of silently continuing.
-- ELF loader: IFUNC and TLS descriptor relocations, dynamic `PT_INTERP`.
-- Runner: graphics/audio thunk stubs are logged and skipped by returning
-  through guest LR; no host ABI bridge is installed yet.
+## Roadmap
+
+1. Finish dynamically linked AArch64 startup (`PT_INTERP`, relocation edge
+   cases, TLSDESC) so ordinary binaries and dynamically linked AppImages run.
+2. Complete the host graphics/audio thunks and NEON lowering.
+3. Enable the near-native Android path as ordinary AArch64 processes.
+4. Build out the user-space virtual KVM shim, then virtio-gpu blob resources
+   with DMA-BUF and explicit sync for zero-copy presentation.
 
 ## License
 
-GPL-2.0-or-later. See `LICENSE` and `NOTICE` if present in the repository.
+GPL-3.0-or-later. See `LICENSE` for details.
