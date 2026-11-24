@@ -509,6 +509,27 @@ fn strrchr_bit_chain_detects_terminator() {
 }
 
 #[test]
+fn strlen_cmeq8_zero_detection_chain() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    // v0 = all zeroes (search char), v1 = 16 zero bytes from memory.
+    for i in 0..16 {
+        jit.context.vregs[i] = 0;
+        jit.context.vregs[16 + i] = 0;
+    }
+    let ops = vec![
+        IrOp::NeonCmeq8 { vd: 3, vn: 1, vm: 0 },
+        IrOp::NeonCmp { vd: 2, vn: 3, vm: 1, lanes: 16, kind: 3, signed: false },
+        IrOp::NeonUmaxp { vd: 5, vn: 2, vm: 2, lanes: 16 },
+        IrOp::FmovToGpr { rd: 1, vn: 5, wide: true },
+    ];
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_ne!(state.x[1], 0, "CMEQ8 chain must detect a zero byte");
+}
+
+#[test]
 fn neon_addhn_narrows_with_high_half_cleared() {
     use ir::IrOp;
     let code = emit(vec![IrOp::NeonAddhn {
