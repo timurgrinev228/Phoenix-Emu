@@ -326,13 +326,21 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 let _ = shift;
                 let wide = (word & 0x8000_0000) != 0;
                 if setflags && rd == 31 {
-                    return Some(IrOp::Cmp { rn, rm, wide }); // CMP (shifted register)
+                    return Some(IrOp::Cmp {
+                        rn, rm, wide, shift_kind: shift as u8, amount: imm6,
+                    });
                 }
                 let flags = if setflags { flags_set(sub) } else { flags_none() };
                 return Some(if sub {
                     IrOp::SubReg { rd, rn, rm, flags, wide }
                 } else {
                     IrOp::AddReg { rd, rn, rm, flags, wide }
+                });
+            }
+            if setflags && rd == 31 && imm6 < 64 {
+                return Some(IrOp::Cmp {
+                    rn, rm, wide: (word & 0x8000_0000) != 0,
+                    shift_kind: shift as u8, amount: imm6,
                 });
             }
             // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
@@ -735,17 +743,18 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
     if top == 0x2D00_0000 || top == 0x2C00_0000 {
         let size = field(word, 30, 0x3);
         let mode = field(word, 23, 0x3);
-        if size == 2 && (mode == 1 || mode == 2 || mode == 3) {
-            let disp = sx(field(word, 15, 0x7F) as u64, 7) * 16;
+        let elem_bytes = match size { 0 => 4u64, 1 => 8, 2 => 16, _ => 0 };
+        if elem_bytes != 0 && (mode == 1 || mode == 2 || mode == 3) {
+            let disp = sx(field(word, 15, 0x7F) as u64, 7) * elem_bytes as i64;
             let vt = (word & 0x1F) as u8;
             let vt2 = field(word, 10, 0x1F) as u8;
             let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
             let load = (word & 0x0040_0000) != 0;
             let mode = match mode { 1 => 2, 3 => 1, _ => 0 }; // post=2, pre=1
             return Some(if load {
-                IrOp::NeonLoadPair { vt, vt2, base, disp, mode }
+                IrOp::NeonLoadPair { vt, vt2, base, disp, mode, elem_bytes: elem_bytes as u32 }
             } else {
-                IrOp::NeonStorePair { vt, vt2, base, disp, mode }
+                IrOp::NeonStorePair { vt, vt2, base, disp, mode, elem_bytes: elem_bytes as u32 }
             });
         }
         return Some(IrOp::Raw(word));
@@ -789,6 +798,7 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         let scale: i64 = match opc {
             0 => 4,
             2 => 8,
+            1 => return Some(IrOp::Raw(word)), // LDPSW needs sign extension
             _ => return Some(IrOp::Raw(word)),
         };
         let disp = sx(field(word, 15, 0x7F) as u64, 7) * scale;
@@ -797,12 +807,12 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
         let load = (word & 0x0040_0000) != 0;
         return Some(match (mode, load) {
-            (0b01, false) => IrOp::StorePairPost { rt, rt2, base, disp },
-            (0b01, true) => IrOp::LoadPairPost { rt, rt2, base, disp },
-            (0b10, false) => IrOp::StorePair { rt, rt2, base, disp },
-            (0b10, true) => IrOp::LoadPair { rt, rt2, base, disp },
-            (0b11, false) => IrOp::StorePairPre { rt, rt2, base, disp },
-            (0b11, true) => IrOp::LoadPairPre { rt, rt2, base, disp },
+            (0b01, false) => IrOp::StorePairPost { rt, rt2, base, disp, size: scale as u32 },
+            (0b01, true) => IrOp::LoadPairPost { rt, rt2, base, disp, size: scale as u32 },
+            (0b10, false) => IrOp::StorePair { rt, rt2, base, disp, size: scale as u32 },
+            (0b10, true) => IrOp::LoadPair { rt, rt2, base, disp, size: scale as u32 },
+            (0b11, false) => IrOp::StorePairPre { rt, rt2, base, disp, size: scale as u32 },
+            (0b11, true) => IrOp::LoadPairPre { rt, rt2, base, disp, size: scale as u32 },
             _ => IrOp::Raw(word),
         });
     }
@@ -832,6 +842,14 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vn: field(word, 5, 0x1F) as u8,
             lanes: 16u8 >> field(word, 22, 0x3),
         });
+    }
+
+    // ---- MOVI Vd.16B, #imm8 (8-bit replicated immediate) -------------------
+    if (word & 0x0F00_0000) == 0x0F00_0000 && field(word, 12, 0xF) == 0xE {
+        let imm8 = (((word >> 16) & 7) as u8) << 5
+            | (((word >> 8) & 3) as u8) << 3
+            | ((word >> 5) & 7) as u8;
+        return Some(IrOp::NeonMovImm { vd: (word & 0x1F) as u8, imm8 });
     }
 
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
@@ -869,6 +887,8 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (false, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 1 }, // ORR
             (true, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 2 },  // EOR
             (true, 0x07) if size == 1 => IrOp::NeonBitwise { vd, vn, vm, op: 3 },  // BSL
+            (true, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 4 },  // BIT
+            (false, 0x07) if size == 3 => IrOp::NeonBitwise { vd, vn, vm, op: 5 }, // BIF
             (true, 0x29) if (size & 2) != 0 => IrOp::NeonUminp {
                 vd, vn, vm, lanes: if (size & 1) == 0 { 16 } else { 8 },
             }, // UMINP
@@ -996,17 +1016,25 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             let rm = field(word, 16, 0x1F) as RegIndex;
             let option = field(word, 13, 0x7);
             let s = (word & 0x1000) != 0;
-            if size_bits == 0 && opc >= 2 {
-                let scale = if s { 4 } else { 0 };
-                return Some(IrOp::NeonStoreReg { vt, base, index: rm, lsl: scale, store: opc == 2 });
-            }
+            let bytes = match size_bits {
+                0 if opc >= 2 => 16u32,
+                2 => 4,
+                3 => 8,
+                _ => return Some(IrOp::Raw(word)),
+            };
+            let scale = if s { (bytes.trailing_zeros() - 2) as u32 } else { 0 };
+            return Some(IrOp::NeonStoreReg {
+                vt, base, index: rm, lsl: scale, store: opc == 2, size: bytes,
+            });
             let _ = option;
             return Some(IrOp::Raw(word));
         }
-        let (size, load) = if size_bits == 3 && opc <= 1 {
-            (8u32, opc == 1)
+        let (size, load) = if size_bits == 3 {
+            (8u32, opc & 1 == 1)
+        } else if size_bits == 2 {
+            (4u32, opc & 1 == 1)
         } else if size_bits == 0 && opc >= 2 {
-            (16u32, opc == 3)
+            (16u32, opc & 1 == 1)
         } else {
             return Some(IrOp::Raw(word));
         };
@@ -1052,7 +1080,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
 /// (reads flags, writes flags, op exists only to compute flags).
 fn flag_behavior(op: &IrOp) -> (bool, bool, bool) {
     match op {
-        IrOp::BCond { .. } | IrOp::Csel { .. } | IrOp::Cset { .. } => (true, false, false),
+        IrOp::BCond { .. } | IrOp::Csel { .. } | IrOp::Cset { .. } | IrOp::CsInc { .. } | IrOp::CcmpImm { .. } => (true, false, false),
         IrOp::Cmp { .. } => (false, true, true),
         IrOp::Mrs { sysreg: SysReg::Nzcv, .. } => (true, false, false),
         IrOp::Msr { sysreg: SysReg::Nzcv, .. } => (false, true, false),
@@ -1229,7 +1257,7 @@ mod tests {
     fn w_register_alu_is_marked_narrow() {
         assert!(matches!(d(0x0b05_0004), IrOp::AddReg { rd: 4, rn: 0, rm: 5, wide: false, .. }));
         assert!(matches!(d(0x4b00_00c4), IrOp::SubReg { rd: 4, rn: 6, rm: 0, wide: false, .. }));
-        assert!(matches!(d(0x6b05_009f), IrOp::Cmp { rn: 4, rm: 5, wide: false }));
+        assert!(matches!(d(0x6b05_009f), IrOp::Cmp { rn: 4, rm: 5, wide: false, .. }));
         assert!(matches!(d(0x529f_ffe6), IrOp::Movz { rd: 6, imm: 0xffff, wide: false, .. }));
         assert!(matches!(d(0x72bf_ffe6), IrOp::Movk { rd: 6, imm: 0xffff, shift: 16, wide: false }));
         assert!(matches!(d(0x129f_ffe6), IrOp::Movn { rd: 6, imm: 0xffff_0000, wide: false }));
@@ -1361,9 +1389,9 @@ mod tests {
         // Pre/post-indexed writeback has no IR representation.
         assert!(matches!(d(0xf81f8c20), IrOp::StorePre { rt: 0, base: 1, disp: -8, size: 8 }));
         assert!(matches!(d(0xf8008420), IrOp::StorePost { rt: 0, base: 1, disp: 8, size: 8 }));
-        assert!(matches!(d(0xa9400440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 0 }));
-        assert!(matches!(d(0xa9410440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 16 }));
-        assert!(matches!(d(0xa9bf0440), IrOp::StorePairPre { rt: 0, rt2: 1, base: 2, disp: -16 }));
+        assert!(matches!(d(0xa9400440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 0, .. }));
+        assert!(matches!(d(0xa9410440), IrOp::LoadPair { rt: 0, rt2: 1, base: 2, disp: 16, .. }));
+        assert!(matches!(d(0xa9bf0440), IrOp::StorePairPre { rt: 0, rt2: 1, base: 2, disp: -16, .. }));
         assert!(matches!(d(0x10000200), IrOp::Adr { rd: 0, target } if target == PC + 64));
         // adrp x0, #4096: immlo=1, page offset = 0x1000.
         assert!(matches!(d(0xb0000000), IrOp::Adr { rd: 0, target } if target == (PC & !0xFFF) + 0x1000));
@@ -1377,11 +1405,11 @@ mod tests {
         // instruction but must be the SP sentinel in the IR.
         assert!(matches!(
             d(0xa9bd7bfd),
-            IrOp::StorePairPre { rt: 29, rt2: 30, base: 32, disp: -48 }
+            IrOp::StorePairPre { rt: 29, rt2: 30, base: 32, disp: -48, .. }
         ));
         assert!(matches!(
             d(0xa8c37bfd),
-            IrOp::LoadPairPost { rt: 29, rt2: 30, base: 32, disp: 48 }
+            IrOp::LoadPairPost { rt: 29, rt2: 30, base: 32, disp: 48, .. }
         ));
         assert!(matches!(d(0xa90153f3), IrOp::StorePair { base: 32, disp: 16, .. }));
         // Negative BL: bit 25 belongs to the immediate, not the opcode.
@@ -1438,7 +1466,7 @@ mod tests {
         // str q0, [x0, x3] = 0x3ca36800
         assert!(matches!(
             d(0x3ca3_6800),
-            IrOp::NeonStoreReg { vt: 0, base: 0, index: 3, lsl: 0, store: true }
+            IrOp::NeonStoreReg { vt: 0, base: 0, index: 3, lsl: 0, store: true, .. }
         ));
         // stur q0, [x5, #-16] = 0x3c9f00a0
         assert!(matches!(
