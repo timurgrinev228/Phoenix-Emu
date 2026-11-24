@@ -555,10 +555,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     }
 
     // ---- MADD / MSUB: rd = ra +/- rn * rm --------------------------------
-    // sf op 0 11011 Rm Ra Rn Rd
+    // sf op 0 11011 Rm Ra Rn Rd. MSUB is selected by bit 15, not bit 30:
+    // `madd w0,w0,w3,w26` is 0x1b036800 and `msub` is 0x1b03e800. Reading
+    // bit 30 made every MSUB behave as MADD, so GNU-hash bucket indexing in
+    // ld.so produced a wild pointer instead of `h % nbuckets`.
     if (word & 0x1F00_0000) == 0x1B00_0000 {
         let sf = (word & 0x8000_0000) != 0;
-        let sub = (word & 0x4000_0000) != 0;
+        let sub = (word & 0x0000_8000) != 0;
         let rd = (word & 0x1F) as RegIndex;
         let rn = field(word, 5, 0x1F) as RegIndex;
         let ra = field(word, 10, 0x1F) as RegIndex;
@@ -1570,6 +1573,18 @@ mod tests {
         assert!(matches!(
             d(0x9b17_6eca),
             IrOp::Madd { rd: 10, rn: 22, rm: 23, ra: 27, sf: true, sub: false }
+        ));
+    }
+
+    #[test]
+    fn msub_is_not_decoded_as_madd() {
+        assert!(matches!(
+            d(0x1b03_e800), // msub w0, w0, w3, w26
+            IrOp::Madd { rd: 0, rn: 0, rm: 3, ra: 26, sf: false, sub: true }
+        ));
+        assert!(matches!(
+            d(0x1b03_6800), // madd w0, w0, w3, w26
+            IrOp::Madd { rd: 0, rn: 0, rm: 3, ra: 26, sf: false, sub: false }
         ));
     }
 

@@ -676,15 +676,26 @@ impl Emitter {
                 a.mov(rcx, acc)?;
                 if *sf {
                     a.imul_2(rax, rdx)?;
+                    if *sub {
+                        // MSUB is ra - rn*rm, not rn*rm - ra. GNU-hash
+                        // lookup relies on the remainder being positive.
+                        a.sub(rcx, rax)?;
+                        a.mov(rax, rcx)?;
+                    } else {
+                        a.add(rax, rcx)?;
+                    }
                 } else {
+                    a.mov(eax, eax)?;
+                    a.mov(edx, edx)?;
                     a.imul_2(eax, edx)?;
-                }
-                if *sub {
-                    a.sub(rax, rcx)?;
-                } else {
-                    a.add(rax, rcx)?;
-                }
-                if !*sf {
+                    a.mov(eax, eax)?;
+                    if *sub {
+                        a.mov(ecx, ecx)?;
+                        a.sub(ecx, eax)?;
+                        a.mov(eax, ecx)?;
+                    } else {
+                        a.add(eax, ecx)?;
+                    }
                     a.mov(eax, eax)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
