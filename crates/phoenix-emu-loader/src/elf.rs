@@ -490,7 +490,7 @@ pub fn try_load_elf(
         // standard sysroot (notably Android's /system/bin/linker64). The value
         // is a host path to an AArch64 ELF and must point at the real binary,
         // not a symlink whose target only exists inside the guest.
-        if let Some(loader) = std::env::var_os("ARMRUN_LOADER") {
+        if let Some(loader) = std::env::var_os("PHOENIX_EMU_LOADER") {
             candidates.insert(0, PathBuf::from(loader));
         }
         if let Some(appdir) = std::env::var_os("APPDIR") {
@@ -713,7 +713,7 @@ fn dependency_candidates(name: &str) -> Vec<PathBuf> {
         out.push(appdir.join("usr/lib").join(tail));
         out.push(appdir.join("lib").join(tail));
     }
-    if let Some(loader) = std::env::var_os("ARMRUN_LOADER") {
+    if let Some(loader) = std::env::var_os("PHOENIX_EMU_LOADER") {
         if let Some(dir) = PathBuf::from(loader).parent() {
             out.push(dir.join(tail));
             out.push(dir.join("../lib").join(tail));
