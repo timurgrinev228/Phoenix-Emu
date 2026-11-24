@@ -2390,6 +2390,40 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonDupElem { vd, vn, index, elem_bytes } => {
+                let off = (CTX_VREGS + (*vn as usize & 31) * 16
+                    + (*index as usize) * (*elem_bytes as usize)) as i32;
+                match *elem_bytes {
+                    8 => a.mov(rax, qword_ptr(r14 + off))?,
+                    4 => a.mov(eax, dword_ptr(r14 + off))?,
+                    2 => a.movzx(eax, word_ptr(r14 + off))?,
+                    1 => a.movzx(eax, byte_ptr(r14 + off))?,
+                    _ => return Err(JitError::Unsupported("NeonDupElem elem_bytes")),
+                }
+                match *elem_bytes {
+                    1 => {
+                        a.movd(xmm0, eax)?;
+                        a.punpcklbw(xmm0, xmm0)?;
+                        a.punpcklwd(xmm0, xmm0)?;
+                        a.punpckldq(xmm0, xmm0)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    2 => {
+                        a.movd(xmm0, eax)?;
+                        a.punpcklwd(xmm0, xmm0)?;
+                        a.punpckldq(xmm0, xmm0)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    4 => {
+                        a.movd(xmm0, eax)?;
+                        a.punpckldq(xmm0, xmm0)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    8 => { a.movq(xmm0, rax)?; a.punpcklqdq(xmm0, xmm0)?; }
+                    _ => unreachable!(),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonInsGpr { vd, rn, dst, elem_bytes } => {
                 let v = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, v)?;

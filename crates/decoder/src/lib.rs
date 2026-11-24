@@ -1090,6 +1090,22 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
 
+    // ---- DUP Vd.<T>, Vn.<T>[index] (vector element broadcast) ------------
+    if (word & 0xFFE0_FC00) == 0x0E00_0400 {
+        let imm5 = field(word, 16, 0x1F);
+        let elem_bytes = match imm5 { 1 => 1, 2 => 2, 4 => 4, 8 => 8, _ => 0 };
+        if elem_bytes != 0 {
+            let imm4 = field(word, 11, 0xF);
+            let index = if elem_bytes > 1 { imm4 / (elem_bytes / 2) } else { imm4 };
+            return Some(IrOp::NeonDupElem {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                index: index as u8,
+                elem_bytes: elem_bytes as u8,
+            });
+        }
+    }
+
     // ---- NEON bitwise EOR/AND/ORR/VBIC (vector 16B/8B) ---------------------
     // 0 Q 0 11100 Rm 00011 Rn Rd  (01110 with op codes in bits 12..11)
     if (word & 0xFF20_0000) == 0x2E00_0000 && (word & 0x0000_FC00) == 0x0000_1C00 {
