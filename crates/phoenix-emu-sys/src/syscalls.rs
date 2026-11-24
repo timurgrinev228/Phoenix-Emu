@@ -111,6 +111,10 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
     Some(match nr {
         g::READ => Forward { host_nr: raw::SYS_READ, name: "read" },
         g::WRITE => Forward { host_nr: raw::SYS_WRITE, name: "write" },
+        g::READV => Forward { host_nr: raw::SYS_READV, name: "readv" },
+        g::WRITEV => Forward { host_nr: raw::SYS_WRITEV, name: "writev" },
+        g::PREADV => Forward { host_nr: raw::SYS_PREADV, name: "preadv" },
+        g::PWRITEV => Forward { host_nr: raw::SYS_PWRITEV, name: "pwritev" },
         g::OPENAT => Translate { name: "openat" },
         g::CLOSE => Translate { name: "close" },
         GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
@@ -144,8 +148,11 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::ARCH_PRCTL => Unsupported { name: "arch_prctl (x86-only; 122 = sched_setaffinity)" },
         g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
         g::UNAME => Translate { name: "uname" },
-        // AArch64 __NR_getcwd = 79, same host number on x86_64.
-        79 => Forward { host_nr: 79, name: "getcwd" },
+        // AArch64 79 is newfstatat; forwarding it to host 79 (getcwd) made
+        // ld.so think the main executable did not exist.
+        79 => Translate { name: "newfstatat" },
+        // AArch64 getcwd is 17 (x86-64 uses 79 for getcwd).
+        17 => Forward { host_nr: 79, name: "getcwd" },
         _ => return None,
     })
 }
@@ -189,6 +196,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "close" => unsafe_close(a[0] as i32),
             "uname" => handle_uname(a),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
+            "newfstatat" => handle_newfstatat(a),
             "ioctl" => handle_ioctl(a),
             "epoll_create1" => raw::syscall1(raw::SYS_EPOLL_CREATE1, a[0]),
             "epoll_ctl" => handle_epoll_ctl(a),
@@ -369,6 +377,43 @@ unsafe fn handle_fstat(fd: i32, out: u64) -> i64 {
     };
     let g = host_stat_to_guest(&h);
     if memory::write_guest(out, &g as *const GuestStat as *const u8, core::mem::size_of::<GuestStat>()) != 0 {
+        return -(EFAULT as i64);
+    }
+    0
+}
+
+unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
+    // a = (dirfd, path, statbuf, flags). Resolve via openat + fstat so the
+    // guest struct layout stays in host_stat_to_guest().
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let cstr = match CStr::from_bytes_until_nul(&path) {
+        Ok(s) => s,
+        Err(_) => return -(EINVAL as i64),
+    };
+    let dirfd = if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
+        rustix::fs::CWD
+    } else {
+        // SAFETY: the guest supplied the fd; validity is its own concern.
+        BorrowedFd::borrow_raw(a[0] as i32)
+    };
+    let file = match rustix::fs::openat(
+        dirfd,
+        cstr,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(f) => f,
+        Err(e) => return -(e.raw_os_error() as i64),
+    };
+    let h = match rustix::fs::fstat(&file) {
+        Ok(s) => s,
+        Err(e) => return -(e.raw_os_error() as i64),
+    };
+    let g = host_stat_to_guest(&h);
+    if memory::write_guest(a[2], &g as *const GuestStat as *const u8, core::mem::size_of::<GuestStat>()) != 0 {
         return -(EFAULT as i64);
     }
     0
