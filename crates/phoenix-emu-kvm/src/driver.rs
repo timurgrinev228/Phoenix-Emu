@@ -406,7 +406,7 @@ impl VmRunner {
             let cb = callback.clone();
             let ctx = guest;
             handles.push(std::thread::Builder::new()
-                .name(format!("armrun-vcpu-{id}"))
+                .name(format!("phoenix-emu-vcpu-{id}"))
                 .spawn(move || vcpu_loop(vcpu, id, online, cb, ctx))
                 .map_err(|e| Error::Callback(e.to_string()))?);
         }
