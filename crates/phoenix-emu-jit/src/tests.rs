@@ -301,3 +301,24 @@ fn neon_addhn_narrows_with_high_half_cleared() {
     assert!(hex.contains("0f db"), "ADDHN must pack words to bytes: {hex}");
 }
 
+
+#[test]
+fn load_post_advances_base_by_byte_displacement() {
+    // `ldr x2, [x0], #8` must advance X0 by exactly 8. ld.so uses this to
+    // locate argv/envp when parsing the initial stack; a doubled displacement
+    // made it skip AT_PHDR and pass a NULL phdr to dl_main.
+    use phoenix_emu_sys::set_gs_base;
+    let words = [0x1122_3344_5566_7788u64, 0x99aa_bbcc_ddee_ff00];
+    let base = words.as_ptr() as u64;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = base;
+    unsafe { set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    let ops = vec![IrOp::LoadPost { rt: 2, base: 0, disp: 8, size: 8, signed: false }];
+    let b = block(ops);
+    jit.compile(&b).unwrap();
+    let reason = jit.enter(&mut state);
+    assert!(matches!(reason, ExitReason::BlockEnd(_)));
+    assert_eq!(state.x[2], words[0], "loaded value must come from [base]");
+    assert_eq!(state.x[0], base + 8, "post-index must advance by 8 bytes");
+}
