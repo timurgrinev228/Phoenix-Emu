@@ -1720,10 +1720,10 @@ impl Emitter {
                 self.spill_all(&mut a)?;
                 self.exit_with(&mut a, exit::HLT | ((*imm as u64) << 32), *imm as u64)?;
             }
-            IrOp::Ldxr { rt, base, acquire } => {
+            IrOp::Ldxr { rt, base, acquire, size } => {
                 self.spill_all(&mut a)?;
                 self.load_reg(&mut a, *base, rdx)?;
-                a.mov(rax, qword_ptr(rdx))?;
+                load_mem(&mut a, rax, rdx, 0, *size, false)?;
                 a.mov(gs(OFF_EXCL_ADDR), rdx)?;
                 // excl_val doubles as a scratch slot across the reload, so a
                 // hot destination register is not overwritten by reload_all.
@@ -1735,7 +1735,7 @@ impl Emitter {
                 a.mov(rax, gs(OFF_EXCL_VAL))?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
-            IrOp::Stxr { rs, rt, base, release } => {
+            IrOp::Stxr { rs, rt, base, release, size } => {
                 self.spill_all(&mut a)?;
                 self.load_reg(&mut a, *base, rdx)?;
                 self.load_reg(&mut a, *rt, rcx)?;
@@ -1745,7 +1745,13 @@ impl Emitter {
                 a.cmp(gs(OFF_EXCL_ADDR), rdx)?;
                 a.jne(fail)?;
                 if *release { a.lock().or(qword_ptr(rsp), 0i32)?; }
-                a.lock().cmpxchg(qword_ptr(rdx), rcx)?;
+                match *size {
+                    8 => { a.lock().cmpxchg(qword_ptr(rdx), rcx)?; }
+                    4 => { a.lock().cmpxchg(dword_ptr(rdx), ecx)?; }
+                    2 => { a.lock().cmpxchg(word_ptr(rdx), cx)?; }
+                    1 => { a.lock().cmpxchg(byte_ptr(rdx), cl)?; }
+                    _ => return Err(JitError::Unsupported("stxr size")),
+                }
                 // ZF=1 after a successful cmpxchg; setne yields 0/1 status.
                 a.setne(al)?;
                 a.movzx(rax, al)?;

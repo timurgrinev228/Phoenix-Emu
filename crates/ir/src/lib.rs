@@ -302,8 +302,8 @@ pub enum IrOp {
     Hlt { imm: u16 },
 
     // ---- atomics ----
-    Ldxr { rt: RegIndex, base: RegIndex, acquire: bool },
-    Stxr { rs: RegIndex, rt: RegIndex, base: RegIndex, release: bool },
+    Ldxr { rt: RegIndex, base: RegIndex, acquire: bool, size: u32 },
+    Stxr { rs: RegIndex, rt: RegIndex, base: RegIndex, release: bool, size: u32 },
     Cas { rs: RegIndex, rt: RegIndex, base: RegIndex, size: u32 },
 
     // ---- NEON (subset; see jit) ----

@@ -266,10 +266,11 @@ fn decode_exclusive(word: u32) -> Option<IrOp> {
 
     if !o0 {
         // LDXR / LDAXR / STXR / STLXR.
+        let size = 1u32 << size_bits;
         if l {
-            return Some(IrOp::Ldxr { rt, base, acquire: aq });
+            return Some(IrOp::Ldxr { rt, base, acquire: aq, size });
         }
-        return Some(IrOp::Stxr { rs, rt, base, release: aq });
+        return Some(IrOp::Stxr { rs, rt, base, release: aq, size });
     }
     if o2 {
         // CAS / CASA / CASL / CASAL.  The IR has no acquire/release flags
@@ -1697,10 +1698,13 @@ mod tests {
 
     #[test]
     fn golden_atomics_and_system() {
-        assert!(matches!(d(0xc85ffc20), IrOp::Ldxr { rt: 0, base: 1, acquire: true }));
-        assert!(matches!(d(0xc85f7c20), IrOp::Ldxr { rt: 0, base: 1, acquire: false }));
-        assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true }));
-        assert!(matches!(d(0xc8007c41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: false }));
+        assert!(matches!(d(0xc85ffc20), IrOp::Ldxr { rt: 0, base: 1, acquire: true, size: 8 }));
+        assert!(matches!(d(0xc85f7c20), IrOp::Ldxr { rt: 0, base: 1, acquire: false, size: 8 }));
+        assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true, size: 8 }));
+        assert!(matches!(d(0xc8007c41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: false, size: 8 }));
+        // 32-bit variants must not write eight bytes of the mutex word.
+        assert!(matches!(d(0x885f7c20), IrOp::Ldxr { rt: 0, base: 1, size: 4, .. }));
+        assert!(matches!(d(0x88007c22), IrOp::Stxr { rt: 2, base: 1, size: 4, .. }));
         assert!(matches!(d(0xc8a07c41), IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }));
         assert!(matches!(d(0xc8e07c41), IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }));
         assert!(matches!(d(0xc8a0fc41), IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }));
