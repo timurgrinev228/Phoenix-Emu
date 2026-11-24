@@ -195,6 +195,8 @@ pub enum IrOp {
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool, shift_kind: u8 },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
+    /// ADC / SBC with the incoming ARM carry bit.
+    AdcSbc { rd: RegIndex, rn: RegIndex, rm: RegIndex, sbc: bool, wide: bool },
     And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool, invert_rm: bool },
     /// Logical shifted-register form: op 0=AND, 1=ORR, 2=EOR, 3=ANDS.
     /// `shift_kind` is 0=LSL, 1=LSR, 2=ASR, 3=ROR; `amount` is imm6.
@@ -263,6 +265,8 @@ pub enum IrOp {
     /// LDRSB/LDRSH Wt: sign-extend a narrow byte/halfword to 32 bits, then
     /// zero-extend the W register into the host 64-bit register.
     LoadS32 { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
+    /// LDRSB/LDRSH Wt with a register offset.
+    LoadS32RegOff { rt: RegIndex, base: RegIndex, index: RegIndex, size: u32, extend: u8, amount: u32 },
     /// Post-indexed load: load from [base], then base += disp.
     LoadPost { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
     /// Pre-indexed load: base += disp, then load from [base].
@@ -366,8 +370,18 @@ pub enum IrOp {
     /// DUP Vd.<T>, Xn: broadcast a GPR element to all vector lanes.
     /// `elem_bytes` is 1/2/4/8 (B/H/S/D).
     NeonDup { vd: u8, rn: RegIndex, elem_bytes: u8 },
+    /// DUP Vd.8B, Wn: replicate a byte in the low 64 bits, zero the high half.
+    NeonDup8 { vd: u8, rn: RegIndex },
     /// DUP Vd.<T>, Vn.<T>[index]: broadcast one vector lane.
     NeonDupElem { vd: u8, vn: u8, index: u8, elem_bytes: u8 },
+    /// FMOV Vd.<T>, #imm: write the expanded IEEE bit pattern to a V register.
+    FmovFloatImm { vd: u8, bits: u64, size: u32 },
+    /// CMLT Vd.<T>, Vn.<T>, #0: signed less-than-zero lane mask.
+    NeonCmltZero { vd: u8, vn: u8, elem_bytes: u32 },
+    /// CMEQ Vd.8B, Vn.8B, Vm.8B (64-bit vector compare).
+    NeonCmeq8 { vd: u8, vn: u8, vm: u8 },
+    /// CNTB Xd: number of bytes in a vector register (fixed 16 here).
+    CntB { rd: RegIndex },
     /// INS Vd.<T>[index], Xn: insert a GPR element into one vector lane.
     NeonInsGpr { vd: u8, rn: RegIndex, dst: u8, elem_bytes: u8 },
     /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.

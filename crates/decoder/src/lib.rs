@@ -729,9 +729,12 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         }
 
         if subop == 0b000 && field(word, 10, 0x3F) == 0 {
-            // ADC / SBC.  No Adc/Sbc variant exists in ir; carry-in
-            // cannot be expressed by AddReg/SubReg, so fall back to Raw.
-            return Some(IrOp::Raw(word));
+            // ADC / SBC: rd = rn +/- rm +/- C.
+            return Some(IrOp::AdcSbc {
+                rd, rn, rm,
+                sbc: (word & 0x4000_0000) != 0,
+                wide: (word & 0x8000_0000) != 0,
+            });
         }
         if subop == 0b100 && (word & 0x0800) == 0 {
             let op = (word & 0x4000_0000) != 0;
@@ -825,6 +828,9 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
                 1 => IrOp::LoadRegOff { rt, base, index, size, signed: false, extend, amount },
                 2 if size_bits < 3 => IrOp::LoadRegOff {
                     rt, base, index, size, signed: true, extend, amount,
+                },
+                3 if size_bits < 2 => IrOp::LoadS32RegOff {
+                    rt, base, index, size, extend, amount,
                 },
                 _ => IrOp::Raw(word),
             });
@@ -965,19 +971,36 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         return Some(IrOp::NeonMovImm { vd: (word & 0x1F) as u8, imm8 });
     }
 
+    // ---- CNTB Xd: vector byte count ---------------------------------------
+    if (word & 0xFFFF_FC00) == 0x0420_E000 {
+        return Some(IrOp::CntB { rd: (word & 0x1F) as RegIndex });
+    }
+
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
+    // 64-bit three-source SIMD forms (Q=0) use 0x0E20_0000.
+    if (word & 0x3F20_FC00) == 0x2E20_8C00 && field(word, 10, 0x3F) == 0x23 {
+        return Some(IrOp::NeonCmeq8 {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+        });
+    }
     if (word & 0xDF20_0000) == 0x4E20_0000 {
-        let q = (word & 0x4000_0000) != 0; // bit30, must be 1 for 4S/2D/16B
+        let q = (word & 0x4000_0000) != 0;
+        let vd = (word & 0x1F) as u8;
+        let vn = field(word, 5, 0x1F) as u8;
+        let vm = field(word, 16, 0x1F) as u8;
         if !q {
+            // 64-bit vector forms used by Go's byte-string helpers.
+            if (word & 0x3F20_FC00) == 0x2E20_8C00 && field(word, 10, 0x3F) == 0x23 {
+                return Some(IrOp::NeonCmeq8 { vd, vn, vm });
+            }
             return Some(IrOp::Raw(word));
         }
         let u = (word & 0x2000_0000) != 0;
         let size = field(word, 22, 0x3);
         let opcode = field(word, 10, 0x3F);
-        let vd = (word & 0x1F) as u8;
-        let vn = field(word, 5, 0x1F) as u8;
-        let vm = field(word, 16, 0x1F) as u8;
         // Integer 3-source ops: size encodes the element width
         // (0=B, 1=H, 2=S, 3=D), so lanes = 16 >> size.
         let int_lanes = 16u8 >> size;
@@ -1060,8 +1083,14 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     // ---- DUP / UMOV between a vector and a general-purpose register --------
     // 4E010C20 = dup v0.16b, w1 ; 4E051C81 = mov x1, v0.d[0]. These appear in
     // glibc's memset and are pure byte/word moves, not real FP arithmetic.
-    if (word & 0xFFE0_FC00) == 0x4E00_0C00 {
+    if (word & 0x3FE0_FC00) == 0x0E00_0C00 {
         let imm5 = field(word, 16, 0x1F);
+        if imm5 == 0 {
+            return Some(IrOp::NeonDup8 {
+                vd: (word & 0x1F) as u8,
+                rn: field(word, 5, 0x1F) as RegIndex,
+            });
+        }
         let elem_bytes = match imm5 { 1 => 1, 2 => 2, 4 => 4, 8 => 8, _ => 0 };
         if elem_bytes != 0 {
             return Some(IrOp::NeonDup {
@@ -1090,8 +1119,49 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
 
+    // ---- CMLT Vd.<T>, Vn.<T>, #0 ------------------------------------------
+    if (word & 0xFFE0_FC00) == 0x0E20_A800 {
+        let size_bits = field(word, 22, 0x3);
+        return Some(IrOp::NeonCmltZero {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: 1u32 << size_bits,
+        });
+    }
+
+    // ---- FMOV scalar float immediate -------------------------------------
+    if (word & 0xFF20_FC00) == 0x1E20_1000 {
+        let ftype = field(word, 22, 0x3);
+        if ftype <= 1 {
+            let imm8 = field(word, 13, 0xFF) as u32;
+            let a = (imm8 >> 7) & 1;
+            let b = (imm8 >> 6) & 1;
+            let c = (imm8 >> 5) & 1;
+            let defgh = imm8 & 0x1F;
+            let mut bits: u64 = ((a << 31)
+                | (((!b) & 1) << 30)
+                | (if b != 0 { 0x1F << 25 } else { 0 })
+                | (c << 24)
+                | (defgh << 19)) as u64;
+            let size = if ftype == 0 { 4 } else {
+                // F64: exponent is 11 bits, the same significand fills the
+                // high mantissa bits.
+                let exp = if b != 0 { 0x7FFu64 } else { 0 };
+                bits = (bits & (1u64 << 63)) | (exp << 52) | ((bits & 0x7FFFFF) << 29);
+                8
+            };
+            return Some(IrOp::FmovFloatImm {
+                vd: (word & 0x1F) as u8,
+                bits,
+                size,
+            });
+        }
+    }
+
     // ---- DUP Vd.<T>, Vn.<T>[index] (vector element broadcast) ------------
-    if (word & 0xFFE0_FC00) == 0x0E00_0400 {
+    // Q (bit 30) selects 64-bit vs 128-bit destination but does not change
+    // the broadcast: `dup v30.8h, v30.h[0]` is 0x4E0207DE (Q=1).
+    if (word & 0x3FE0_FC00) == 0x0E00_0400 {
         let imm5 = field(word, 16, 0x1F);
         let elem_bytes = match imm5 { 1 => 1, 2 => 2, 4 => 4, 8 => 8, _ => 0 };
         if elem_bytes != 0 {
@@ -1592,9 +1662,8 @@ mod tests {
             d(0xda820020),
             IrOp::CsInc { rd: 0, rn: 1, rm: 2, cond: Cond::Eq, kind: 1 }
         ));
-        // ADC/SBC have no IrOp variant -> Raw.
-        assert!(matches!(d(0x9a020020), IrOp::Raw(0x9a020020)));
-        assert!(matches!(d(0xda020020), IrOp::Raw(0xda020020)));
+        assert!(matches!(d(0x9a020020), IrOp::AdcSbc { rd: 0, rn: 1, rm: 2, sbc: false, wide: true }));
+        assert!(matches!(d(0xda020020), IrOp::AdcSbc { rd: 0, rn: 1, rm: 2, sbc: true, wide: true }));
         assert!(matches!(
             d(0x9a820420),
             IrOp::CsInc { rd: 0, rn: 1, rm: 2, cond: Cond::Eq, kind: 0 }
@@ -1714,6 +1783,17 @@ mod tests {
             d(0x3c9f_00a0),
             IrOp::NeonStore { vt: 0, base: 5, disp: -16, size: 16, .. }
         ));
+    }
+
+    #[test]
+    fn go_runtime_simd_and_adc_forms_decode() {
+        assert!(matches!(d(0x9a0a0129), IrOp::AdcSbc { rd: 9, rn: 9, rm: 10, sbc: false, wide: true }));
+        assert!(matches!(d(0x1e2e1008), IrOp::FmovFloatImm { vd: 8, bits: 0x3f80_0000, size: 4 }));
+        assert!(matches!(d(0x0e20a800), IrOp::NeonCmltZero { vd: 0, vn: 0, elem_bytes: 1 }));
+        assert!(matches!(d(0x0e010d49), IrOp::NeonDup { vd: 9, rn: 10, elem_bytes: 1 }));
+        assert!(matches!(d(0x2e298d40), IrOp::NeonCmeq8 { vd: 0, vn: 10, vm: 9 }));
+        assert!(matches!(d(0x0420e3e8), IrOp::CntB { rd: 8 }));
+        assert!(matches!(d(0x38e86a6a), IrOp::LoadS32RegOff { rt: 10, base: 19, index: 8, size: 1, .. }));
     }
 
     #[test]

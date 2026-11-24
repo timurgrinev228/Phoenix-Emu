@@ -704,6 +704,26 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::AdcSbc { rd, rn, rm, sbc, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.flags_from_nzcv(&mut a, self.carry_inverted)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if *wide {
+                    if *sbc { a.sbb(rax, rdx)?; } else { a.adc(rax, rdx)?; }
+                } else {
+                    a.mov(eax, eax)?;
+                    a.mov(edx, edx)?;
+                    if *sbc { a.sbb(eax, edx)?; } else { a.adc(eax, edx)?; }
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.flags_live = true;
+                self.carry_inverted = false;
+                let _ = saved;
+            }
             IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
@@ -1465,6 +1485,20 @@ impl Emitter {
                     1 => a.movsx(eax, byte_ptr(rdx + *disp))?,
                     2 => a.movsx(eax, word_ptr(rdx + *disp))?,
                     _ => return Err(JitError::Unsupported("load signed 32 width")),
+                }
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::LoadS32RegOff { rt, base, index, size, extend, amount } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                let i = self.load_reg(&mut a, *index, rcx)?;
+                a.mov(rdx, b)?;
+                a.mov(rcx, i)?;
+                extend_index(&mut a, *extend, *amount)?;
+                a.lea(rdx, rdx + rcx)?;
+                match *size {
+                    1 => a.movsx(eax, byte_ptr(rdx))?,
+                    2 => a.movsx(eax, word_ptr(rdx))?,
+                    _ => return Err(JitError::Unsupported("load signed 32 reg-off width")),
                 }
                 self.store_reg(&mut a, *rt, rax)?;
             }
@@ -2358,6 +2392,19 @@ impl Emitter {
                     self.store_reg(&mut a, *base, rsi)?;
                 }
             }
+            IrOp::NeonDup8 { vd, rn } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                a.movzx(eax, al)?;
+                a.movd(xmm0, eax)?;
+                a.punpcklbw(xmm0, xmm0)?;
+                a.punpcklwd(xmm0, xmm0)?;
+                a.punpckldq(xmm0, xmm0)?;
+                a.movq(rax, xmm0)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(qword_ptr(r14 + off), rax)?;
+                a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+            }
             IrOp::NeonDup { vd, rn, elem_bytes } => {
                 let v = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, v)?;
@@ -2389,6 +2436,39 @@ impl Emitter {
                     _ => return Err(JitError::Unsupported("NeonDup elem_bytes")),
                 }
                 a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::CntB { rd } => {
+                a.mov(rax, 16u64)?;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::NeonCmeq8 { vd, vn, vm } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                a.pcmpeqb(xmm0, xmm1)?;
+                a.movq(rax, xmm0)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(qword_ptr(r14 + off), rax)?;
+                a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+            }
+            IrOp::NeonCmltZero { vd, vn, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.pxor(xmm1, xmm1)?;
+                match *elem_bytes {
+                    1 => a.pcmpgtb(xmm1, xmm0)?,
+                    2 => a.pcmpgtw(xmm1, xmm0)?,
+                    4 => a.pcmpgtd(xmm1, xmm0)?,
+                    8 => a.pcmpgtq(xmm1, xmm0)?,
+                    _ => return Err(JitError::Unsupported("CMLT elem size")),
+                }
+                a.movdqu(slot(*vd), xmm1)?;
+            }
+            IrOp::FmovFloatImm { vd, bits, size } => {
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(rax, *bits as i64)?;
+                a.mov(qword_ptr(r14 + off), rax)?;
+                if *size == 4 {
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
             }
             IrOp::NeonDupElem { vd, vn, index, elem_bytes } => {
                 let off = (CTX_VREGS + (*vn as usize & 31) * 16

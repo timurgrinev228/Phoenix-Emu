@@ -147,7 +147,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::MMAP => Forward { host_nr: raw::SYS_MMAP, name: "mmap" },
         g::MPROTECT => Forward { host_nr: raw::SYS_MPROTECT, name: "mprotect" },
         g::MUNMAP => Forward { host_nr: raw::SYS_MUNMAP, name: "munmap" },
-        g::BRK => Forward { host_nr: raw::SYS_BRK, name: "brk" },
+        g::BRK => Translate { name: "brk" },
         g::RT_SIGACTION => Translate { name: "rt_sigaction" },
         g::SIGALTSTACK => Translate { name: "sigaltstack" },
         g::RT_SIGPROCMASK => Translate { name: "rt_sigprocmask" },
@@ -221,6 +221,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "sysinfo" => 0,
             "madvise" => 0,
             "uname" => handle_uname(a),
+            "brk" => handle_brk(a[0]),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "faccessat" => handle_faccessat(a),
             "newfstatat" => handle_newfstatat(a),
@@ -727,6 +728,42 @@ unsafe fn handle_futex(a: &[u64; 6]) -> i64 {
         a[4],
         a[5],
     )
+}
+
+struct GuestBrk {
+    start: u64,
+    cur: u64,
+    end: u64,
+}
+
+static GUEST_BRK: OnceLock<Mutex<GuestBrk>> = OnceLock::new();
+
+/// AArch64 `brk` must never be forwarded to the host: Linux returns the
+/// emulator process's own heap address, which the guest then treats as its
+/// heap base and dereferences. Keep a fixed guest-address region instead.
+unsafe fn handle_brk(request: u64) -> i64 {
+    let brk = GUEST_BRK.get_or_init(|| {
+        const BASE: u64 = 0x6200_0000_0000;
+        const SIZE: usize = 64 * 1024 * 1024;
+        let flags = rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED_NOREPLACE;
+        let ptr = rustix::mm::mmap_anonymous(
+            BASE as *mut core::ffi::c_void,
+            SIZE,
+            rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
+            flags,
+        )
+        .expect("reserve guest brk region");
+        Mutex::new(GuestBrk {
+            start: ptr as u64,
+            cur: ptr as u64,
+            end: ptr as u64 + SIZE as u64,
+        })
+    });
+    let mut b = brk.lock().unwrap_or_else(|e| e.into_inner());
+    if request != 0 && request >= b.start && request <= b.end {
+        b.cur = request;
+    }
+    b.cur as i64
 }
 
 unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
