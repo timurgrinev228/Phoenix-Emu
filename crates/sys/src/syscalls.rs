@@ -78,6 +78,13 @@ pub fn set_guest_process_info(exe: &str, args: &[String]) {
 }
 
 fn virtual_content(path: &str) -> Option<Vec<u8>> {
+    if path == "/etc/ld.so.cache" {
+        // The host cache describes x86-64 libraries. AArch64 ld.so parsing it
+        // produces bogus candidates (a bare search directory instead of
+        // dir/libfoo.so), so give the guest an empty cache and let it search
+        // LD_LIBRARY_PATH, where bare SONAMEs resolve to the aarch64 sysroot.
+        return Some(Vec::new());
+    }
     let text = match path {
         "/proc/self/cmdline" => {
             return Some(GUEST_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()).clone())
