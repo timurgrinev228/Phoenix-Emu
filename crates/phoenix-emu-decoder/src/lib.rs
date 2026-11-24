@@ -550,6 +550,20 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let rm = field(word, 16, 0x1F) as RegIndex;
         let cond = Cond::from_bits(field(word, 12, 0xF));
 
+        // Data-processing (2 source): UDIV/SDIV and register-controlled shifts.
+        if (word & 0x7FE0_0000) == 0x1AC0_0000 {
+            let wide = (word & 0x8000_0000) != 0;
+            let opcode = field(word, 10, 0x3F);
+            return Some(match opcode {
+                0x02 => IrOp::DivReg { rd, rn, rm, signed: false, wide },
+                0x03 => IrOp::DivReg { rd, rn, rm, signed: true, wide },
+                0x08..=0x0B => IrOp::ShiftReg {
+                    rd, rn, rm, kind: (opcode - 0x08) as u8, wide,
+                },
+                _ => IrOp::Raw(word),
+            });
+        }
+
         if subop == 0b000 && field(word, 10, 0x3F) == 0 {
             // ADC / SBC.  No Adc/Sbc variant exists in phoenix-emu-ir; carry-in
             // cannot be expressed by AddReg/SubReg, so fall back to Raw.
@@ -1213,6 +1227,9 @@ mod tests {
     #[test]
     fn golden_cond_select_and_carry() {
         assert!(matches!(d(0x9a820020), IrOp::Csel { rd: 0, rn: 1, rm: 2, cond: Cond::Eq }));
+        assert!(matches!(d(0x1ac02040), IrOp::ShiftReg { rd: 0, rn: 2, rm: 0, kind: 0, wide: false }));
+        assert!(matches!(d(0x1ac00840), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: false, wide: false }));
+        assert!(matches!(d(0x9ac00c40), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: true, wide: true }));
         assert!(matches!(d(0x9a9f07e0), IrOp::Cset { rd: 0, cond: Cond::Ne }));
         assert!(matches!(d(0x9a9f17e0), IrOp::Cset { rd: 0, cond: Cond::Eq }));
         assert!(matches!(
