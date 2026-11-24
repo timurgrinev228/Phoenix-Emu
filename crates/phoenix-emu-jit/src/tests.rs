@@ -358,3 +358,29 @@ fn sp_relative_store_and_load_offsets() {
     assert_eq!(slot96, 0x1234_5678, "store [sp,#96]");
     assert_eq!(state.x[2], slot92 as u64, "load [sp,#92]");
 }
+
+#[test]
+fn memcmpeq_tail_returns_zero_for_equal_buffers() {
+    // glibc __memcmpeq tail: cmp/csel/rev/cset/cneg. Equal words yield 0 (memcmp convention).
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[3] = 0;
+    state.x[4] = 0;
+    state.x[5] = 0;
+    state.x[6] = 0;
+    unsafe { phoenix_emu_sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::Cmp { rn: 3, rm: 4, wide: true, shift_kind: 0, amount: 0 },
+        IrOp::Csel { rd: 3, rn: 3, rm: 5, cond: phoenix_emu_ir::Cond::Ne },
+        IrOp::Csel { rd: 4, rn: 4, rm: 6, cond: phoenix_emu_ir::Cond::Ne },
+        IrOp::Rev { rd: 3, rn: 3, kind: 0, wide: true },
+        IrOp::Rev { rd: 4, rn: 4, kind: 0, wide: true },
+        IrOp::Cmp { rn: 3, rm: 4, wide: true, shift_kind: 0, amount: 0 },
+        IrOp::Cset { rd: 0, cond: phoenix_emu_ir::Cond::Ne },
+        IrOp::CsInc { rd: 0, rn: 0, rm: 0, cond: phoenix_emu_ir::Cond::Cc, kind: 2 },
+    ];
+    let mut jit = Jit::new();
+    let b = block(ops);
+    jit.compile(&b).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0, "__memcmpeq must return 0 when buffers match");
+}
