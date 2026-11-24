@@ -121,6 +121,11 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::OPENAT => Translate { name: "openat" },
         g::CLOSE => Translate { name: "close" },
         GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
+        // glibc unconditionally registers these at startup. We have no host
+        // robust-list/rseq integration; accept the registration so startup is
+        // quiet, and report rseq as unsupported without spamming the log.
+        99 => Translate { name: "set_robust_list" },
+        293 => Translate { name: "rseq" },
         // 62 is AArch64 lseek; g::FSTAT is wrong. Leave it unmapped -> -ENOSYS.
         48 => Translate { name: "faccessat" },
         GUEST_EPOLL_CREATE1 => Translate { name: "epoll_create1" },
@@ -197,6 +202,8 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "write" => handle_rw(a[0], a[1], a[2], false),
             "openat" => handle_openat(a),
             "close" => unsafe_close(a[0] as i32),
+            "set_robust_list" => 0,
+            "rseq" => -(ENOSYS as i64),
             "uname" => handle_uname(a),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "faccessat" => handle_faccessat(a),
@@ -325,7 +332,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     if is_fdcwd(a[0]) {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
             let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
-            let fd = VIRTUAL_FD_BASE + files.len() as u64;
+            // Never reuse a descriptor just because one was closed: stale fd
+            // values in the guest would silently alias a different file.
+            let mut fd = VIRTUAL_FD_BASE;
+            while files.contains_key(&fd) { fd += 1; }
             files.insert(fd, VirtualFile { data, pos: 0 });
             return fd as i64;
         }
@@ -358,14 +368,18 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
 }
 
 unsafe fn unsafe_close(fd: i32) -> i64 {
-    if fd >= 0x7000_0000 {
-        // Virtual /dev/kvm, VM, vCPU and procfs descriptors: no host fd.
+    let vfd = fd as u64;
+    if vfd >= VIRTUAL_FD_BASE && vfd < VIRTUAL_FD_BASE + 0x1000 {
+        virtual_files()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&vfd);
         return 0;
     }
-    virtual_files()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&(fd as u64));
+    if vfd >= 0x7000_0000 {
+        // Virtual /dev/kvm, VM and vCPU descriptors: no host fd.
+        return 0;
+    }
     rustix::io::close(fd);
     0
 }
