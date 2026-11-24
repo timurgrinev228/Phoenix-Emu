@@ -106,13 +106,13 @@ mod tests {
     fn host_library_present_checks_native_dirs() {
         // No assertion on a specific library being installed; just make sure
         // the rustix-based probe runs and handles a missing name gracefully.
-        let _ = host_library_present("libarmrun-definitely-not-here.so");
+        let _ = host_library_present("libphoenix-emu-definitely-not-here.so");
     }
 
     #[test]
     fn missing_library_symbol_error() {
         // No load attempted here (the global map may be empty under parallel
         // tests); native_symbol must fail cleanly rather than panic.
-        assert!(native_symbol("libarmrun-not-loaded.so", "f").is_err());
+        assert!(native_symbol("libphoenix-emu-not-loaded.so", "f").is_err());
     }
 }
