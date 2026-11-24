@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn dmabuf_messages_queue_fds_without_copying_pixels() {
         let buf = DmaBuf::from_memfd(
-            core::ffi::CStr::from_bytes_with_nul(b"armrun-gpu-test\0").unwrap(),
+            core::ffi::CStr::from_bytes_with_nul(b"phoenix-emu-gpu-test\0").unwrap(),
             4096,
         )
         .unwrap();
