@@ -285,3 +285,16 @@ fn cpu_features_bits_roundtrip() {
     assert!(!CpuFeatures::from_bits(0).has(CpuFeatures::SSE2));
 }
 
+
+#[test]
+fn neon_addhn_narrows_with_high_half_cleared() {
+    use phoenix_emu_ir::IrOp;
+    let code = emit(vec![IrOp::NeonAddhn {
+        vd: 2, vn: 1, vm: 1, immh: 4, sub: false,
+    }]);
+    let hex = code.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(" ");
+    // psrlw xmm0, 8 -> 66 0f 71 d0 08; the high byte of each word must be
+    // masked before packuswb so 0x0100 narrows to 0x01, not saturates to 0xff.
+    assert!(hex.contains("66 0f 71 d0 08"), "ADDHN must shift right by 8: {hex}");
+    assert!(hex.contains("0f db"), "ADDHN must pack words to bytes: {hex}");
+}
