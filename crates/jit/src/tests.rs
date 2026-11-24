@@ -184,6 +184,33 @@ fn version_hash_store_pair_keeps_value() {
 }
 
 #[test]
+fn elf_hash_loop_matches_glibc_2_17() {
+    let s = b"GLIBC_2.17\0";
+    let mut mem = vec![0u8; 64];
+    mem[..s.len()].copy_from_slice(s);
+    let base = mem.as_mut_ptr() as u64;
+    let mut state = CpuState::new(0x1000, base, 0);
+    state.x[2] = base; // x2 points at the first character; post-inc load advances it
+    state.x[0] = 0;
+    state.x[1] = 0;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::LoadPost { rt: 1, base: 2, disp: 1, size: 1, signed: false },
+        IrOp::AddRegShift { rd: 0, rn: 1, rm: 0, amount: 4, asr: false, sub: false, wide: true, shift_kind: 0 },
+        IrOp::AndImm { rd: 1, rn: 0, imm: 0xf0000000 },
+        IrOp::LogicalShift { op: 2, rd: 0, rn: 0, rm: 1, shift_kind: 1, amount: 24, flags: FlagInfo::default(), wide: true, invert_rm: false },
+        IrOp::AndImm32 { rd: 0, rn: 0, imm: 0x0fffffff },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    // Run one block per character, then the final truncation block.
+    for _ in 0..s.len() - 1 {
+        jit.enter(&mut state);
+    }
+    assert_eq!(state.x[0] as u32, 0x6969197, "ELF hash mismatch: {:#x}", state.x[0]);
+}
+
+#[test]
 fn ldr_uses_mov() {
     let code = emit(vec![IrOp::Load {
         rt: 0,
