@@ -1416,6 +1416,13 @@ impl Emitter {
                 self.push_far_branch(&mut a, &mut specs, 0, *target)?;
             }
             IrOp::BR { rn } => {
+                // `br Xn` is a tail call (or a return through a register), never
+                // a call that comes back. Any RAS entries pushed by this frame
+                // belong to calls that will now never return — longjmp is the
+                // classic case. Leaving them makes the next guest `ret` pop a
+                // stale PC instead of the real X30 and sends execution into a
+                // half-executed function.
+                self.clear_ras(&mut a)?;
                 self.spill_all(&mut a)?;
                 self.indirect_target(&mut a, self.cur_pc + 4, false, *rn)?;
                 self.indirect_dispatch(&mut a)?;
@@ -2133,6 +2140,11 @@ impl Emitter {
                 if add { a.add(dst, rcx)?; } else { a.sub(dst, rcx)?; }
             }
         }
+        Ok(())
+    }
+
+    fn clear_ras(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        a.mov(ctx(CTX_SRAS_SP), 0i32)?;
         Ok(())
     }
 
