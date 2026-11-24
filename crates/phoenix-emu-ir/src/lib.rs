@@ -191,7 +191,7 @@ pub enum IrOp {
     /// MADD/MSUB: rd = ra +/- rn * rm (low 32 bits when `sf` is false).
     Madd { rd: RegIndex, rn: RegIndex, rm: RegIndex, ra: RegIndex, sf: bool, sub: bool },
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
-    AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool },
+    AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool, shift_kind: u8 },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool, invert_rm: bool },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
@@ -215,10 +215,18 @@ pub enum IrOp {
     Bfi { rd: RegIndex, rn: RegIndex, lsb: u32, width: u32, sf: bool },
     /// UBFM: unsigned bitfield move (UBFIZ when imms < immr, UBFX otherwise).
     Ubfm { rd: RegIndex, rn: RegIndex, immr: u32, imms: u32, wide: bool },
+    /// SBFM/SBFIZ: sign-extending bitfield move.
+    Sbfm { rd: RegIndex, rn: RegIndex, immr: u32, imms: u32, wide: bool },
     /// Register-controlled shift (LSLV/LSRV/ASRV/RORV). `kind` is 0..3.
     ShiftReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, kind: u8, wide: bool },
+    /// High half of a register multiply (UMULH/SMULH).
+    MulHigh { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, wide: bool },
     /// Register divide (UDIV/SDIV). AArch64 returns zero on divide-by-zero.
     DivReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, wide: bool },
+    /// Byte reverse (0 = full, 1 = halfwords, 2 = words).
+    Rev { rd: RegIndex, rn: RegIndex, kind: u8, wide: bool },
+    /// Count leading zeros.
+    Clz { rd: RegIndex, rn: RegIndex, wide: bool },
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
