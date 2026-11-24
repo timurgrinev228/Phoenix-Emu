@@ -485,8 +485,9 @@ impl Emitter {
                     }
                 } else {
                     if cond == Cond::Hi {
+                        // Hi: CF=1 && ZF=0 -> skip when CF=0 or ZF=1.
                         a.jnc(skip)?;
-                        a.jnz(skip)?;
+                        a.jz(skip)?;
                     } else {
                         let mut take = a.create_label();
                         a.jnc(take)?;
