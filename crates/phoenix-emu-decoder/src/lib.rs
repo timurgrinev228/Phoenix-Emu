@@ -554,6 +554,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 return Some(IrOp::Ubfm { rd, rn, immr, imms, wide: sf });
             }
             0b00 => {
+                // ROR (immediate) is encoded in the SBFM opcode space with the
+                // immr field repeating Rn and imms holding the rotate amount.
+                // glibc's setjmp/longjmp use it for pointer authentication;
+                // treating it as SBFM corrupts the saved return address.
+                if immr == rn as u32 && imms > 0 && (imms as u32) < width {
+                    return Some(IrOp::RorImm { rd, rn, amount: imms as u32, wide: sf });
+                }
                 // SBFM: ASR #s and SXTB/SXTH/SXTW.
                 if imms == width - 1 {
                     return Some(IrOp::AsrImm { rd, rn, amount: immr });
@@ -1333,6 +1340,9 @@ mod tests {
         assert!(matches!(d(0xd37be820), IrOp::LslImm { rd: 0, rn: 1, amount: 5 }));
         assert!(matches!(d(0xd345fc20), IrOp::LsrImm { rd: 0, rn: 1, amount: 5 }));
         assert!(matches!(d(0x9345fc20), IrOp::AsrImm { rd: 0, rn: 1, amount: 5 }));
+        // `ror x30, x30, #17` (glibc setjmp/longjmp pointer guards).
+        assert!(matches!(d(0x93de47de), IrOp::RorImm { rd: 30, rn: 30, amount: 17, wide: true }));
+        assert!(matches!(d(0x93c4bc84), IrOp::RorImm { rd: 4, rn: 4, amount: 47, wide: true }));
         assert!(matches!(d(0x93401c20), IrOp::Sext { rd: 0, rn: 1, width: 8 }));
         assert!(matches!(d(0x93403c20), IrOp::Sext { rd: 0, rn: 1, width: 16 }));
         assert!(matches!(d(0x93407c20), IrOp::Sext { rd: 0, rn: 1, width: 32 }));
