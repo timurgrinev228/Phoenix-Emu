@@ -34,6 +34,8 @@ struct Options {
 pub static mut PHOENIX_CTX_ADDR: u64 = 0;
 #[no_mangle]
 pub static mut PHOENIX_STACK_END: u64 = 0;
+#[no_mangle]
+pub static mut PHOENIX_JIT_ADDR: u64 = 0;
 
 static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
@@ -459,6 +461,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     unsafe {
         (*jit_ptr).set_syscall_handler(syscall_shim);
         JIT_PTR.store(jit_ptr, Ordering::Release);
+    unsafe { PHOENIX_JIT_ADDR = jit_ptr as u64; }
         CTX_PTR.store(state_ptr, Ordering::Release);
     }
 

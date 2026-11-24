@@ -394,6 +394,33 @@ fn strlen_simd_chain_detects_a_zero_byte() {
 }
 
 #[test]
+fn strrchr_bit_chain_detects_terminator() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    // v0: search character 'x' (never present). v1: string with a NUL.
+    jit.context.vregs[0..16].fill(b'x' as u8);
+    jit.context.vregs[16..32].copy_from_slice(&[
+        b'a' as u8, b'b' as u8, 0, b'd' as u8, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    // v4 mask from `bic v4.8h, #0xf0`: bytes 0x0f,0xff alternating.
+    for i in 0..16 {
+        jit.context.vregs[64 + i] = if i % 2 == 0 { 0x0f } else { 0xff };
+    }
+    let ops = vec![
+        IrOp::NeonCmeqZero { vd: 2, vn: 1, lanes: 16 },
+        IrOp::NeonCmeq { vd: 3, vn: 1, vm: 0, lanes: 16 },
+        IrOp::NeonBitwise { vd: 2, vn: 3, vm: 4, op: 4 },
+        IrOp::NeonUmaxp { vd: 5, vn: 2, vm: 2, lanes: 16 },
+        IrOp::FmovToGpr { rd: 0, vn: 5, wide: true },
+    ];
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_ne!(state.x[0], 0, "terminator must be detected by the BIT chain");
+}
+
+#[test]
 fn neon_addhn_narrows_with_high_half_cleared() {
     use ir::IrOp;
     let code = emit(vec![IrOp::NeonAddhn {
