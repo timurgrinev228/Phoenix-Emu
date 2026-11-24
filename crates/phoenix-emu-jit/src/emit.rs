@@ -992,6 +992,18 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::RorImm { rd, rn, amount, wide } => {
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, x)?;
+                if *wide {
+                    a.ror(rax, (*amount % 64) as u32)?;
+                } else {
+                    a.mov(eax, eax)?;
+                    a.ror(eax, (*amount % 32) as u32)?;
+                    a.mov(eax, eax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Sbfm { rd, rn, immr, imms, wide } => {
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, x)?;
