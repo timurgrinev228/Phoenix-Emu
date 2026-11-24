@@ -1665,6 +1665,7 @@ impl Emitter {
                         a.psrlw(xmm0, 8u32)?;
                         a.mov(rax, 0x00ff00ff00ff00ffu64)?;
                         a.movq(xmm2, rax)?;
+                        a.punpcklqdq(xmm2, xmm2)?; // replicate mask into both halves
                         a.pand(xmm0, xmm2)?;
                         a.pxor(xmm1, xmm1)?;
                         a.packuswb(xmm0, xmm1)?;
@@ -1674,6 +1675,7 @@ impl Emitter {
                         a.psrld(xmm0, 16u32)?;
                         a.mov(rax, 0x0000ffff0000ffffu64)?;
                         a.movq(xmm2, rax)?;
+                        a.punpcklqdq(xmm2, xmm2)?; // replicate mask into both halves
                         a.pand(xmm0, xmm2)?;
                         a.pxor(xmm1, xmm1)?;
                         a.packusdw(xmm0, xmm1)?;
@@ -1683,6 +1685,7 @@ impl Emitter {
                         a.psrlq(xmm0, 32u32)?;
                         a.mov(rax, 0xffffffff00000000u64)?;
                         a.movq(xmm2, rax)?;
+                        a.punpcklqdq(xmm2, xmm2)?; // replicate mask into both halves
                         a.pand(xmm0, xmm2)?;
                         a.shufps(xmm0, xmm0, 0x08u32)?;
                     }
@@ -1699,6 +1702,7 @@ impl Emitter {
                         a.psrlw(xmm0, *shift as u32)?;
                         a.mov(rax, 0x00ff00ff00ff00ffu64)?;
                         a.movq(xmm2, rax)?;
+                        a.punpcklqdq(xmm2, xmm2)?; // replicate mask into both halves
                         a.pand(xmm0, xmm2)?;
                         a.pxor(xmm1, xmm1)?;
                         a.packuswb(xmm0, xmm1)?;
