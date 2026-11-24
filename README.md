@@ -25,8 +25,10 @@ library thunking.
   realistic `AT_HWCAP`, guest `argv[0]`, and host filesystem passthrough.
 - **IFUNC support.** `R_AARCH64_IRELATIVE` resolvers are executed as guest code
   through the JIT before `_start`, and their result is written back into the GOT.
-  This mechanism is implemented, but complete dynamically linked startup is
-  still blocked by glibc relocation edge cases (see Current status).
+  This mechanism is implemented. Dynamically linked startup now progresses
+  through the guest loader, symbol relocation and versioned symbol lookup;
+  the remaining gaps are in late libc startup and NEON coverage (see Current
+  status).
 
 ## Prerequisites
 
@@ -84,14 +86,18 @@ to completion.
   test suite are in place.
 - IFUNC / `R_AARCH64_IRELATIVE` guest resolvers and virtual `/proc` + AArch64
   `uname` work.
-- Dynamic linking through `PT_INTERP` (`ld-linux-aarch64.so.1`) executes guest
-  loader code but still fails inside glibc's `_dl_start` / static-PIE relocation
-  path.
-- Host ABI thunks are only partially implemented; NEON coverage is partial and
-  unsupported instructions exit loudly instead of being silently ignored.
-- The Android user-space path (Bionic/ART/SurfaceFlinger over `binder_linux`
-  plus graphics thunks) and the user-space virtual KVM path (EL1, stage-1 MMU,
-  GIC, virtio-gpu blob / Venus zero-copy) are roadmapped, not working.
+- `PT_INTERP` dynamic loading now reaches well past the guest loader: main
+  binary and shared objects are mapped, GNU-hash and versioned symbol lookup
+  complete, TLS and IFUNC run, and execution enters shared-library code.
+  Remaining failures are in late libc initialisation and vector code.
+- Decoder and emitter cover integer, bitfield, atomic, system and a broad NEON
+  subset, including population count, horizontal adds, pairwise min/max and
+  byte/halfword immediate logic. Unsupported instructions exit loudly instead
+  of being silently ignored.
+- Host ABI thunks are only partially implemented; the graphics/audio bridge is
+  not active yet.
+- The user-space virtual KVM path (EL1, stage-1 MMU, GIC, virtio-gpu blob /
+  Venus zero-copy) is a skeleton and is not working yet.
 
 Run `cargo test --workspace` for the current verified baseline; the `exit(42)`
 smoke test confirms end-to-end JIT execution on a minimal static guest.
@@ -107,15 +113,15 @@ Phoenix-Emu takes the same architectural idea — translate the guest ISA on the
 fly and model whatever hardware the guest expects — but applies it as a
 **pure-Rust, user-mode Linux runner** rather than a UEFI bootloader. No Phoenix
 code is reused; Phoenix is GPL-2.0-or-later and this project is a separate
-implementation. The near-native Android and virtual-KVM paths explore the same
-"guest thinks it is on its native host" approach at the system level.
+implementation. The user-mode runner and the virtual-KVM skeleton explore the
+same "guest thinks it is on its native host" approach at the system level.
 
 ## Roadmap
 
 1. Finish dynamically linked AArch64 startup (`PT_INTERP`, relocation edge
    cases, TLSDESC) so ordinary binaries and dynamically linked AppImages run.
 2. Complete the host graphics/audio thunks and NEON lowering.
-3. Enable the near-native Android path as ordinary AArch64 processes.
+3. Complete NEON coverage and the remaining libc startup instructions.
 4. Build out the user-space virtual KVM shim, then virtio-gpu blob resources
    with DMA-BUF and explicit sync for zero-copy presentation.
 
