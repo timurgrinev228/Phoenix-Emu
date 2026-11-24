@@ -893,7 +893,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     // ---- SHRN Vd.<T>, Vn.<T2>, #shift -------------------------------------
     if (word & 0xFF1F_C400) == 0x0F0C_8400 {
         let immh = field(word, 19, 0xF);
-        let immb = field(word, 12, 0xF);
+        let immb = field(word, 16, 0xF);
         if matches!(immh, 1 | 2 | 4) {
             return Some(IrOp::NeonShrn {
                 vd: (word & 0x1F) as u8,
