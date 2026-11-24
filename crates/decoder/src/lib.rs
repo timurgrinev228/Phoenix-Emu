@@ -967,7 +967,10 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- MOVI Vd.16B, #imm8 (8-bit replicated immediate) -------------------
-    if (word & 0x2F00_0000) == 0x0F00_0000 {
+    // MOVI/MVNI carry imm8 high bits in bits 18..16; bits 20..19 are zero.
+    // SHRN uses bits 20..16 as a 5-bit Rn/Rm field, so this mask keeps the
+    // two instruction classes apart (a bare cmode match is not enough).
+    if (word & 0x2F18_0000) == 0x0F00_0000 {
         let cmode = field(word, 12, 0xF);
         let elem_bytes = match cmode { 0xE => 1, 0x8 => 2, 0x0 => 4, _ => 0 };
         if elem_bytes != 0 {
@@ -981,6 +984,18 @@ fn decode_neon(word: u32) -> Option<IrOp> {
                 q: (word & 0x4000_0000) != 0,
             });
         }
+    }
+    // MOVI Vd.2D, #imm8: each imm8 bit is replicated into a byte lane.
+    if (word & 0x2F18_0000) == 0x2F00_0000 && field(word, 12, 0xF) == 0xE {
+        let imm8 = (((word >> 16) & 7) as u8) << 5
+            | (((word >> 8) & 3) as u8) << 3
+            | ((word >> 5) & 7) as u8;
+        return Some(IrOp::NeonMovImm {
+            vd: (word & 0x1F) as u8,
+            imm8,
+            elem_bytes: 8,
+            q: true,
+        });
     }
 
     // ---- CNTB Xd: vector byte count ---------------------------------------

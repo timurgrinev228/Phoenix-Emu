@@ -2536,13 +2536,15 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::NeonCmeq8 { vd, vn, vm } => {
-                a.movdqu(xmm0, slot(*vn))?;
-                a.movdqu(xmm1, slot(*vm))?;
-                a.pcmpeqb(xmm0, xmm1)?;
-                a.movq(rax, xmm0)?;
+                // 64-bit form: compare low eight bytes, leave the high half
+                // of the destination vector untouched.
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
-                a.mov(qword_ptr(r14 + off), rax)?;
-                a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                a.pcmpeqb(xmm0, xmm1)?;
+                a.movq(xmm2, qword_ptr(r14 + off + 8))?;
+                a.punpcklqdq(xmm0, xmm2)?;
+                a.movdqu(xmmword_ptr(r14 + off), xmm0)?;
             }
             IrOp::NeonCmltZero { vd, vn, elem_bytes } => {
                 a.movdqu(xmm0, slot(*vn))?;
@@ -2623,6 +2625,13 @@ impl Emitter {
                     1 => b * 0x0101_0101_0101_0101u64,
                     2 => b * 0x0001_0001_0001_0001u64,
                     4 => b | (b << 32),
+                    8 => {
+                        let mut v = 0u64;
+                        for i in 0..8 {
+                            if (b >> i) & 1 != 0 { v |= 0xffu64 << (i * 8); }
+                        }
+                        v
+                    }
                     _ => return Err(JitError::Unsupported("NeonMovImm elem_bytes")),
                 };
                 a.mov(rax, wide)?;

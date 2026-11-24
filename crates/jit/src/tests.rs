@@ -774,3 +774,6 @@ fn memcmpeq_tail_returns_zero_for_equal_buffers() {
     jit.enter(&mut state);
     assert_eq!(state.x[0], 0, "__memcmpeq must return 0 when buffers match");
 }
+
+
+
