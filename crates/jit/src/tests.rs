@@ -373,6 +373,27 @@ fn cpu_features_bits_roundtrip() {
 
 
 #[test]
+fn strlen_simd_chain_detects_a_zero_byte() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    // v2: one zero byte followed by nonzero bytes, as in glibc strlen.
+    let base = 2 * 16;
+    jit.context.vregs[base..base + 16].copy_from_slice(&[
+        0, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4a, 0x4b, 0x4c, 0x4d, 0x4e, 0x4f,
+    ]);
+    let ops = vec![
+        IrOp::NeonCmeqZero { vd: 3, vn: 2, lanes: 16 },
+        IrOp::NeonUmaxp { vd: 5, vn: 3, vm: 3, lanes: 16 },
+        IrOp::FmovToGpr { rd: 0, vn: 5, wide: true },
+    ];
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_ne!(state.x[0], 0, "zero-byte compare/pairwise-max must be nonzero");
+}
+
+#[test]
 fn neon_addhn_narrows_with_high_half_cleared() {
     use ir::IrOp;
     let code = emit(vec![IrOp::NeonAddhn {
