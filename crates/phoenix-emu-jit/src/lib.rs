@@ -1,4 +1,4 @@
-//! Pure-Rust AArch64 -> x86-64 JIT/AOT backend for armrun.
+//! Pure-Rust AArch64 -> x86-64 JIT/AOT backend for phoenix-emu.
 //!
 //! No C/C++ engine is used: bytes are emitted with `iced-x86`'s
 //! `CodeAssembler`, placed in an anonymous mapping and executed directly.
