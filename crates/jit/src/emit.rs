@@ -741,6 +741,26 @@ impl Emitter {
                     self.end_clobber(&mut a, saved)?;
                 }
             }
+            IrOp::AddExtNarrow { rd, rn, rm, signed, width, amount, sub } => {
+                let saved = if *sub || *amount != 0 { self.begin_clobber(&mut a)? } else { false };
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                match *width {
+                    8 => {
+                        if *signed { a.movsx(rdx, dl)?; } else { a.movzx(rdx, dl)?; }
+                    }
+                    16 => {
+                        if *signed { a.movsx(rdx, dx)?; } else { a.movzx(rdx, dx)?; }
+                    }
+                    _ => return Err(JitError::Unsupported("add extend narrow width")),
+                }
+                if *amount != 0 { a.shl(rdx, *amount)?; }
+                if *sub { a.sub(rax, rdx)?; } else { a.lea(rax, rax + rdx)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                if *sub || *amount != 0 { self.end_clobber(&mut a, saved)?; }
+            }
             IrOp::AddExt { rd, rn, rm, signed, narrow, amount, sub } => {
                 let saved = if *sub || *amount != 0 { self.begin_clobber(&mut a)? } else { false };
                 let x = self.load_reg(&mut a, *rn, rax)?;
@@ -2060,6 +2080,20 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::NeonInsD { vd, vn, dst, src } => {
+                let src_off = (CTX_VREGS + (*vn as usize & 31) * 16 + (*src as usize & 1) * 8) as i32;
+                let dst_off = (CTX_VREGS + (*vd as usize & 31) * 16 + (*dst as usize & 1) * 8) as i32;
+                a.mov(rax, qword_ptr(r14 + src_off))?;
+                a.mov(qword_ptr(r14 + dst_off), rax)?;
+            }
+            IrOp::NeonAddpScalar64 { vd, vn } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqa(xmm1, xmm0)?;
+                a.punpckhqdq(xmm1, xmm1)?; // high 64-bit lane into the low half
+                a.paddq(xmm0, xmm1)?;
+                a.movq(rdx, xmm0)?;
+                a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rdx)?;
+            }
             IrOp::NeonAddpB { vd, vn, vm, lanes } => {
                 if *lanes != 16 {
                     return Err(JitError::Unsupported("NeonAddpB lanes"));
@@ -2101,11 +2135,26 @@ impl Emitter {
             }
             IrOp::NeonLogImm8h { vd, vn, imm8, shift, q, bic } => {
                 let mut pattern = ((*imm8 as u64) << (*shift & 63)) * 0x0001_0001_0001_0001;
-                if !*q { pattern &= 0x0000_0000_ffff_ffff; }
-                if *bic { pattern = !pattern; }
-                a.movdqu(xmm0, slot(*vn))?;
-                a.mov(rdx, pattern)?;
-                a.movq(xmm1, rdx)?;
+                if *q {
+                    // A 128-bit logical-immediate op replicates the 64-bit
+                    // pattern into both halves. `movq xmm1, rdx` zeroed the
+                    // upper half, so BIC produced a zero mask for the second
+                    // 8-byte lane and strrchr looped through the whole stack.
+                    if *bic { pattern = !pattern; }
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.mov(rdx, pattern)?;
+                    a.mov(rcx, pattern)?;
+                    a.movq(xmm1, rdx)?;
+                    a.movq(xmm2, rcx)?;
+                    a.punpcklqdq(xmm1, xmm2)?;
+                } else {
+                    // 64-bit SIMD ops zero the upper half of the V register.
+                    pattern &= 0x0000_0000_ffff_ffff;
+                    if *bic { pattern = !pattern & 0x0000_0000_ffff_ffff; }
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.mov(rdx, pattern)?;
+                    a.movq(xmm1, rdx)?;
+                }
                 a.pand(xmm0, xmm1)?;
                 a.movdqu(slot(*vd), xmm0)?;
             }

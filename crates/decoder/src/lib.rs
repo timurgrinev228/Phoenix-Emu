@@ -395,6 +395,20 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     IrOp::AddReg { rd, rn, rm, flags, wide }
                 });
             }
+            // UXTB/UXTH/SXTB/SXTH select an 8/16-bit source subregister.
+            // glibc uses `add x1, x0, w1, sxth #2` in string tail paths.
+            match option {
+                0b000 | 0b001 | 0b100 | 0b101 if imm3 <= 4 => {
+                    return Some(IrOp::AddExtNarrow {
+                        rd, rn, rm,
+                        signed: option & 0b100 != 0,
+                        width: if option & 0b011 == 0 { 8 } else { 16 },
+                        amount: imm3,
+                        sub,
+                    });
+                }
+                _ => {}
+            }
             if (word & 0x8000_0000) != 0 && !setflags && imm3 <= 4 {
                 let narrow = option == 0b010 || option == 0b110;
                 if narrow || option == 0b011 || option == 0b111 {
@@ -985,6 +999,24 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (true, 0x2b) => IrOp::NeonUminp { vd, vn, vm, lanes: 16u8 >> size },
             (false, 0x2f) => IrOp::NeonAddpB { vd, vn, vm, lanes: 16u8 >> size },
             _ => IrOp::Raw(word),
+        });
+    }
+
+    // ---- INS Vd.d[dst], Vn.d[src] (64-bit vector lane move) ---------------
+    if (word & 0xFFE0_FC00) == 0x6E00_0400 {
+        return Some(IrOp::NeonInsD {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            dst: if field(word, 16, 0x1F) >= 16 { 1 } else { 0 },
+            src: field(word, 14, 0x1) as u8,
+        });
+    }
+
+    // ---- ADDP Dd, Vn.2D (scalar pairwise 64-bit add) ----------------------
+    if (word & 0xFFE0_FC00) == 0x5EE0_B800 {
+        return Some(IrOp::NeonAddpScalar64 {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
         });
     }
 

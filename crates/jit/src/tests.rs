@@ -195,6 +195,92 @@ fn version_hash_store_pair_keeps_value() {
 }
 
 #[test]
+fn neon_ins_d_lane() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![IrOp::NeonInsD { vd: 0, vn: 0, dst: 1, src: 0 }];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    let off = core::mem::offset_of!(crate::JitContext, vregs);
+    unsafe {
+        let p = (jit.context.as_ref() as *const crate::JitContext as *mut u8).add(off);
+        std::ptr::write_unaligned(p as *mut u64, 0xabcd);
+        std::ptr::write_unaligned(p.add(8) as *mut u64, 0);
+    }
+    jit.enter(&mut state);
+    let hi = unsafe {
+        std::ptr::read_unaligned(
+            (jit.context.as_ref() as *const crate::JitContext as *const u8)
+                .add(off + 8) as *const u64,
+        )
+    };
+    assert_eq!(hi, 0xabcd, "INS V0.d[1], V0.d[0]");
+}
+
+#[test]
+fn neon_addp_scalar_64() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![IrOp::NeonAddpScalar64 { vd: 1, vn: 0 }];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    let off = core::mem::offset_of!(crate::JitContext, vregs);
+    unsafe {
+        let p = (jit.context.as_ref() as *const crate::JitContext as *mut u8).add(off);
+        std::ptr::write_unaligned(p as *mut u64, 0x10);
+        std::ptr::write_unaligned(p.add(8) as *mut u64, 0x20);
+    }
+    jit.enter(&mut state);
+    let dst = unsafe {
+        std::ptr::read_unaligned(
+            (jit.context.as_ref() as *const crate::JitContext as *const u8)
+                .add(off + 16) as *const u64,
+        )
+    };
+    assert_eq!(dst, 0x30, "ADDP D1, V0.2D");
+}
+
+#[test]
+fn add_ext_narrow_sxth() {
+    let mut mem = vec![0u8; 64];
+    let base = mem.as_mut_ptr() as u64;
+    let mut state = CpuState::new(0x1000, base, 0);
+    state.x[0] = 0x1000;
+    state.x[1] = 0xfffe; // sxth -> -2, <<2 -> -8
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![IrOp::AddExtNarrow {
+        rd: 2, rn: 0, rm: 1, signed: true, width: 16, amount: 2, sub: false,
+    }];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[2], 0xff8, "add x2,x0,w1,sxth #2");
+}
+
+#[test]
+fn neon_log_imm8h_q_replicates_both_halves() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![IrOp::NeonLogImm8h {
+        vd: 4, vn: 4, imm8: 0xf0, shift: 0, q: true, bic: true,
+    }];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    let off = core::mem::offset_of!(crate::JitContext, vregs) + 4 * 16;
+    unsafe {
+        let p = (jit.context.as_ref() as *const crate::JitContext as *mut u8).add(off);
+        std::ptr::write_unaligned(p as *mut u64, u64::MAX);
+        std::ptr::write_unaligned(p.add(8) as *mut u64, u64::MAX);
+    }
+    jit.enter(&mut state);
+    let ctx = jit.context.as_ref() as *const crate::JitContext;
+    let lo = unsafe { std::ptr::read_unaligned((ctx as *const u8).add(off) as *const u64) };
+    let hi = unsafe { std::ptr::read_unaligned((ctx as *const u8).add(off + 8) as *const u64) };
+    assert_eq!(lo, 0xff0fff0fff0fff0f, "low half mask missing");
+    assert_eq!(hi, lo, "high half of 128-bit mask was zeroed");
+}
+
+#[test]
 fn elf_hash_loop_matches_glibc_2_17() {
     let s = b"GLIBC_2.17\0";
     let mut mem = vec![0u8; 64];

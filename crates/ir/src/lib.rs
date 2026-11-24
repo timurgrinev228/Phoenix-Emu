@@ -286,6 +286,8 @@ pub enum IrOp {
     LoadPairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// `add/sub xN, xM, <extend>(wR), #amount` used by glibc startup.
     AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool },
+    /// ADD/SUB (extended register) with an 8/16-bit source subregister.
+    AddExtNarrow { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, width: u32, amount: u32, sub: bool },
     Adr { rd: RegIndex, target: GuestVaddr },
 
     // ---- control flow ----
@@ -347,6 +349,10 @@ pub enum IrOp {
     NeonLogImm8h { vd: u8, vn: u8, imm8: u8, shift: u8, q: bool, bic: bool },
     NeonLoadPost { vt: u8, base: RegIndex, disp: i32, size: u32 },
     NeonAddpB { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// ADDP Dd, Vn.2D: horizontal add of the two 64-bit lanes.
+    NeonAddpScalar64 { vd: u8, vn: u8 },
+    /// INS Vd.d[dst], Vn.d[src]: copy one 64-bit vector lane.
+    NeonInsD { vd: u8, vn: u8, dst: u8, src: u8 },
     /// Vector pair load/store. `mode`: 0 = signed offset, 1 = pre-index,
     /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
     NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },
