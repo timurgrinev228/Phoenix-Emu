@@ -190,6 +190,8 @@ pub enum IrOp {
     AddReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     /// MADD/MSUB: rd = ra +/- rn * rm (low 32 bits when `sf` is false).
     Madd { rd: RegIndex, rn: RegIndex, rm: RegIndex, ra: RegIndex, sf: bool, sub: bool },
+    /// UMULL/SMULL: 32-bit sources, 64-bit product. `signed` selects SMULL.
+    MulWide { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool },
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool, shift_kind: u8 },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },

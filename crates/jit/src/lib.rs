@@ -422,6 +422,8 @@ impl Jit {
     /// return address from an external dispatcher).
     pub fn push_return_address(&mut self, pc: u64) { self.context.push_ras(pc); }
     pub fn pop_return_address(&mut self) -> Option<u64> { self.context.pop_ras() }
+    pub fn peek_return_address(&self) -> Option<u64> { self.context.peek_ras() }
+    pub fn clear_return_addresses(&mut self) { self.context.clear_ras() }
 }
 
 #[cfg(test)]

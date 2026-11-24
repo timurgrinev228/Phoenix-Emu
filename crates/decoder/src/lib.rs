@@ -516,20 +516,24 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         });
     }
 
-    // ---- UMULH / SMULH: high half of rn * rm -------------------------------
-    // Same 0x1B family as MADD, but bits 15..10 hold 0x1F/0x1D instead of Ra.
-    if (word & 0x1F00_0000) == 0x1B00_0000 {
-        let opcode = field(word, 10, 0x3F);
-        if opcode == 0x1F || opcode == 0x1D {
-            let rd = (word & 0x1F) as RegIndex;
-            let rn = field(word, 5, 0x1F) as RegIndex;
-            let rm = field(word, 16, 0x1F) as RegIndex;
+    // ---- UMULH / SMULH and UMULL / SMULL ----------------------------------
+    // Both live in the 0x1B MADD family with Ra = 31. Bit 21 selects the
+    // high-half form (UMULH/SMULH); when it is clear the instruction is a
+    // widening 32x32->64 multiply (UMULL/SMULL). Treating UMULL as UMULH made
+    // ld.so's dynamic-alloca size collapse to zero and overwrite the caller's
+    // saved frame withcallee-saved registers.
+    if (word & 0x1F00_0000) == 0x1B00_0000 && field(word, 10, 0x1F) == 31 {
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        let rm = field(word, 16, 0x1F) as RegIndex;
+        let signed = (word & 0x0080_0000) != 0;
+        if (word & 0x0020_0000) != 0 {
             return Some(IrOp::MulHigh {
-                rd, rn, rm,
-                signed: opcode == 0x1D,
+                rd, rn, rm, signed,
                 wide: (word & 0x8000_0000) != 0,
             });
         }
+        return Some(IrOp::MulWide { rd, rn, rm, signed });
     }
 
     // ---- MADD / MSUB: rd = ra +/- rn * rm --------------------------------

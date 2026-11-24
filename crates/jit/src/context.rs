@@ -270,4 +270,15 @@ impl JitContext {
         self.sras_sp -= 1;
         Some(self.sras[self.sras_sp as usize])
     }
+
+    pub(crate) fn peek_ras(&self) -> Option<u64> {
+        if self.sras_sp == 0 {
+            return None;
+        }
+        Some(self.sras[self.sras_sp as usize - 1])
+    }
+
+    pub(crate) fn clear_ras(&mut self) {
+        self.sras_sp = 0;
+    }
 }

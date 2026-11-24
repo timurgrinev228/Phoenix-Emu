@@ -15,6 +15,15 @@ fn contains(code: &[u8], pat: &[u8]) -> bool {
 }
 
 #[test]
+fn dbg_sub_sp() {
+    let code = emit(vec![IrOp::SubReg {
+        rd: 32, rn: 32, rm: 0,
+        flags: FlagInfo::default(), wide: true,
+    }]);
+    eprintln!("DBG SUB SP: {:02x?}", code);
+}
+
+#[test]
 fn neon_store_pair_offset_includes_displacement() {
     // `stp q31, q31, [sp, #144]` is decoded as mode 0 (signed offset). The
     // emitter must add 0x90 to the base before the two 16-byte stores;

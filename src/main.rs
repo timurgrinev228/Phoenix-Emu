@@ -30,6 +30,9 @@ struct Options {
 }
 
 /// Detailed translator output goes to stderr unless --quiet is given.
+#[no_mangle]
+pub static mut PHOENIX_CURRENT_GUEST_PC: u64 = 0;
+
 static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
@@ -380,10 +383,29 @@ fn guest_early_alloc(bytes: usize) -> u64 {
         if GUEST_EARLY_HEAP.is_none() {
             GUEST_EARLY_HEAP = Some(vec![0u8; 32 * 1024 * 1024].into_boxed_slice());
         }
-        let base = GUEST_EARLY_HEAP.as_ref().unwrap().as_ptr() as u64;
+        let heap = GUEST_EARLY_HEAP.as_ref().unwrap();
+        let base = heap.as_ptr() as u64;
         let off = GUEST_EARLY_OFF;
-        GUEST_EARLY_OFF = (off + bytes.max(1) + 15) & !15usize;
+        let need = bytes.max(1);
+        let next = match off.checked_add(need).and_then(|n| n.checked_add(15)) {
+            Some(n) => n & !15usize,
+            None => return 0,
+        };
+        if next > heap.len() {
+            eprintln!("phoenix-emu: early allocator exhausted ({need} bytes at {off:#x})");
+            return 0;
+        }
+        GUEST_EARLY_OFF = next;
         base + off as u64
+    }
+}
+
+fn early_heap_range() -> Option<(u64, u64)> {
+    unsafe {
+        GUEST_EARLY_HEAP.as_ref().map(|h| {
+            let base = h.as_ptr() as u64;
+            (base, base + h.len() as u64)
+        })
     }
 }
 
@@ -491,7 +513,14 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             // a guest `ret`, so the RAS entry pushed by the caller's `bl`/`blr`
             // would otherwise survive and the next real `ret` would pop it
             // instead of its own return address.
-            let _ = jit.pop_return_address();
+            // The thunk returns straight to X30 without executing a guest
+            // RET. Pop the call's RAS entry only when it actually matches;
+            // otherwise a stale entry would corrupt the next real RET.
+            if jit.peek_return_address() == Some(state.x[30]) {
+                let _ = jit.pop_return_address();
+            } else {
+                jit.clear_return_addresses();
+            }
             state.pc = state.x[30];
             continue;
         }
@@ -502,15 +531,38 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 break;
             }
         }
-        if let Some(from) = pending_chain.take() {
-            let _ = jit.chain_blocks(from, at);
+        if std::env::var_os("PHOENIX_NO_CHAIN").is_none() {
+            if let Some(from) = pending_chain.take() {
+                let _ = jit.chain_blocks(from, at);
+            }
+        } else {
+            pending_chain = None;
         }
         let state = unsafe { &mut *state_ptr };
+        unsafe { PHOENIX_CURRENT_GUEST_PC = at; }
         trace_block!("block {at:#x}: enter");
+        if std::env::var_os("PHOENIX_WATCH").is_some() {
+            let lo = image.loader_bias + 0x2610;
+            let hi = image.loader_bias + 0x3000;
+            if (lo..hi).contains(&at) {
+                eprintln!("[watch] {at:#x} sp={:#x} fp={:#x} lr={:#x}", state.sp, state.x[29], state.x[30]);
+                {
+                    let fp = state.x[29];
+                    let saved_lr = unsafe { *((fp + 8) as *const u64) };
+                    eprintln!("[watch] {at:#x} frame_lr={saved_lr:#x}");
+                }
+                if let Some((hlo, hhi)) = early_heap_range() {
+                    for i in 19..=30 {
+                        let v = state.x[i];
+                        if v >= hlo && v < hhi {
+                            eprintln!("[watch] {at:#x} enter x{i}={v:#x} fp={:#x} lr={:#x} sp={:#x}", state.x[29], state.x[30], state.sp);
+                        }
+                    }
+                }
+            }
+        }
         let reason = jit.enter(state);
         let next_pc = state.pc;
-        if at == image.loader_bias + 0x1ef94 {
-        }
         trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
         match reason {
             ExitReason::BlockEnd(pc) => {
@@ -550,7 +602,13 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                         state.pc
                     );
                     // The stub is a call: control must return to the guest
-                    // caller, not fall through to the next instruction.
+                    // caller, not fall through to the next instruction. Keep
+                    // the RAS in sync exactly like the early-alloc thunk.
+                    if jit.peek_return_address() == Some(state.x[30]) {
+                        let _ = jit.pop_return_address();
+                    } else {
+                        jit.clear_return_addresses();
+                    }
                     state.pc = state.x[30];
                 } else {
                     break;

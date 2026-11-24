@@ -330,8 +330,8 @@ impl Emitter {
         a.mov(gs(OFF_SP), rbp)?;
         if self.flags_live {
             self.spill_flags(a)?;
+            self.flags_to_nzcv(a, self.carry_inverted)?;
         }
-        self.flags_to_nzcv(a, self.carry_inverted)?;
         self.flags_live = false;
         Ok(())
     }
@@ -516,15 +516,23 @@ impl Emitter {
     fn indirect_target(&self, a: &mut CodeAssembler, pc: u64, is_ret: bool, reg: RegIndex) -> Result<(), JitError> {
         // Result in rsi (second argument of the dispatch helper).
         if is_ret {
+            // The software RAS is only a prediction. X30 is the architectural
+            // return address; a signal frame, host thunk or longjmp can leave
+            // a stale prediction on the stack. Using it unconditionally sent
+            // the guest into arbitrary early-heap pointers.
             let mut use_reg = a.create_label();
             let mut have = a.create_label();
             a.cmp(ctx(CTX_SRAS_SP), 0i32)?;
             a.je(use_reg)?;
             a.mov(rax, ctx(CTX_SRAS_SP))?;
             a.sub(rax, 1i32)?;
-            a.mov(ctx(CTX_SRAS_SP), rax)?;
+            a.mov(rdx, rax)?;
             a.shl(rax, 3u32)?;
-            a.mov(rsi, qword_ptr(r14 + rax + CTX_SRAS as i32))?;
+            a.mov(rcx, qword_ptr(r14 + rax + CTX_SRAS as i32))?;
+            a.cmp(rcx, gs(CpuState::reg_offset(30)))?;
+            a.jne(use_reg)?;
+            a.mov(ctx(CTX_SRAS_SP), rdx)?;
+            a.mov(rsi, rcx)?;
             a.jmp(have)?;
             a.set_label(&mut use_reg)?;
             self.load_reg(a, reg, rsi)?;
@@ -941,6 +949,21 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::MulWide { rd, rn, rm, signed } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rcx)?;
+                if *signed {
+                    a.movsxd(rax, eax)?;
+                    a.movsxd(rcx, ecx)?;
+                } else {
+                    a.mov(eax, eax)?;
+                    a.mov(ecx, ecx)?;
+                }
+                a.imul_2(rax, rcx)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::MulHigh { rd, rn, rm, signed, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
@@ -1140,7 +1163,7 @@ impl Emitter {
                 a.jnz(compare)?;
                 a.mov(eax, *nzcv as u32)?;
                 a.mov(gs32(OFF_NZCV), eax)?;
-                self.flags_from_nzcv(&mut a, false)?;
+                self.flags_from_nzcv(&mut a, true)?;
                 a.jmp(done)?;
                 a.set_label(&mut compare)?;
                 let v = self.load_reg(&mut a, *rn, rax)?;
@@ -1176,7 +1199,7 @@ impl Emitter {
                 a.jnz(compare)?;
                 a.mov(eax, *nzcv as u32)?;
                 a.mov(gs32(OFF_NZCV), eax)?;
-                self.flags_from_nzcv(&mut a, false)?;
+                self.flags_from_nzcv(&mut a, true)?;
                 a.jmp(done)?;
                 a.set_label(&mut compare)?;
                 if *wide {
