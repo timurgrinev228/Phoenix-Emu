@@ -627,6 +627,27 @@ fn udiv_by_zero_returns_zero() {
 }
 
 #[test]
+fn ccmp_equal_with_ne_predicate_clears_zero_flag() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[8] = 0x1234;
+    state.x[19] = 0x1234;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::SubImm {
+            rd: 31, rn: 8, imm: 1,
+            flags: ir::FlagInfo { flags_written: true, flags_read: true, carry_inverted: true },
+            wide: true,
+        },
+        IrOp::CcmpReg { rn: 8, rm: 19, nzcv: 4, cond: ir::Cond::Ne, wide: true, negate: false },
+        IrOp::Cset { rd: 0, cond: ir::Cond::Ne },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0, "ccmp of equal values must leave Z set");
+}
+
+#[test]
 fn ccmp_register_false_path_installs_fixed_nzcv() {
     // `cmp x0, x1` (equal) followed by `ccmp x0, x2, #4, ne`: the condition
     // is false, so the fixed NZCV (Z=1) must become the live flags. A
