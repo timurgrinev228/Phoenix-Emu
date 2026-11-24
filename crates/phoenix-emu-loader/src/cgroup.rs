@@ -4,9 +4,9 @@ use rustix::thread::{sched_setaffinity, CpuSet};
 use std::fs;
 use std::path::PathBuf;
 
-/// `/sys/fs/cgroup/armrun-<pid>` for a given process.
+/// `/sys/fs/cgroup/phoenix-emu-<pid>` for a given process.
 pub fn cgroup_path(pid: u32) -> PathBuf {
-    PathBuf::from(format!("/sys/fs/cgroup/armrun-{pid}"))
+    PathBuf::from(format!("/sys/fs/cgroup/phoenix-emu-{pid}"))
 }
 
 /// cgroup v2 `memory.max` accepts a decimal number with an `M` suffix.
@@ -121,7 +121,7 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
             }
         }
         if let Err(e) = sched_setaffinity(None, &set) {
-            eprintln!("armrun: warning: sched_setaffinity failed: {e}");
+            eprintln!("phoenix-emu: warning: sched_setaffinity failed: {e}");
         }
     }
 
@@ -133,7 +133,7 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
     let path = cgroup_path(pid);
     if let Err(e) = fs::create_dir_all(&path) {
         eprintln!(
-            "armrun: warning: cannot create cgroup {} (no cgroup v2 delegation?): {e}",
+            "phoenix-emu: warning: cannot create cgroup {} (no cgroup v2 delegation?): {e}",
             path.display()
         );
         return None;
@@ -141,22 +141,22 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
 
     if ram_mib > 0 {
         if let Err(e) = fs::write(path.join("memory.max"), format_memory_limit(ram_mib)) {
-            eprintln!("armrun: warning: cannot set memory.max: {e}");
+            eprintln!("phoenix-emu: warning: cannot set memory.max: {e}");
         }
     }
     if !chosen.is_empty() {
         if let Err(e) = fs::write(path.join("cpuset.cpus"), format_cpu_list(&chosen)) {
-            eprintln!("armrun: warning: cannot set cpuset.cpus: {e}");
+            eprintln!("phoenix-emu: warning: cannot set cpuset.cpus: {e}");
         }
     }
     if let Err(e) = fs::write(path.join("cgroup.procs"), pid.to_string()) {
-        eprintln!("armrun: warning: cannot attach pid {pid} to cgroup: {e}");
+        eprintln!("phoenix-emu: warning: cannot attach pid {pid} to cgroup: {e}");
         let _ = fs::remove_dir(&path);
         return None;
     }
 
     eprintln!(
-        "armrun: resource limits active: cores={}, ram={}MiB, cgroup={}",
+        "phoenix-emu: resource limits active: cores={}, ram={}MiB, cgroup={}",
         cores,
         ram_mib,
         path.display()
@@ -172,7 +172,7 @@ mod tests {
     fn builds_cgroup_path() {
         assert_eq!(
             cgroup_path(4242),
-            PathBuf::from("/sys/fs/cgroup/armrun-4242")
+            PathBuf::from("/sys/fs/cgroup/phoenix-emu-4242")
         );
     }
 
