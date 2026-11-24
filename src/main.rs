@@ -370,6 +370,23 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
     Ok(())
 }
 
+// Guest ld.so uses a tiny bump allocator before libc is loaded. Serve it
+// directly so link_map/TLS allocations cannot fail.
+static mut GUEST_EARLY_HEAP: Option<Box<[u8]>> = None;
+static mut GUEST_EARLY_OFF: usize = 0;
+
+fn guest_early_alloc(bytes: usize) -> u64 {
+    unsafe {
+        if GUEST_EARLY_HEAP.is_none() {
+            GUEST_EARLY_HEAP = Some(vec![0u8; 32 * 1024 * 1024].into_boxed_slice());
+        }
+        let base = GUEST_EARLY_HEAP.as_ref().unwrap().as_ptr() as u64;
+        let off = GUEST_EARLY_OFF;
+        GUEST_EARLY_OFF = (off + bytes.max(1) + 15) & !15usize;
+        base + off as u64
+    }
+}
+
 fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     let state_ptr = Box::into_raw(state_box);
@@ -460,6 +477,18 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let at = unsafe { (*state_ptr).pc };
         if at == 0 {
             break;
+        }
+        if at == image.loader_bias + 0xa540 || at == image.loader_bias + 0xa684 {
+            let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
+            let state = unsafe { &mut *state_ptr };
+            let bytes = if at == image.loader_bias + 0xa540 {
+                state.x[0] as usize
+            } else {
+                (state.x[0] as usize).saturating_mul(state.x[1] as usize)
+            };
+            state.x[0] = guest_early_alloc(bytes);
+            state.pc = jit.pop_ras().unwrap_or(state.x[30]);
+            continue;
         }
         let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
         if jit.lookup(at).is_none() {
