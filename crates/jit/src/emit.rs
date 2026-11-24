@@ -1872,6 +1872,16 @@ impl Emitter {
                     a.pand(xmm1, xmm2)?;
                     a.packuswb(xmm0, xmm1)?;
                     a.movdqu(slot(*vd), xmm0)?;
+                } else if *lanes == 4 && self.features.has(CpuFeatures::SSE41) {
+                    // UMAXP V.4S: pairwise max of 8 dwords across Vn and Vm.
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.pshufd(xmm2, xmm0, 0b1011_0001)?; // swap adjacent dwords
+                    a.pmaxud(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.pshufd(xmm3, xmm1, 0b1011_0001)?;
+                    a.pmaxud(xmm1, xmm3)?;
+                    a.shufps(xmm0, xmm1, 0b10_00_10_00)?; // take lanes 0 and 2
+                    a.movdqu(slot(*vd), xmm0)?;
                 } else {
                     return Err(JitError::Unsupported("NeonUmaxp lanes"));
                 }
@@ -1906,6 +1916,15 @@ impl Emitter {
                     a.pand(xmm0, xmm2)?;
                     a.pand(xmm1, xmm2)?;
                     a.packusdw(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else if *lanes == 4 && self.features.has(CpuFeatures::SSE41) {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.pshufd(xmm2, xmm0, 0b1011_0001)?;
+                    a.pminud(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.pshufd(xmm3, xmm1, 0b1011_0001)?;
+                    a.pminud(xmm1, xmm3)?;
+                    a.shufps(xmm0, xmm1, 0b10_00_10_00)?;
                     a.movdqu(slot(*vd), xmm0)?;
                 } else {
                     return Err(JitError::Unsupported("NeonUminp lanes"));
@@ -2040,6 +2059,28 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::NeonLoadPost { vt, base, disp, size } => {
+                self.load_reg(&mut a, *base, rdx)?;
+                match *size {
+                    16 => a.movdqu(xmm0, xmmword_ptr(rdx))?,
+                    8 => a.movq(xmm0, qword_ptr(rdx))?,
+                    4 => a.movd(xmm0, dword_ptr(rdx))?,
+                    _ => return Err(JitError::Unsupported("neon load post size")),
+                }
+                a.movdqu(slot(*vt), xmm0)?;
+                a.lea(rcx, qword_ptr(rdx + *disp as i32))?;
+                self.store_reg(&mut a, *base, rcx)?;
+            }
+            IrOp::NeonLogImm8h { vd, vn, imm8, q, bic } => {
+                let mut pattern = (*imm8 as u64) * 0x0001_0001_0001_0001;
+                if !*q { pattern &= 0x0000_0000_ffff_ffff; }
+                if *bic { pattern = !pattern; }
+                a.movdqu(xmm0, slot(*vn))?;
+                a.mov(rdx, pattern)?;
+                a.movq(xmm1, rdx)?;
+                a.pand(xmm0, xmm1)?;
+                a.movdqu(slot(*vd), xmm0)?;
             }
             IrOp::NeonAddvB { vd, vn, elem_bytes } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;

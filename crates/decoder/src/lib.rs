@@ -979,9 +979,10 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (true, 0x07) if size == 1 => IrOp::NeonBitwise { vd, vn, vm, op: 3 },  // BSL
             (true, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 4 },  // BIT
             (false, 0x07) if size == 3 => IrOp::NeonBitwise { vd, vn, vm, op: 5 }, // BIF
-            (true, 0x29) if (size & 2) != 0 => IrOp::NeonUminp {
-                vd, vn, vm, lanes: if (size & 1) == 0 { 16 } else { 8 },
-            }, // UMINP
+            // UMAXP is opcode 0x29, UMINP is 0x2b (both U=1). The old code
+            // mapped 0x29 to UMINP and ignored byte/halfword forms.
+            (true, 0x29) => IrOp::NeonUmaxp { vd, vn, vm, lanes: 16u8 >> size },
+            (true, 0x2b) => IrOp::NeonUminp { vd, vn, vm, lanes: 16u8 >> size },
             _ => IrOp::Raw(word),
         });
     }
@@ -1039,6 +1040,21 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vn: field(word, 5, 0x1F) as u8,
             vm: field(word, 16, 0x1F) as u8,
             op: op as u8,
+        });
+    }
+
+    // ---- NEON BIC/ORR with a byte immediate replicated into 16-bit lanes --
+    // cmode 9: `bic/orr Vd.4h|8h, #imm8`. Fixed opcode bits are 0x0F00_9400.
+    if (word & 0x1F20_FC00) == 0x0F00_9400 && field(word, 12, 0xF) == 9 {
+        let imm8 = (((field(word, 16, 0x7) as u8) << 5) | field(word, 5, 0x1F) as u8);
+        // This is a unary operation: bits 9..5 are part of imm8, not an Rn.
+        let vd = (word & 0x1F) as u8;
+        return Some(IrOp::NeonLogImm8h {
+            vd,
+            vn: vd,
+            imm8,
+            q: (word & 0x4000_0000) != 0,
+            bic: (word & 0x2000_0000) != 0,
         });
     }
 
@@ -1171,6 +1187,17 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         } else {
             IrOp::NeonStore { vt, base, disp, size, mode }
         });
+    }
+
+    // ---- LD1 {Vt.16B}, [Xn], #imm (post-index immediate) -------------------
+    if field(word, 16, 0x1F) == 31 {
+        let q = (word & 0x4000_0000) != 0;
+        let base = field(word, 5, 0x1F) as RegIndex;
+        let vt = (word & 0x1F) as u8;
+        let size: u32 = if q { 16 } else { 8 };
+        if (word & 0xFFC0_F000) == 0x4CC0_7000 || (word & 0xFFC0_F000) == 0x0CC0_7000 {
+            return Some(IrOp::NeonLoadPost { vt, base: sp_operand(base), disp: size as i32, size });
+        }
     }
 
     // ---- LD1 / ST1 (single structure, no writeback) ------------------------
@@ -1684,6 +1711,10 @@ mod tests {
         assert!(matches!(d(0x0e20_5bff), IrOp::NeonCnt { vd: 31, vn: 31, elem_bytes: 8 }));
         assert!(matches!(d(0x0e31_bbff), IrOp::NeonAddvB { vd: 31, vn: 31, elem_bytes: 8 }));
         assert!(matches!(d(0xf202_e465), IrOp::AndImm { rd: 5, rn: 3, imm: 0xcccc_cccc_cccc_cccc, .. }));
+        assert!(matches!(d(0x6f07_9604), IrOp::NeonLogImm8h { vd: 4, vn: 4, imm8: 0xf0, q: true, bic: true }));
+        assert!(matches!(d(0x4cdf_7041), IrOp::NeonLoadPost { vt: 1, base: 2, disp: 16, size: 16 }));
+        assert!(matches!(d(0x6e22_a445), IrOp::NeonUmaxp { vd: 5, vn: 2, vm: 2, lanes: 16 }));
+        assert!(matches!(d(0x6e22_ac45), IrOp::NeonUminp { vd: 5, vn: 2, vm: 2, lanes: 16 }));
     }
 
     #[test]
@@ -1826,7 +1857,7 @@ mod tests {
         assert!(matches!(d(0x4c407820), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16, .. }));
         assert!(matches!(d(0x0c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 8, .. }));
         assert!(matches!(d(0x4c007020), IrOp::NeonStore { vt: 0, base: 1, disp: 0, size: 16, .. }));
-        assert!(matches!(d(0x4cdf7020), IrOp::Raw(0x4cdf7020))); // post-index
+        assert!(matches!(d(0x4cdf7020), IrOp::NeonLoadPost { vt: 0, base: 1, disp: 16, size: 16 })); // post-index
     }
 
     #[test]

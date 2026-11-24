@@ -319,7 +319,7 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Slack mapped above the initial stack pointer. AArch64 places argc, argv,
 /// envp and auxv at the top and guest code may still touch a few pages above
 /// its current SP (for example a string buffer ending at the initial top).
-const STACK_HEADROOM: usize = 256 * 1024;
+const STACK_HEADROOM: usize = 1024 * 1024;
 
 fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
