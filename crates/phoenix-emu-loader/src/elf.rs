@@ -305,6 +305,10 @@ impl LoadedImage {
 }
 
 const STACK_SIZE: usize = 8 * 1024 * 1024;
+/// Extra mapped bytes above the initial stack top. AArch64 strlen/memchr use
+/// aligned 16-byte loads that can read a few bytes past the last string byte;
+/// without a guard-free headroom those loads fault at the mapping boundary.
+const STACK_HEADROOM: usize = 4 * 1024 * 1024;
 
 fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
@@ -588,7 +592,7 @@ pub fn try_load_elf(
     let (tls, tls_len) = setup_tls(&bytes, &elf, load_bias, &mut mappings)?;
 
     // Initial stack.
-    let stack = Mapping::new(STACK_SIZE, ProtFlags::READ | ProtFlags::WRITE, None)?;
+    let stack = Mapping::new(STACK_SIZE + STACK_HEADROOM, ProtFlags::READ | ProtFlags::WRITE, None)?;
     let stack_top = (stack.base + STACK_SIZE) as u64;
     let phdr_vaddr = if let Some(p) = elf.program_headers.iter().find(|p| p.p_type == PT_PHDR) {
         p.p_vaddr.checked_add(load_bias).ok_or(LoadError::Overflow)?
@@ -600,6 +604,11 @@ pub fn try_load_elf(
             .checked_add(load_bias)
             .ok_or(LoadError::Overflow)?
     };
+    // Keep a descriptor for the main ELF open: glibc's ld.so needs AT_EXECFD
+    // to build the main link_map when PT_INTERP is present.
+    let exec_fd = fs::File::open(path)
+        .map(|f| { use std::os::fd::IntoRawFd; f.into_raw_fd() as u64 })
+        .unwrap_or(u64::MAX);
     let sp = setup_stack(
         &stack,
         argv,
@@ -610,6 +619,7 @@ pub fn try_load_elf(
         header.e_entry + load_bias,
         if loader_entry.is_some() { loader_bias } else { load_bias },
         pagesz,
+        exec_fd,
     )?;
     // Keep the stack alive for the whole run. Previously this mapping was
     // dropped at the end of `try_load_elf`, leaving `state.sp` pointing into
@@ -1049,6 +1059,7 @@ fn setup_stack(
     entry: u64,
     base: u64,
     pagesz: u64,
+    exec_fd: u64,
 ) -> Result<u64, LoadError> {
     // Bound the total push size up front so a hostile argv/envp cannot walk
     // off the bottom of the stack mapping.
@@ -1060,7 +1071,7 @@ fn setup_stack(
                 .and_then(|x| x.checked_add(1))
                 .ok_or(LoadError::Overflow)
         })?;
-    let words = 22usize // auxv pairs (10 existing + AT_HWCAP2)
+    let words = 24usize // auxv pairs (AT_EXECFD + 11 existing)
         + 2 // envp/argv terminators
         + argv.len()
         + envp.len()
@@ -1088,10 +1099,15 @@ fn setup_stack(
         push(sp, &b);
     }
     fn push_str(sp: &mut u64, s: &str) -> u64 {
-        let addr = *sp - s.len() as u64 - 1;
+        // push(bytes) lowers SP by len, then push(NUL) lowers it once more.
+        // The bytes therefore start at the *final* SP, not final SP - 1.
+        // Returning the latter made argv[0] point at the NUL terminator, so
+        // ld.so saw an empty program name and never mapped the main ELF.
         push(sp, s.as_bytes());
         push(sp, &[0]);
-        addr
+        // Stack grows down: the NUL sits at the final SP and the copied
+        // bytes start one byte above it.
+        *sp + 1
     }
 
     let rand = random_bytes();
@@ -1109,11 +1125,12 @@ fn setup_stack(
         push_u64(&mut sp, 0);
     }
 
-    // AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY,
+    // AT_EXECFD, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY,
     // AT_PLATFORM, AT_HWCAP, AT_RANDOM, AT_HWCAP2, AT_NULL.
     // These bits make glibc's IFUNC resolvers pick the baseline AArch64
     // implementations (FP/ASIMD/CRC32 and atomics) we can actually translate.
-    let aux: [(u64, u64); 11] = [
+    let aux: [(u64, u64); 12] = [
+        (2, exec_fd), // AT_EXECFD: ld.so maps the main ELF from this fd
         (3, phdr),
         (4, u64::from(phentsize)),
         (5, u64::from(phnum)),
@@ -1198,6 +1215,7 @@ mod tests {
             0x400_f24,
             0,
             4096,
+            u64::MAX,
         )
         .unwrap();
         assert_eq!(sp % 16, 0);
@@ -1207,20 +1225,21 @@ mod tests {
         assert_eq!(word(2), 0, "argv NULL");
         assert_ne!(word(3), 0, "envp[0]");
         assert_eq!(word(4), 0, "envp NULL — no hole before auxv");
-        let tags = [3u64, 4, 5, 6, 7, 9, 15, 16, 25, 26, 0];
+        let tags = [2u64, 3, 4, 5, 6, 7, 9, 15, 16, 25, 26, 0];
         for (i, tag) in tags.iter().enumerate() {
             assert_eq!(word(5 + i * 2), *tag, "auxv tag {i}");
         }
-        assert_eq!(word(5 + 1), 0x400_040, "AT_PHDR");
-        assert_eq!(word(5 + 3), 56, "AT_PHENT");
-        assert_eq!(word(5 + 5), 6, "AT_PHNUM");
-        assert_eq!(word(5 + 7), 4096, "AT_PAGESZ");
-        assert_eq!(word(5 + 9), 0, "AT_BASE");
-        assert_eq!(word(5 + 11), 0x400_f24, "AT_ENTRY");
-        assert_eq!(word(5 + 15), 0x13, "AT_HWCAP");
-        assert_eq!(word(5 + 19), 0, "AT_HWCAP2");
-        assert_ne!(word(5 + 13), 0, "AT_PLATFORM pointer");
-        assert_ne!(word(5 + 17), 0, "AT_RANDOM pointer");
+        assert_eq!(word(5 + 1), u64::MAX, "AT_EXECFD");
+        assert_eq!(word(5 + 3), 0x400_040, "AT_PHDR");
+        assert_eq!(word(5 + 5), 56, "AT_PHENT");
+        assert_eq!(word(5 + 7), 6, "AT_PHNUM");
+        assert_eq!(word(5 + 9), 4096, "AT_PAGESZ");
+        assert_eq!(word(5 + 11), 0, "AT_BASE");
+        assert_eq!(word(5 + 13), 0x400_f24, "AT_ENTRY");
+        assert_eq!(word(5 + 17), 0x13, "AT_HWCAP");
+        assert_eq!(word(5 + 21), 0, "AT_HWCAP2");
+        assert_ne!(word(5 + 15), 0, "AT_PLATFORM pointer");
+        assert_ne!(word(5 + 19), 0, "AT_RANDOM pointer");
     }
 
     #[test]
