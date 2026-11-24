@@ -105,6 +105,7 @@ fn add_reg_shift_w_zero_extends_before_store() {
         asr: true,
         sub: true,
         wide: false,
+        shift_kind: 2,
     }]);
     let zx = code.windows(2).position(|w| w == [0x89, 0xc0]).expect("mov eax,eax");
     let store = code.windows(3).position(|w| w == [0x48, 0x89, 0xc3]).expect("mov rbx,rax");
