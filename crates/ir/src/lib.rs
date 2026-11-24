@@ -234,6 +234,10 @@ pub enum IrOp {
     RorImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
     Cmp { rn: RegIndex, rm: RegIndex, wide: bool, shift_kind: u8, amount: u32 },
+    /// CMP (extended register): compare Rn with an extended/shifted Rm.
+    /// `width` is 8/16/32/64, `signed` selects SXT*/UXT*, and `amount` is the
+    /// left shift applied after extension.
+    CmpExt { rn: RegIndex, rm: RegIndex, signed: bool, width: u32, amount: u32, wide: bool },
     /// Conditional compare with an immediate: `ccmp Rn, #imm, #nzcv, cond`.
     CcmpImm { rn: RegIndex, imm: u64, nzcv: u32, cond: Cond, wide: bool, negate: bool },
     /// Conditional compare with a register: `ccmp Rn, Rm, #nzcv, cond`.

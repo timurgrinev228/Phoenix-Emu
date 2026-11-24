@@ -310,12 +310,18 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     // sf op S 01011 shift [0|1] Rm imm6|option+imm3 Rn Rd
     if (word & 0x1F00_0000) == 0x0B00_0000 {
         let rm = field(word, 16, 0x1F) as RegIndex;
-        let rn = sp_operand(field(word, 5, 0x1F) as RegIndex);
+        let extended = (word & 0x0020_0000) != 0;
+        // Only ADD/SUB (extended register) permits SP in Rn/Rd. In the
+        // shifted-register form encoding 31 is XZR: `neg x8, x8` is
+        // `sub x8, xzr, x8`. Treating it as SP made ld.so's page-alignment
+        // mask `neg x8, x8` become `sp - x8`, producing an unaligned mmap
+        // hint and EINVAL while mapping libc.so.6.
+        let rn = if extended { sp_operand(field(word, 5, 0x1F) as RegIndex) }
+                 else { field(word, 5, 0x1F) as RegIndex };
         let rd_raw = (word & 0x1F) as RegIndex;
         let sub = (word & 0x4000_0000) != 0;
         let setflags = (word & 0x2000_0000) != 0;
-        let rd = if rd_raw == 31 && !setflags { REG_SP } else { rd_raw };
-        let extended = (word & 0x0020_0000) != 0;
+        let rd = if extended && rd_raw == 31 && !setflags { REG_SP } else { rd_raw };
 
         if !extended {
             let shift = field(word, 22, 0x3);
@@ -358,6 +364,26 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             // extend a 32-bit W register (SXTW) -- common in glibc startup.
             let option = field(word, 13, 0x7);
             let imm3 = field(word, 10, 0x7);
+            if setflags && rd_raw == 31 {
+                // SUBS/ADDS with a discarded result is the CMP alias. glibc
+                // emits `cmp wN, wM, uxth` while checking ELF header fields.
+                let wide = (word & 0x8000_0000) != 0;
+                let mut width = match option & 0b11 {
+                    0b00 => 8,
+                    0b01 => 16,
+                    0b10 => 32,
+                    _ => 64,
+                };
+                if !wide && width == 64 { width = 32; }
+                return Some(IrOp::CmpExt {
+                    rn,
+                    rm,
+                    signed: (option & 0b100) != 0,
+                    width,
+                    amount: imm3,
+                    wide,
+                });
+            }
             if option == 0b011 && imm3 == 0 {
                 let flags = if setflags { flags_set(sub) } else { flags_none() };
                 let wide = (word & 0x8000_0000) != 0;
@@ -1109,7 +1135,7 @@ fn flag_behavior(op: &IrOp) -> (bool, bool, bool) {
     match op {
         IrOp::BCond { .. } | IrOp::Csel { .. } | IrOp::Cset { .. } | IrOp::CsInc { .. }
         | IrOp::CcmpImm { .. } | IrOp::CcmpReg { .. } => (true, false, false),
-        IrOp::Cmp { .. } => (false, true, true),
+        IrOp::Cmp { .. } | IrOp::CmpExt { .. } => (false, true, true),
         IrOp::Mrs { sysreg: SysReg::Nzcv, .. } => (true, false, false),
         IrOp::Msr { sysreg: SysReg::Nzcv, .. } => (false, true, false),
         // Raw instructions are treated conservatively: they may read flags
@@ -1526,6 +1552,17 @@ mod tests {
         assert!(matches!(
             d(0x3300_7808),
             IrOp::Bfi { rd: 8, rn: 0, lsb: 0, width: 31, sf: false }
+        ));
+    }
+
+    #[test]
+    fn neg_uses_xzr_not_sp() {
+        // `neg x8, x8` is SUB (shifted register) with Rn=31 == XZR. Encoding
+        // 31 as SP turned the mask computation into `sp - x8` and broke the
+        // AArch64 loader's page-aligned mmap hint for libc.so.6.
+        assert!(matches!(
+            d(0xcb08_03e8),
+            IrOp::SubReg { rd: 8, rn: 31, rm: 8, .. }
         ));
     }
 

@@ -324,6 +324,25 @@ fn load_post_advances_base_by_byte_displacement() {
 }
 
 #[test]
+fn store_w_writes_exactly_four_bytes() {
+    // `str w0, [sp, #248]` must not clobber the adjacent saved word at #252.
+    let mut stack = vec![0u8; 512];
+    let sp = stack.as_mut_ptr() as u64;
+    let mut state = CpuState::new(0x1000, sp, 0);
+    state.x[0] = 0x1122_3344_5566_7788;
+    unsafe {
+        *((sp + 248) as *mut u32) = 0xdead_beef;
+        *((sp + 252) as *mut u32) = 0x0000_0003;
+        sys::set_gs_base(&state).unwrap();
+    }
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::Store { rt: 0, base: 32, disp: 248, size: 4 }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(unsafe { *((sp + 248) as *const u32) }, 0x5566_7788);
+    assert_eq!(unsafe { *((sp + 252) as *const u32) }, 3, "32-bit store must not write eight bytes");
+}
+
+#[test]
 fn store_with_negative_displacement() {
     // glibc's _dl_catch_exception saves the jmp_buf pointer at [TPIDR - 40].
     let mut slots = [0u64; 8];

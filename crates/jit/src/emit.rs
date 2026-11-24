@@ -835,6 +835,10 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Movk { rd, imm, shift, wide } => {
+                // SHL/AND/OR below write host EFLAGS. Without preserving them
+                // a CMP immediately before a CCMP loses its condition (the
+                // second OSABI constant is built with MOVK between the two).
+                let saved = self.begin_clobber(&mut a)?;
                 let sh = (*shift & 63) as u32;
                 self.load_reg(&mut a, *rd, rax)?;
                 a.mov(rcx, (*imm as u64) << sh)?;
@@ -845,6 +849,7 @@ impl Emitter {
                 a.or(rax, rcx)?;
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
                 // load_reg returns a *register*, not a value: for spilled regs
                 // it already loaded into rax; for hot regs we must copy first.
                 // Handled by `load_reg` callers above via `mov rax, src`.
@@ -1121,9 +1126,12 @@ impl Emitter {
                 a.nop()?;
             }
             IrOp::CcmpImm { rn, imm, nzcv, cond, wide, negate } => {
-                // The condition is evaluated from the currently live flags,
-                // then either a compare or the fixed NZCV becomes the new
-                // architectural flag state.
+                // Constant-building MOVK/SHL/AND/OR sequences clobber host
+                // EFLAGS. Restore the guest flags before evaluating the
+                // condition, exactly like CSEL does, or `ccmp x0, x1, #4,
+                // ne` tests a stale ZF and rejects valid ELF headers.
+                let saved = self.begin_clobber(&mut a)?;
+                if saved { self.restore_flags(&mut a)?; }
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(ecx, al)?;
                 let mut compare = a.create_label();
@@ -1153,6 +1161,8 @@ impl Emitter {
                 // is a register. glibc's ELF-header check uses this form to
                 // accept both SYSV and GNU OSABI values; treating Rm as an
                 // immediate compared against #1 rejected every AArch64 DSO.
+                let saved = self.begin_clobber(&mut a)?;
+                if saved { self.restore_flags(&mut a)?; }
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(ecx, al)?;
                 let mut compare = a.create_label();
@@ -1191,6 +1201,29 @@ impl Emitter {
                         _ => a.shl(rdx, *amount)?,
                     }
                 }
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
+                if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
+                self.flags_live = true;
+                self.carry_inverted = true;
+            }
+            IrOp::CmpExt { rn, rm, signed, width, amount, wide } => {
+                self.discard_flags(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                match *width {
+                    8 => {
+                        if *signed { a.movsx(rdx, dl)?; } else { a.movzx(rdx, dl)?; }
+                    }
+                    16 => {
+                        if *signed { a.movsx(rdx, dx)?; } else { a.movzx(rdx, dx)?; }
+                    }
+                    32 => {
+                        if *signed { a.movsxd(rdx, edx)?; } else { a.mov(edx, edx)?; }
+                    }
+                    64 => {}
+                    _ => return Err(JitError::Unsupported("cmp extend width")),
+                }
+                if *amount != 0 { a.shl(rdx, *amount)?; }
                 if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
                 if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
                 self.flags_live = true;
@@ -1251,6 +1284,8 @@ impl Emitter {
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::Cset { rd, cond } => {
+                let saved = self.begin_clobber(&mut a)?;
+                if saved { self.restore_flags(&mut a)?; }
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(rax, al)?;
                 self.store_reg(&mut a, *rd, rax)?;
@@ -2346,10 +2381,48 @@ fn store_mem(
     value: AsmRegister64,
     size: u32,
 ) -> Result<(), JitError> {
+    // iced's `mov(mem, r64)` always encodes MOV r/m64, r64 — even when the
+    // memory operand is a dword_ptr. Passing a 64-bit register here wrote
+    // eight bytes for `str wN, [sp, #248]`, zeroing the adjacent saved e_type
+    // slot and making ld.so reject libc.so.6 as "cannot dynamically load
+    // executable". Narrow the source register to the access width.
     match size {
-        1 => { a.mov(byte_ptr(base + disp), value)?; }
-        2 => { a.mov(word_ptr(base + disp), value)?; }
-        4 => { a.mov(dword_ptr(base + disp), value)?; }
+        1 => {
+            let v = if value == rax { al } else if value == rcx { cl }
+                else if value == rdx { dl } else if value == rbx { bl }
+                else if value == rsp { spl } else if value == rbp { bpl }
+                else if value == rsi { sil } else if value == rdi { dil }
+                else if value == r8 { r8b } else if value == r9 { r9b }
+                else if value == r10 { r10b } else if value == r11 { r11b }
+                else if value == r12 { r12b } else if value == r13 { r13b }
+                else if value == r14 { r14b } else if value == r15 { r15b }
+                else { return Err(JitError::Unsupported("store reg width 8")); };
+            a.mov(byte_ptr(base + disp), v)?;
+        }
+        2 => {
+            let v = if value == rax { ax } else if value == rcx { cx }
+                else if value == rdx { dx } else if value == rbx { bx }
+                else if value == rsp { sp } else if value == rbp { bp }
+                else if value == rsi { si } else if value == rdi { di }
+                else if value == r8 { r8w } else if value == r9 { r9w }
+                else if value == r10 { r10w } else if value == r11 { r11w }
+                else if value == r12 { r12w } else if value == r13 { r13w }
+                else if value == r14 { r14w } else if value == r15 { r15w }
+                else { return Err(JitError::Unsupported("store reg width 16")); };
+            a.mov(word_ptr(base + disp), v)?;
+        }
+        4 => {
+            let v = if value == rax { eax } else if value == rcx { ecx }
+                else if value == rdx { edx } else if value == rbx { ebx }
+                else if value == rsp { esp } else if value == rbp { ebp }
+                else if value == rsi { esi } else if value == rdi { edi }
+                else if value == r8 { r8d } else if value == r9 { r9d }
+                else if value == r10 { r10d } else if value == r11 { r11d }
+                else if value == r12 { r12d } else if value == r13 { r13d }
+                else if value == r14 { r14d } else if value == r15 { r15d }
+                else { return Err(JitError::Unsupported("store reg width 32")); };
+            a.mov(dword_ptr(base + disp), v)?;
+        }
         8 => { a.mov(qword_ptr(base + disp), value)?; }
         _ => return Err(JitError::Unsupported("store size")),
     }
