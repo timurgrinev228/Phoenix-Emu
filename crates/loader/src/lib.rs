@@ -19,7 +19,7 @@ use std::fmt;
 
 pub use appimage::{try_open_appimage, AppImage, AppImageError};
 pub use cgroup::{apply_resource_limits, cgroup_path, CgroupGuard};
-pub use elf::{try_load_elf, ImageKind, LoadError, LoadedImage, SegmentInfo};
+pub use elf::{try_load_elf, ImageKind, LoadError, LoadedImage, Prot, SegmentInfo};
 
 /// Load an ELF64 AArch64 image.
 ///

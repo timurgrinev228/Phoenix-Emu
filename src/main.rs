@@ -37,6 +37,7 @@ pub static mut PHOENIX_STACK_END: u64 = 0;
 #[no_mangle]
 pub static mut PHOENIX_JIT_ADDR: u64 = 0;
 
+static GUEST_EXEC_RANGE: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
 static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
@@ -278,6 +279,13 @@ unsafe extern "C" fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
 
 unsafe extern "C" fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
     if src.is_null() || len > 1 << 20 {
+        return -22;
+    }
+    let (lo, hi) = *GUEST_EXEC_RANGE.lock().unwrap_or_else(|e| e.into_inner());
+    if lo != 0 && addr >= lo && addr < hi {
+        eprintln!(
+            "phoenix-emu: refused guest write into executable text at {addr:#x} (len {len:#x})"
+        );
         return -22;
     }
     std::ptr::copy_nonoverlapping(src, addr as *mut u8, len);
@@ -974,6 +982,17 @@ fn main() {
                     format!(" from PHOENIX_EMU_LOADER={override_path}")
                 }
             );
+        }
+    }
+    {
+        let execs: Vec<_> = image
+            .segments
+            .iter()
+            .filter(|s| matches!(s.prot, loader::Prot::ReadExec))
+            .collect();
+        if let Some(s) = execs.first() {
+            *GUEST_EXEC_RANGE.lock().unwrap_or_else(|e| e.into_inner()) =
+                (s.guest_base, s.guest_base + s.len as u64);
         }
     }
     let state = Box::new(image.cpu_state());
