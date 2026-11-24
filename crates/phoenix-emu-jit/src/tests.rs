@@ -298,3 +298,4 @@ fn neon_addhn_narrows_with_high_half_cleared() {
     assert!(hex.contains("66 0f 71 d0 08"), "ADDHN must shift right by 8: {hex}");
     assert!(hex.contains("0f db"), "ADDHN must pack words to bytes: {hex}");
 }
+
