@@ -1071,7 +1071,7 @@ fn setup_stack(
                 .and_then(|x| x.checked_add(1))
                 .ok_or(LoadError::Overflow)
         })?;
-    let words = 24usize // auxv pairs (AT_EXECFD + 11 existing)
+    let words = 26usize // auxv pairs (AT_EXECFD + AT_EXECFN + 11 existing)
         + 2 // envp/argv terminators
         + argv.len()
         + envp.len()
@@ -1131,7 +1131,7 @@ fn setup_stack(
     // AT_PLATFORM, AT_HWCAP, AT_RANDOM, AT_HWCAP2, AT_NULL.
     // These bits make glibc's IFUNC resolvers pick the baseline AArch64
     // implementations (FP/ASIMD/CRC32 and atomics) we can actually translate.
-    let aux: [(u64, u64); 12] = [
+    let aux: [(u64, u64); 13] = [
         (2, exec_fd), // AT_EXECFD: ld.so maps the main ELF from this fd
         (3, phdr),
         (4, u64::from(phentsize)),
@@ -1145,6 +1145,7 @@ fn setup_stack(
         (16, (1u64 << 0) | (1u64 << 1) | (1u64 << 4)), // FP | ASIMD | CRC32
         (25, random_addr),
         (26, 0), // AT_HWCAP2: no LSE atomics
+        (31, argv_addrs[0]), // AT_EXECFN: program name used by ld.so
         (0, 0),
     ];
     for (tag, val) in aux.iter().rev() {
@@ -1227,7 +1228,7 @@ mod tests {
         assert_eq!(word(2), 0, "argv NULL");
         assert_ne!(word(3), 0, "envp[0]");
         assert_eq!(word(4), 0, "envp NULL — no hole before auxv");
-        let tags = [2u64, 3, 4, 5, 6, 7, 9, 15, 16, 25, 26, 0];
+        let tags = [2u64, 3, 4, 5, 6, 7, 9, 15, 16, 25, 26, 31, 0];
         for (i, tag) in tags.iter().enumerate() {
             assert_eq!(word(5 + i * 2), *tag, "auxv tag {i}");
         }
