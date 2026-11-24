@@ -30,6 +30,11 @@ struct Options {
 }
 
 /// Detailed translator output goes to stderr unless --quiet is given.
+#[no_mangle]
+pub static mut PHOENIX_CTX_ADDR: u64 = 0;
+#[no_mangle]
+pub static mut PHOENIX_STACK_END: u64 = 0;
+
 static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
@@ -426,6 +431,8 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     let state_ptr = Box::into_raw(state_box);
     unsafe {
+        PHOENIX_CTX_ADDR = state_ptr as u64;
+        PHOENIX_STACK_END = image.stack_top + 1024 * 1024;
         if let Err(e) = set_gs_base(&*state_ptr) {
             eprintln!("phoenix-emu: arch_prctl(ARCH_SET_GS) failed: {e:?}");
             return 1;
@@ -550,6 +557,14 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let state = unsafe { &mut *state_ptr };
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
+        let end = unsafe { PHOENIX_STACK_END };
+        if end != 0 {
+            for (i, v) in state.x.iter().enumerate() {
+                if *v == end {
+                    eprintln!("[stackend] after {at:#x} x{i}={end:#x} reason={reason:?}");
+                }
+            }
+        }
         let next_pc = state.pc;
         trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
         match reason {
