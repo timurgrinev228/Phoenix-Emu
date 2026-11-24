@@ -392,6 +392,8 @@ pub enum IrOp {
     /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.
     NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
+    /// LD1 {Vt.<T>, ...}, [Xn]: load `count` consecutive vectors.
+    NeonLd1Multi { vt: u8, count: u8, base: RegIndex, elem_bytes: u32 },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// Vector load/store with a register offset: [base + (index << lsl)].
     NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool, size: u32 },

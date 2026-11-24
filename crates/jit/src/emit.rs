@@ -2193,14 +2193,23 @@ impl Emitter {
                         a.pandn(xmm2, xmm1)?;
                         a.por(xmm0, xmm2)?;
                     }
-                    4 | 5 => {
-                        // BIT/BIF: Vd = (Vn & Vm) | (Vd & ~Vm)
+                    4 => {
+                        // BIT: Vd = (Vn & Vm) | (Vd & ~Vm).
+                        // iced's pandn(dest, src) computes ~dest & src.
                         a.movdqu(xmm2, slot(*vd))?;
                         a.movdqu(xmm3, xmm1)?;
-                        a.pand(xmm0, xmm1)?;     // Vn & Vm
-                        if *op == 4 { a.pandn(xmm2, xmm3)?; }
-                        else { a.pandn(xmm3, xmm2)?; a.movdqu(xmm2, xmm3)?; }
-                        a.por(xmm0, xmm2)?;
+                        a.pand(xmm0, xmm1)?;        // Vn & Vm
+                        a.pandn(xmm3, xmm2)?;       // Vd & ~Vm
+                        a.por(xmm0, xmm3)?;
+                    }
+                    5 => {
+                        // BIF: Vd = (Vd & Vm) | (Vn & ~Vm).
+                        a.movdqu(xmm2, slot(*vd))?;
+                        a.movdqu(xmm3, xmm1)?;
+                        a.pand(xmm2, xmm3)?;        // Vd & Vm
+                        a.pandn(xmm3, xmm0)?;       // Vn & ~Vm
+                        a.por(xmm2, xmm3)?;
+                        a.movdqu(xmm0, xmm2)?;
                     }
                     _ => a.pandn(xmm0, xmm1)?,  // BIC: vn & ~vm
                 }
@@ -2618,6 +2627,19 @@ impl Emitter {
             IrOp::NeonZero { vd } => {
                 a.pxor(xmm0, xmm0)?;
                 a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonLd1Multi { vt, count, base, elem_bytes } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                for i in 0..(*count as usize) {
+                    let dst = slot(((*vt as usize + i) & 31) as u8);
+                    match *elem_bytes {
+                        16 => a.movdqu(xmm0, xmmword_ptr(rdx + (i * 16) as i32))?,
+                        8 => a.movq(xmm0, qword_ptr(rdx + (i * 8) as i32))?,
+                        _ => return Err(JitError::Unsupported("NeonLd1Multi elem_bytes")),
+                    }
+                    a.movdqu(dst, xmm0)?;
+                }
             }
             IrOp::NeonLoad { vt, base, disp, size, mode } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;

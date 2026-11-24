@@ -956,11 +956,13 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- CMEQ Vd.<T>, Vn.<T>, #0 (two-register misc) ------------------------
-    if (word & 0xDF3F_FC00) == 0x4E20_9800 {
+    if (word & 0xDF3F_FC00) == 0x4E20_9800 || (word & 0xDF3F_FC00) == 0x0E20_9800 {
+        let q = (word & 0x4000_0000) != 0;
+        let lanes = (if q { 16u8 } else { 8u8 }) >> field(word, 22, 0x3);
         return Some(IrOp::NeonCmeqZero {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
-            lanes: 16u8 >> field(word, 22, 0x3),
+            lanes,
         });
     }
 
@@ -1363,6 +1365,21 @@ fn decode_neon(word: u32) -> Option<IrOp> {
                 IrOp::NeonLoad { vt, base, disp: 0, size: total_bytes, mode: 0 }
             } else {
                 IrOp::NeonStore { vt, base, disp: 0, size: total_bytes, mode: 0 }
+            });
+        }
+    }
+    // ---- LD1 { Vt.<T>, Vt+1.<T>, ... }, [Xn] -----------------------------
+    if (word & 0xBFC0_0000) == 0x0C40_0000 && field(word, 16, 0x1F) == 0 {
+        let count = match field(word, 12, 0xF) {
+            0x7 => 1, 0xa => 2, 0x6 => 3, 0x2 => 4, _ => 0,
+        };
+        if count != 0 {
+            let q = (word & 0x4000_0000) != 0;
+            return Some(IrOp::NeonLd1Multi {
+                vt: (word & 0x1F) as u8,
+                count,
+                base: sp_operand(field(word, 5, 0x1F) as RegIndex),
+                elem_bytes: if q { 16 } else { 8 },
             });
         }
     }
