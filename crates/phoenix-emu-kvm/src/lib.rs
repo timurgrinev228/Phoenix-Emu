@@ -1,5 +1,5 @@
 //! `phoenix-emu-kvm` — pure-Rust KVM driver, nested-KVM shim and Venus/Virgl GPU
-//! host backend for the armrun AArch64 -> x86_64 JIT runner.
+//! host backend for the phoenix-emu AArch64 -> x86_64 JIT runner.
 //!
 //! No C dependencies: every kernel interface is reached either through
 //! `rustix` (which uses raw syscalls on the `linux_raw` backend) or through
@@ -9,7 +9,7 @@
 //!
 //! The x86-64 `driver` below talks to a real host `/dev/kvm` and is only for
 //! x86 guests. When an AArch64 system binary such as `qemu-system-aarch64`
-//! runs under armrun, its `KVM_*` ioctls are intercepted by `phoenix-emu-sys` and
+//! runs under phoenix-emu, its `KVM_*` ioctls are intercepted by `phoenix-emu-sys` and
 //! emulated in user space; no AArch64 ioctl is ever forwarded to the x86-64
 //! host device. This crate currently provides only the shared ioctl layouts
 //! for that path. Software stage-1 translation, EL1 system-register modeling
