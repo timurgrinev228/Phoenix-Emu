@@ -1103,11 +1103,13 @@ fn setup_stack(
         // The bytes therefore start at the *final* SP, not final SP - 1.
         // Returning the latter made argv[0] point at the NUL terminator, so
         // ld.so saw an empty program name and never mapped the main ELF.
-        push(sp, s.as_bytes());
+        // Stack grows down: push the terminator first, then the bytes, so
+        // the final SP points at the first character and the NUL follows the
+        // string. The old order put the NUL *below* the string, leaving every
+        // guest argv/env/aux string unterminated.
         push(sp, &[0]);
-        // Stack grows down: the NUL sits at the final SP and the copied
-        // bytes start one byte above it.
-        *sp + 1
+        push(sp, s.as_bytes());
+        *sp
     }
 
     let rand = random_bytes();
