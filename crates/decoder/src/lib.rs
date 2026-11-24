@@ -517,17 +517,18 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     }
 
     // ---- UMULH / SMULH and UMULL / SMULL ----------------------------------
-    // Both live in the 0x1B MADD family with Ra = 31. Bit 21 selects the
+    // Both live in the 0x1B MADD family with Ra = 31. Bit 22 selects the
     // high-half form (UMULH/SMULH); when it is clear the instruction is a
-    // widening 32x32->64 multiply (UMULL/SMULL). Treating UMULL as UMULH made
-    // ld.so's dynamic-alloca size collapse to zero and overwrite the caller's
-    // saved frame withcallee-saved registers.
+    // widening 32x32->64 multiply (UMULL/SMULL). Bit 23 is 1 for the unsigned
+    // form and 0 for the signed one. Treating UMULL as UMULH made ld.so's
+    // dynamic-alloca size collapse to zero and overwrite the caller's saved
+    // frame with callee-saved registers.
     if (word & 0x1F00_0000) == 0x1B00_0000 && field(word, 10, 0x1F) == 31 {
         let rd = (word & 0x1F) as RegIndex;
         let rn = field(word, 5, 0x1F) as RegIndex;
         let rm = field(word, 16, 0x1F) as RegIndex;
-        let signed = (word & 0x0080_0000) != 0;
-        if (word & 0x0020_0000) != 0 {
+        let signed = (word & 0x0080_0000) == 0;
+        if (word & 0x0040_0000) != 0 {
             return Some(IrOp::MulHigh {
                 rd, rn, rm, signed,
                 wide: (word & 0x8000_0000) != 0,
@@ -1547,6 +1548,29 @@ mod tests {
         assert!(matches!(
             d(0x9b17_6eca),
             IrOp::Madd { rd: 10, rn: 22, rm: 23, ra: 27, sf: true, sub: false }
+        ));
+    }
+
+    #[test]
+    fn widening_and_high_multiplies_are_distinguished() {
+        // The Ra=31 slot of the MADD family encodes both 32x32->64
+        // UMULL/SMULL and full-width UMULH/SMULH. Confusing them made ld.so
+        // compute a zero-sized dynamic alloca and clobber its saved frame.
+        assert!(matches!(
+            d(0x9ba2_7c20), // umull x0, w1, w2
+            IrOp::MulWide { rd: 0, rn: 1, rm: 2, signed: false }
+        ));
+        assert!(matches!(
+            d(0x9b22_7c20), // smull x0, w1, w2
+            IrOp::MulWide { rd: 0, rn: 1, rm: 2, signed: true }
+        ));
+        assert!(matches!(
+            d(0x9bc2_7c20), // umulh x0, x1, x2
+            IrOp::MulHigh { rd: 0, rn: 1, rm: 2, signed: false, wide: true }
+        ));
+        assert!(matches!(
+            d(0x9b42_7c20), // smulh x0, x1, x2
+            IrOp::MulHigh { rd: 0, rn: 1, rm: 2, signed: true, wide: true }
         ));
     }
 

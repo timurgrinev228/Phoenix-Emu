@@ -667,6 +667,7 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Madd { rd, rn, rm, ra, sf, sub } => {
+                let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 let acc = self.load_reg(&mut a, *ra, rcx)?;
@@ -687,6 +688,7 @@ impl Emitter {
                     a.mov(eax, eax)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
@@ -811,6 +813,7 @@ impl Emitter {
                 else { self.end_clobber(&mut a, saved)?; }
             }
             IrOp::OrrImm { rd, rn, imm, sf, eor } => {
+                let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 if *sf {
                     a.mov(rcx, *imm)?;
@@ -820,6 +823,7 @@ impl Emitter {
                     a.mov(eax, eax)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Eor { rd, rn, rm, flags, wide, invert_rm } => {
                 let saved = self.begin_clobber(&mut a)?;
@@ -891,6 +895,7 @@ impl Emitter {
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::Bfi { rd, rn, lsb, width, sf } => {
+                let saved = self.begin_clobber(&mut a)?;
                 // Read-modify-write the destination. Source bits are masked to
                 // the field width and shifted into place; for the 32-bit form
                 // truncating to 32 bits also zero-extends into the host reg.
@@ -920,6 +925,7 @@ impl Emitter {
                     a.mov(eax, eax)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::ShiftReg { rd, rn, rm, kind, wide } => {
                 // x86 variable shifts mask the count to 5/6 bits, exactly like
@@ -1021,6 +1027,7 @@ impl Emitter {
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::RorImm { rd, rn, amount, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, x)?;
                 if *wide {
@@ -1031,8 +1038,10 @@ impl Emitter {
                     a.mov(eax, eax)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Sbfm { rd, rn, immr, imms, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, x)?;
                 let bits = if *wide { 64u32 } else { 32u32 };
@@ -1049,8 +1058,10 @@ impl Emitter {
                 }
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Rev { rd, rn, kind, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, x)?;
                 match *kind {
@@ -1079,6 +1090,7 @@ impl Emitter {
                 }
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
             }
             IrOp::Clz { rd, rn, wide } => {
                 let saved = self.begin_clobber(&mut a)?;

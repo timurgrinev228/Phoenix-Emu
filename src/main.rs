@@ -30,9 +30,6 @@ struct Options {
 }
 
 /// Detailed translator output goes to stderr unless --quiet is given.
-#[no_mangle]
-pub static mut PHOENIX_CURRENT_GUEST_PC: u64 = 0;
-
 static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
@@ -400,15 +397,6 @@ fn guest_early_alloc(bytes: usize) -> u64 {
     }
 }
 
-fn early_heap_range() -> Option<(u64, u64)> {
-    unsafe {
-        GUEST_EARLY_HEAP.as_ref().map(|h| {
-            let base = h.as_ptr() as u64;
-            (base, base + h.len() as u64)
-        })
-    }
-}
-
 fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     let state_ptr = Box::into_raw(state_box);
@@ -531,36 +519,11 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 break;
             }
         }
-        if std::env::var_os("PHOENIX_NO_CHAIN").is_none() {
-            if let Some(from) = pending_chain.take() {
-                let _ = jit.chain_blocks(from, at);
-            }
-        } else {
-            pending_chain = None;
+        if let Some(from) = pending_chain.take() {
+            let _ = jit.chain_blocks(from, at);
         }
         let state = unsafe { &mut *state_ptr };
-        unsafe { PHOENIX_CURRENT_GUEST_PC = at; }
         trace_block!("block {at:#x}: enter");
-        if std::env::var_os("PHOENIX_WATCH").is_some() {
-            let lo = image.loader_bias + 0x2610;
-            let hi = image.loader_bias + 0x3000;
-            if (lo..hi).contains(&at) {
-                eprintln!("[watch] {at:#x} sp={:#x} fp={:#x} lr={:#x}", state.sp, state.x[29], state.x[30]);
-                {
-                    let fp = state.x[29];
-                    let saved_lr = unsafe { *((fp + 8) as *const u64) };
-                    eprintln!("[watch] {at:#x} frame_lr={saved_lr:#x}");
-                }
-                if let Some((hlo, hhi)) = early_heap_range() {
-                    for i in 19..=30 {
-                        let v = state.x[i];
-                        if v >= hlo && v < hhi {
-                            eprintln!("[watch] {at:#x} enter x{i}={v:#x} fp={:#x} lr={:#x} sp={:#x}", state.x[29], state.x[30], state.sp);
-                        }
-                    }
-                }
-            }
-        }
         let reason = jit.enter(state);
         let next_pc = state.pc;
         trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
