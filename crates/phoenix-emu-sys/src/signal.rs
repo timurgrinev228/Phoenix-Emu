@@ -189,6 +189,13 @@ pub extern "C" fn fault_handler(
 
     let mut mapped = PcMapEntry::default();
     let lookup = unsafe { (cb.lookup_pc)(host_pc, &mut mapped) };
+    if lookup == 0 {
+        state::log_str("phoenix-emu-sys: JIT fault at host pc ");
+        state::log_u64(host_pc);
+        state::log_str(" guest pc ");
+        state::log_u64(mapped.guest_pc);
+        state::log_str("\n");
+    }
     if lookup != 0 {
         // Only a fault whose host RIP is inside a registered generated-code
         // range can be a guest signal. Everything else is a host bug and must
