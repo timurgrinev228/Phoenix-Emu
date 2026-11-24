@@ -184,7 +184,7 @@ pub unsafe fn rdgsbase() -> u64 {
 /// returns, and we immediately ask it to restore the host context.
 ///
 /// This function never returns; the guest context is restored separately by
-/// `armrun`'s `rt_sigreturn` emulation.
+/// `phoenix-emu`'s `rt_sigreturn` emulation.
 pub unsafe extern "C" fn signal_restorer() -> ! {
     asm!(
         "mov rax, {nr}",
