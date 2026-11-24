@@ -498,7 +498,7 @@ impl WaylandDmabuf {
             return Err(Error::Protocol("bind_globals() must succeed first".into()));
         }
         let id = self.alloc_id();
-        let _msg = WlMessage::new(self.dmabuf_id, 0).u32(id).encode();
+        let _msg = WlMessage::new(self.dmabuf_id, 1).u32(id).encode();
         // TODO: flush _msg via sendmsg (with no fds), then return WlParams.
         Ok(WlParams { id, stream: None })
     }
@@ -513,7 +513,7 @@ impl WaylandDmabuf {
             return Err(Error::Protocol("wl_compositor not bound".into()));
         }
         self.surface_id = self.alloc_id();
-        let _msg = WlMessage::new(self.compositor_id, 0).u32(self.surface_id).encode();
+        let _msg = WlMessage::new(self.compositor_id, 1).u32(self.surface_id).encode();
         // TODO: round-trip and create xdg_surface/xdg_toplevel.
         Ok(self.surface_id)
     }
@@ -537,7 +537,7 @@ impl WlParams {
     /// `params.add(fd, plane_idx, offset, stride, modifier_hi, modifier_lo)`.
     /// The fd is queued for SCM_RIGHTS transfer; no pixel bytes are copied.
     pub fn add(&mut self, buf: &DmaBuf, plane: u32, offset: u32, stride: u32, modifier: u64) -> WlMessage {
-        WlMessage::new(self.id, 0)
+        WlMessage::new(self.id, 1)
             .fd(buf.fd().as_raw_fd())
             .u32(plane)
             .u32(offset)
@@ -548,7 +548,7 @@ impl WlParams {
 
     /// `params.create(width, height, format, flags)` -> `wl_buffer`.
     pub fn create(&mut self, width: u32, height: u32, format: u32, flags: u32) -> WlMessage {
-        WlMessage::new(self.id, 1)
+        WlMessage::new(self.id, 2)
             .u32(width)
             .u32(height)
             .u32(format)
@@ -560,8 +560,9 @@ impl WlParams {
     pub fn attach_commit(surface: u32, buffer: u32, x: i32, y: i32) -> [WlMessage; 3] {
         [
             WlMessage::new(surface, 1).u32(buffer).u32(x as u32).u32(y as u32), // wl_surface.attach
-            WlMessage::new(surface, 3).u32(0), // wl_surface.damage (full surface)
-            WlMessage::new(surface, 4),        // wl_surface.commit
+            WlMessage::new(surface, 2)
+                .u32(0).u32(0).u32(i32::MAX as u32).u32(i32::MAX as u32), // wl_surface.damage (whole surface)
+            WlMessage::new(surface, 6),        // wl_surface.commit
         ]
     }
 }
@@ -697,7 +698,7 @@ mod tests {
         assert!(create.fds.is_empty());
         let attached = WlParams::attach_commit(0xff00_0020, 0xff00_0030, 0, 0);
         assert_eq!(attached.len(), 3);
-        assert_eq!(attached[2].opcode, 4); // wl_surface.commit
+        assert_eq!(attached[2].opcode, 6); // wl_surface.commit
     }
 
     #[test]
