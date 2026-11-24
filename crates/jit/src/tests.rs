@@ -139,6 +139,15 @@ fn cmp_reg_w_uses_32bit_compare() {
 }
 
 #[test]
+fn and_imm32_zero_extends() {
+    let code = emit(vec![IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 }]);
+    // 32-bit AND must zero the upper half; `and rax, imm32` would preserve it
+    // and corrupt the hidden-bit/version fields ld.so builds on the stack.
+    assert!(contains(&code, &[0x25, 0x00, 0x80, 0x00, 0x00]), "32-bit and missing: {:02x?}", code);
+    assert!(contains(&code, &[0x89, 0xc0]), "zero-extension missing: {:02x?}", code);
+}
+
+#[test]
 fn ldr_uses_mov() {
     let code = emit(vec![IrOp::Load {
         rt: 0,

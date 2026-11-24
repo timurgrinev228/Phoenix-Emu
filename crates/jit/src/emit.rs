@@ -835,6 +835,14 @@ impl Emitter {
                 self.flags_live = true;
                 self.carry_inverted = false;
             }
+            IrOp::AndImm32 { rd, rn, imm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.mov(eax, eax)?;
+                a.and(eax, *imm as i32)?;
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::AndImm { rd, rn, imm } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;

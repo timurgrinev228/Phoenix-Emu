@@ -500,7 +500,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 if opc == 1 || opc == 2 {
                     return Some(IrOp::OrrImm { rd, rn, imm, sf, eor: opc == 2 });
                 }
-                return Some(IrOp::AndImm { rd, rn, imm });
+                return Some(if sf {
+                    IrOp::AndImm { rd, rn, imm }
+                } else {
+                    IrOp::AndImm32 { rd, rn, imm }
+                });
             }
         }
         return Some(IrOp::Raw(word));
