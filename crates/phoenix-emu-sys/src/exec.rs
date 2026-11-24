@@ -1,8 +1,8 @@
 //! `execve` / `execveat` interception for AArch64 ELF targets.
 //!
 //! When the guest asks to execute an AArch64 ELF we rewrite argv so the host
-//! launches `<armrun_self> <target> [original args...]`. The original argv and
-//! envp are passed through `ARMRUN_GUEST_ARGV` / `ARMRUN_GUEST_ENVP` as
+//! launches `<phoenix-emu_self> <target> [original args...]`. The original argv and
+//! envp are passed through `PHOENIX_EMU_GUEST_ARGV` / `PHOENIX_EMU_GUEST_ENVP` as
 //! hex-encoded, NUL-separated lists (environment variables cannot contain
 //! NUL bytes). stdio (fds 0, 1, 2) is left completely untouched.
 
@@ -16,8 +16,8 @@ use core::ffi::CStr;
 
 const AT_FDCWD: i64 = -100;
 
-pub const ARGV_ENV: &str = "ARMRUN_GUEST_ARGV";
-pub const ENVP_ENV: &str = "ARMRUN_GUEST_ENVP";
+pub const ARGV_ENV: &str = "PHOENIX_EMU_GUEST_ARGV";
+pub const ENVP_ENV: &str = "PHOENIX_EMU_GUEST_ENVP";
 
 /// Return true if the file begins with an ELF64 little-endian header whose
 /// `e_machine` is `EM_AARCH64`.
@@ -250,9 +250,9 @@ mod tests {
 
     #[test]
     fn internal_env_markers_are_recognized_exactly() {
-        assert!(is_internal_env(b"ARMRUN_GUEST_ARGV=00\0", ARGV_ENV));
-        assert!(is_internal_env(b"ARMRUN_GUEST_ENVP=\0", ENVP_ENV));
-        assert!(!is_internal_env(b"ARMRUN_GUEST_ARGVX=00\0", ARGV_ENV));
-        assert!(!is_internal_env(b"XARMRUN_GUEST_ARGV=00\0", ARGV_ENV));
+        assert!(is_internal_env(b"PHOENIX_EMU_GUEST_ARGV=00\0", ARGV_ENV));
+        assert!(is_internal_env(b"PHOENIX_EMU_GUEST_ENVP=\0", ENVP_ENV));
+        assert!(!is_internal_env(b"PHOENIX_EMU_GUEST_ARGVX=00\0", ARGV_ENV));
+        assert!(!is_internal_env(b"XPHOENIX_EMU_GUEST_ARGV=00\0", ARGV_ENV));
     }
 }
