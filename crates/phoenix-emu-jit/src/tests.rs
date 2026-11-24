@@ -322,3 +322,19 @@ fn load_post_advances_base_by_byte_displacement() {
     assert_eq!(state.x[2], words[0], "loaded value must come from [base]");
     assert_eq!(state.x[0], base + 8, "post-index must advance by 8 bytes");
 }
+
+#[test]
+fn store_with_negative_displacement() {
+    // glibc's _dl_catch_exception saves the jmp_buf pointer at [TPIDR - 40].
+    let mut slots = [0u64; 8];
+    let tls = unsafe { slots.as_mut_ptr().add(5) as u64 };
+    let mut state = CpuState::new(0x1000, 0x8000, tls);
+    state.x[0] = tls;
+    state.x[1] = 0x1234;
+    unsafe { phoenix_emu_sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    let b = block(vec![IrOp::Store { rt: 1, base: 0, disp: -40, size: 8 }]);
+    jit.compile(&b).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(slots[0], 0x1234, "negative displacement store missed the slot");
+}
