@@ -294,7 +294,9 @@ impl LoadedImage {
                 return Some((guest as usize) as *mut u8);
             }
         }
-        if guest >= self.tls && guest - self.tls < self.tls_len as u64 {
+        // Variant I: TLS data sits below TP, with the TCB at TP itself.
+        let tls_start = self.tls.wrapping_sub(self.tls_len as u64);
+        if guest >= tls_start && guest - tls_start < (self.tls_len + 16) as u64 {
             return Some((guest as usize) as *mut u8);
         }
         if guest <= self.stack_top && self.stack_top - guest <= STACK_SIZE as u64 {
@@ -998,24 +1000,28 @@ fn setup_tls(
     }
     let data_len = usize::try_from(align_up_checked(tls_ph.p_memsz, align)?)
         .map_err(|_| LoadError::Overflow)?;
-    // `tp` can sit up to `align - 1` bytes above the page-aligned mapping base,
-    // so reserve the headroom plus the 16-byte TCB as well as the data itself.
+    // AArch64 uses TLS Variant I: TP points at the TCB and the TLS blocks
+    // live at *negative* offsets from it. glibc reads fields such as
+    // `ldr x3, [tp, #-40]`, so mapping the data above TP makes those loads
+    // reach outside the mapping and segfault. Reserve room for the aligned
+    // data block below the TCB, plus a little headroom above it for code
+    // that writes pthread fields through TP.
     let total = data_len
         .checked_add(align as usize)
         .and_then(|x| x.checked_add(16))
         .ok_or(LoadError::Overflow)?;
     let map = Mapping::new(total, ProtFlags::READ | ProtFlags::WRITE, None)?;
-    let tp = align_up(map.base as u64, align);
-    let data = tp.checked_add(16).ok_or(LoadError::Overflow)?;
+    let data = align_up(map.base as u64, align);
+    let tp = data.checked_add(data_len as u64).ok_or(LoadError::Overflow)?;
     let len = data_len.checked_add(16).ok_or(LoadError::Overflow)?;
     let file_off = usize::try_from(tls_ph.p_offset).map_err(|_| LoadError::Overflow)?;
     let filesz = usize::try_from(tls_ph.p_filesz).map_err(|_| LoadError::Overflow)?;
     if file_off.checked_add(filesz).map_or(true, |x| x > bytes.len()) {
         return Err(LoadError::Parse("PT_TLS out of bounds".into()));
     }
-    // SAFETY: `tp`/`data` are inside the freshly allocated TLS mapping.
+    // SAFETY: `data` and the 16-byte TCB at `tp` are inside the mapping.
     unsafe {
-        std::ptr::write_bytes(tp as *mut u8, 0, len);
+        std::ptr::write_bytes(data as *mut u8, 0, len);
         std::ptr::copy_nonoverlapping(bytes.as_ptr().add(file_off), data as *mut u8, filesz);
         // AArch64 TCB: word 0 points at the thread pointer itself.
         std::ptr::write_unaligned(tp as *mut u64, tp);
@@ -1348,5 +1354,39 @@ mod tests {
     fn alignment_helpers() {
         assert_eq!(align_down(0x4003, 0x1000), 0x4000);
         assert_eq!(align_up(0x4001, 0x1000), 0x5000);
+    }
+}
+
+#[cfg(test)]
+mod tls_variant_i_tests {
+    use super::*;
+
+    #[test]
+    fn tls_data_lies_below_tp_and_tcb_word_points_at_tp() {
+        let mut b = vec![0u8; 512];
+        b[0..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[5] = 1;
+        b[6] = 1;
+        b[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        b[18..20].copy_from_slice(&EM_AARCH64.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes());
+        b[54..56].copy_from_slice(&56u16.to_le_bytes());
+        b[56..58].copy_from_slice(&1u16.to_le_bytes());
+        // PT_TLS: 64 initialised bytes, 128 bytes total, 16-byte alignment.
+        b[64..68].copy_from_slice(&PT_TLS.to_le_bytes());
+        b[68..72].copy_from_slice(&4u32.to_le_bytes());
+        b[72..80].copy_from_slice(&128u64.to_le_bytes());
+        b[96..104].copy_from_slice(&128u64.to_le_bytes());
+        b[104..112].copy_from_slice(&128u64.to_le_bytes());
+        b[112..120].copy_from_slice(&16u64.to_le_bytes());
+        for i in 0..128 { b[128 + i] = 0x5a; }
+        let elf = goblin::elf::Elf::parse(&b).unwrap();
+        let mut maps = Vec::new();
+        let (tp, len) = setup_tls(&b, &elf, 0, &mut maps).unwrap();
+        assert_eq!(len, 128 + 16);
+        assert_eq!(unsafe { *(tp as *const u64) }, tp, "TCB word 0 must point at TP");
+        // AArch64 Variant I: glibc reads TLS variables at [tp, #-40].
+        assert_eq!(unsafe { *((tp - 40) as *const u8) }, 0x5a);
     }
 }
