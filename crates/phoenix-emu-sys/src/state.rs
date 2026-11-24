@@ -249,6 +249,19 @@ pub fn log_str(msg: &str) {
     log_bytes(msg.as_bytes());
 }
 
+/// Async-signal-safe hexadecimal log of a single 64-bit value.
+#[inline]
+pub fn log_u64(value: u64) {
+    let mut buf = [b'0'; 18];
+    buf[0] = b'0';
+    buf[1] = b'x';
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for i in 0..16 {
+        buf[2 + i] = HEX[((value >> (60 - i * 4)) & 0xf) as usize];
+    }
+    log_bytes(&buf);
+}
+
 impl HostCallbacks {
     /// Read exactly `len` bytes of guest memory using the host callback.
     ///
