@@ -1,6 +1,6 @@
 # Phoenix-Emu: Emulate ARM64 Programs on x86-64
 
-**Phoenix-Emu** (`phoenix-emu`, formerly `armrun`) runs 64-bit ARM (`AArch64`)
+**Phoenix-Emu** (`phoenix-emu`) runs 64-bit ARM (`AArch64`)
 applications and games on x86-64 Linux. It is a fast user-mode counterpart to
 [FEX-Emu](https://github.com/FEX-Emu/FEX) and `qemu-user`.
 
@@ -58,8 +58,10 @@ Run an ARM64 ELF or AppImage:
 - `--quiet` — suppress the detailed translator trace on stderr.
 - `--` — pass everything after it to the guest verbatim, including flags.
 
-The previous binary name `armrun` is still used internally for crate names and
-cache paths.
+Internal settings use the `PHOENIX_EMU_` environment prefix: `PHOENIX_EMU_LOADER`
+selects an explicit guest dynamic linker, `PHOENIX_EMU_CACHE_DIR` overrides the
+AOT cache directory, and `PHOENIX_EMU_GUEST_ARGV` / `PHOENIX_EMU_GUEST_ENVP` carry
+the original guest command line and environment across exec emulation.
 
 ## Architecture
 
