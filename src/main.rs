@@ -487,7 +487,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 (state.x[0] as usize).saturating_mul(state.x[1] as usize)
             };
             state.x[0] = guest_early_alloc(bytes);
-            state.pc = jit.pop_ras().unwrap_or(state.x[30]);
+            state.pc = state.x[30];
             continue;
         }
         let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
