@@ -654,6 +654,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 (true, false) => 1, // CSINV: ~rm
                 _ => 2,             // CSNEG: -rm
             };
+            // `cneg Wd, Wm, cond` is the preferred disassembly of
+            // `csneg Wd, Wm, Wm, invert(cond)`. Without inverting here the
+            // memcmp tail in glibc returns 0 for equal buffers, and the
+            // loader rejects every shared object it opens.
+            let cond = if kind == 2 && rn == rm { invert_cond(cond) } else { cond };
             return Some(IrOp::CsInc { rd, rn, rm, cond, kind });
         }
         return Some(IrOp::Raw(word));
@@ -1359,6 +1364,11 @@ mod tests {
         assert!(matches!(d(0x1ac00840), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: false, wide: false }));
         assert!(matches!(d(0x9ac00c40), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: true, wide: true }));
         assert!(matches!(d(0x9a9f07e0), IrOp::Cset { rd: 0, cond: Cond::Ne }));
+        // `cneg w0, w0, cc` is csneg with the encoded condition inverted.
+        assert!(matches!(
+            d(0x5a802400),
+            IrOp::CsInc { rd: 0, rn: 0, rm: 0, cond: Cond::Cc, kind: 2 }
+        ));
         assert!(matches!(d(0x9a9f17e0), IrOp::Cset { rd: 0, cond: Cond::Eq }));
         assert!(matches!(
             d(0xda820020),
