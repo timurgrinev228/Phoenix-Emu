@@ -308,7 +308,7 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Extra mapped bytes above the initial stack top. AArch64 strlen/memchr use
 /// aligned 16-byte loads that can read a few bytes past the last string byte;
 /// without a guard-free headroom those loads fault at the mapping boundary.
-const STACK_HEADROOM: usize = 4 * 1024 * 1024;
+const STACK_HEADROOM: usize = 0;
 
 fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)
