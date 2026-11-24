@@ -338,3 +338,23 @@ fn store_with_negative_displacement() {
     jit.enter(&mut state);
     assert_eq!(slots[0], 0x1234, "negative displacement store missed the slot");
 }
+
+#[test]
+fn sp_relative_store_and_load_offsets() {
+    let mut stack = [0u64; 32];
+    let sp = stack.as_mut_ptr() as u64;
+    let mut state = CpuState::new(0x1000, sp, 0);
+    state.x[1] = 0x1234_5678;
+    unsafe { phoenix_emu_sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    let b = block(vec![
+        IrOp::Store { rt: 1, base: 32, disp: 96, size: 8 },
+        IrOp::Load { rt: 2, base: 32, disp: 92, size: 4, signed: false },
+    ]);
+    jit.compile(&b).unwrap();
+    jit.enter(&mut state);
+    let slot96 = unsafe { *(state.sp.wrapping_add(96) as *const u64) };
+    let slot92 = unsafe { *(state.sp.wrapping_add(92) as *const u32) };
+    assert_eq!(slot96, 0x1234_5678, "store [sp,#96]");
+    assert_eq!(state.x[2], slot92 as u64, "load [sp,#92]");
+}
