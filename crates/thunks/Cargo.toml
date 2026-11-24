@@ -1,0 +1,15 @@
+[package]
+name = "thunks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+ir = { path = "../ir" }
+goblin = { version = "0.9", default-features = false, features = ["elf32", "elf64", "endian_fd", "alloc"] }
+rustix = { version = "1", features = ["fs", "mm", "process"] }
+# Pure-Rust dynamic loader: `dlopen`/`dlsym` are resolved at *runtime* from the
+# host's own libvulkan/libEGL/libwayland/... . No C headers, no `cc`, no
+# `-lvulkan`/`-lwayland-client` linker flags, no C library linked at build time.
+libloading = "0.8"

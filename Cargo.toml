@@ -11,24 +11,24 @@ name = "phoenix-emu"
 path = "src/main.rs"
 
 [dependencies]
-phoenix-emu-ir = { path = "crates/phoenix-emu-ir" }
-phoenix-emu-decoder = { path = "crates/phoenix-emu-decoder" }
-phoenix-emu-jit = { path = "crates/phoenix-emu-jit" }
-phoenix-emu-loader = { path = "crates/phoenix-emu-loader" }
-phoenix-emu-sys = { path = "crates/phoenix-emu-sys" }
-phoenix-emu-thunks = { path = "crates/phoenix-emu-thunks" }
-phoenix-emu-kvm = { path = "crates/phoenix-emu-kvm" }
+ir = { path = "crates/ir" }
+decoder = { path = "crates/decoder" }
+jit = { path = "crates/jit" }
+loader = { path = "crates/loader" }
+sys = { path = "crates/sys" }
+thunks = { path = "crates/thunks" }
+kvm = { path = "crates/kvm" }
 
 [workspace]
 resolver = "2"
 members = [
-    "crates/phoenix-emu-ir",
-    "crates/phoenix-emu-decoder",
-    "crates/phoenix-emu-jit",
-    "crates/phoenix-emu-loader",
-    "crates/phoenix-emu-sys",
-    "crates/phoenix-emu-thunks",
-    "crates/phoenix-emu-kvm",
+    "crates/ir",
+    "crates/decoder",
+    "crates/jit",
+    "crates/loader",
+    "crates/sys",
+    "crates/thunks",
+    "crates/kvm",
 ]
 
 [workspace.package]

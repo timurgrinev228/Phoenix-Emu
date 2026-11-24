@@ -1,0 +1,258 @@
+//! `execve` / `execveat` interception for AArch64 ELF targets.
+//!
+//! When the guest asks to execute an AArch64 ELF we rewrite argv so the host
+//! launches `<phoenix-emu_self> <target> [original args...]`. The original argv and
+//! envp are passed through `PHOENIX_EMU_GUEST_ARGV` / `PHOENIX_EMU_GUEST_ENVP` as
+//! hex-encoded, NUL-separated lists (environment variables cannot contain
+//! NUL bytes). stdio (fds 0, 1, 2) is left completely untouched.
+
+#![allow(dead_code)]
+
+use crate::layout::{ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, E_MACHINE_OFFSET, EI_CLASS, EI_DATA, EM_AARCH64};
+use crate::memory;
+use crate::raw;
+use crate::state::{self, GuestArch};
+use core::ffi::CStr;
+
+const AT_FDCWD: i64 = -100;
+
+pub const ARGV_ENV: &str = "PHOENIX_EMU_GUEST_ARGV";
+pub const ENVP_ENV: &str = "PHOENIX_EMU_GUEST_ENVP";
+
+/// Return true if the file begins with an ELF64 little-endian header whose
+/// `e_machine` is `EM_AARCH64`.
+pub fn is_aarch64_elf(path: &[u8]) -> bool {
+    unsafe { is_aarch64_elf_at(AT_FDCWD, path) }
+}
+
+/// `execveat` resolves relative paths against `dirfd`, not the current
+/// directory. Detection must use the same directory or a relative AArch64
+/// target is misclassified and handed to the host kernel unchanged.
+unsafe fn is_aarch64_elf_at(dirfd: i64, path: &[u8]) -> bool {
+    let cstr = match CStr::from_bytes_until_nul(path) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    // Raw syscalls here keep this helper independent of rustix fd traits.
+    let fd = raw::syscall4(
+        raw::SYS_OPENAT,
+        dirfd as u64,
+        cstr.as_ptr() as u64,
+        0, // O_RDONLY
+        0, // mode
+    );
+    if fd < 0 {
+        return false;
+    }
+    let mut hdr = [0u8; 64];
+    let n = unsafe { raw::syscall3(raw::SYS_READ, fd as u64, hdr.as_mut_ptr() as u64, 64) };
+    unsafe { raw::syscall3(raw::SYS_CLOSE, fd as u64, 0, 0) };
+    if n < 20 {
+        return false;
+    }
+    let _n = n as usize;
+    hdr[0..4] == ELF_MAGIC
+        && hdr[EI_CLASS] == ELFCLASS64
+        && hdr[EI_DATA] == ELFDATA2LSB
+        && u16::from_le_bytes([hdr[E_MACHINE_OFFSET], hdr[E_MACHINE_OFFSET + 1]]) == EM_AARCH64
+}
+
+#[inline]
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+/// Decode a guest `char **`. Each entry is a NUL-terminated string in guest
+/// memory; the array itself is NUL-terminated.
+unsafe fn read_string_array(base: u64, max_items: usize) -> Result<Vec<Vec<u8>>, i32> {
+    // Linux accepts NULL argv/envp; treat them as empty arrays instead of
+    // faulting on address 0.
+    if base == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for i in 0..max_items {
+        let slot = base
+            .checked_add((i as u64) * 8)
+            .ok_or(-14)?; // EFAULT
+        let p = memory::read_u64(slot)?;
+        if p == 0 {
+            break;
+        }
+        let s = memory::read_cstring(p, 8192)?;
+        out.push(s);
+    }
+    Ok(out)
+}
+
+fn as_cstring(bytes: Vec<u8>) -> Result<std::ffi::CString, i32> {
+    // `read_cstring` always terminates with NUL; strip it for CString::new.
+    let body = if bytes.last() == Some(&0) { &bytes[..bytes.len() - 1] } else { &bytes[..] };
+    std::ffi::CString::new(body).map_err(|_| -22) // EINVAL
+}
+
+fn encode_array(items: &[Vec<u8>]) -> String {
+    let mut flat = Vec::new();
+    for item in items {
+        flat.extend_from_slice(item);
+        if flat.last() != Some(&0) {
+            flat.push(0);
+        }
+    }
+    hex(&flat)
+}
+
+/// True for an internal marker entry (`NAME=value`), including a stale one
+/// inherited from a previous translation.
+fn is_internal_env(item: &[u8], name: &str) -> bool {
+    let body = item.strip_suffix(b"\0").unwrap_or(item);
+    let prefix = name.as_bytes();
+    body.len() > prefix.len()
+        && &body[..prefix.len()] == prefix
+        && body[prefix.len()] == b'='
+}
+
+/// Handle a guest `execve`/`execveat`. Returns a syscall-style result; on
+/// success this never returns because the host process is replaced.
+pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
+    let c = &*ctx;
+    let path_addr = c.x[0];
+    let argv_addr = c.x[1];
+    let envp_addr = c.x[2];
+
+    let path = match memory::read_cstring(path_addr, 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    // `execveat` resolves a relative path against dirfd; detection must do the
+    // same or the child is misclassified and never rewrapped.
+    let dirfd = if is_execveat { c.x[3] as i64 } else { AT_FDCWD };
+    let aarch64 = state::guest_arch() == GuestArch::AArch64
+        && unsafe { is_aarch64_elf_at(dirfd, &path) };
+    if !aarch64 {
+        // Not our binary: hand it straight to the host kernel with the
+        // original argv/envp. Reading them first would fault on pointers the
+        // kernel accepts (e.g. NULL argv/envp).
+        if is_execveat {
+            return raw::syscall5(
+                raw::SYS_EXECVEAT,
+                c.x[3], // dirfd
+                path_addr,
+                argv_addr,
+                envp_addr,
+                c.x[4], // flags
+            );
+        }
+        return raw::syscall3(raw::SYS_EXECVE, path_addr, argv_addr, envp_addr);
+    }
+
+    let argv = match read_string_array(argv_addr, 4096) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    let envp = match read_string_array(envp_addr, 4096) {
+        Ok(v) => v,
+        Err(e) => return e as i64,
+    };
+    // Internal markers are ours. Drop stale ones so the child gets exactly
+    // one fresh pair, in both the environment and the encoded snapshot.
+    let envp: Vec<Vec<u8>> = envp
+        .into_iter()
+        .filter(|item| !is_internal_env(item, ARGV_ENV) && !is_internal_env(item, ENVP_ENV))
+        .collect();
+
+    let self_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(_) => return -2, // ENOENT
+    };
+    let self_c = match std::ffi::CString::new(self_path.as_os_str().as_encoded_bytes()) {
+        Ok(s) => s,
+        Err(_) => return -22,
+    };
+    let target_c = match as_cstring(path.clone()) {
+        Ok(s) => s,
+        Err(e) => return e as i64,
+    };
+
+    let mut new_argv: Vec<std::ffi::CString> = Vec::with_capacity(argv.len() + 2);
+    new_argv.push(self_c);
+    new_argv.push(target_c);
+    for arg in argv.iter().skip(1) {
+        match as_cstring(arg.clone()) {
+            Ok(s) => new_argv.push(s),
+            Err(e) => return e as i64,
+        }
+    }
+
+    let argv_env = format!("{}={}", ARGV_ENV, encode_array(&argv));
+    let envp_env = format!("{}={}", ENVP_ENV, encode_array(&envp));
+    let mut new_env: Vec<std::ffi::CString> = Vec::with_capacity(envp.len() + 3);
+    for item in &envp {
+        match as_cstring(item.clone()) {
+            Ok(s) => new_env.push(s),
+            Err(e) => return e as i64,
+        }
+    }
+    new_env.push(std::ffi::CString::new(argv_env).unwrap());
+    new_env.push(std::ffi::CString::new(envp_env).unwrap());
+
+    let mut argv_ptrs: Vec<*const u8> = new_argv.iter().map(|s| s.as_ptr() as *const u8).collect();
+    argv_ptrs.push(core::ptr::null());
+    let mut envp_ptrs: Vec<*const u8> = new_env.iter().map(|s| s.as_ptr() as *const u8).collect();
+    envp_ptrs.push(core::ptr::null());
+
+    // stdio (0/1/2) is inherited unchanged. No fd is closed here.
+    let ret = if is_execveat {
+        raw::syscall5(
+            raw::SYS_EXECVEAT,
+            c.x[3], // dirfd
+            path_addr,
+            argv_ptrs.as_ptr() as u64,
+            envp_ptrs.as_ptr() as u64,
+            c.x[4], // AT_EMPTY_PATH etc.
+        )
+    } else {
+        raw::syscall3(
+            raw::SYS_EXECVE,
+            path_addr,
+            argv_ptrs.as_ptr() as u64,
+            envp_ptrs.as_ptr() as u64,
+        )
+    };
+    // execve only returns on error.
+    raw::errno_raw(ret) as i64 * -1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_is_lowercase_and_complete() {
+        assert_eq!(hex(&[0x00, 0x0f, 0xab]), "000fab");
+    }
+
+    #[test]
+    fn encode_array_is_nul_separated() {
+        assert_eq!(encode_array(&[b"a\0".to_vec(), b"bc\0".to_vec()]), "6100626300");
+    }
+
+    #[test]
+    fn non_elf_path_is_not_aarch64() {
+        assert!(!is_aarch64_elf(b"/definitely/not/a/file\0"));
+    }
+
+    #[test]
+    fn internal_env_markers_are_recognized_exactly() {
+        assert!(is_internal_env(b"PHOENIX_EMU_GUEST_ARGV=00\0", ARGV_ENV));
+        assert!(is_internal_env(b"PHOENIX_EMU_GUEST_ENVP=\0", ENVP_ENV));
+        assert!(!is_internal_env(b"PHOENIX_EMU_GUEST_ARGVX=00\0", ARGV_ENV));
+        assert!(!is_internal_env(b"XPHOENIX_EMU_GUEST_ARGV=00\0", ARGV_ENV));
+    }
+}

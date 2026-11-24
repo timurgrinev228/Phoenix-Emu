@@ -14,7 +14,7 @@ library thunking.
 - **Pure-Rust JIT and AOT engine.** `iced-x86` with the `code_asm` feature emits
   x86-64 code into W^X pages; direct block chaining, a software return stack,
   lazy NZCV and a versioned on-disk AOT cache (`blake3` + `rkyv`).
-- **Native API thunking.** `phoenix-emu-thunks` bridges AAPCS64 to the SysV AMD64 ABI
+- **Native API thunking.** `thunks` bridges AAPCS64 to the SysV AMD64 ABI
   for Vulkan, EGL, GL, Wayland, X11 and PipeWire, including reverse callbacks,
   the ABI bridges are still under development; thunk calls currently warn and
   return through the guest LR rather than executing host graphics/audio code.
@@ -67,13 +67,13 @@ the original guest command line and environment across exec emulation.
 
 | Crate | Purpose |
 | --- | --- |
-| `phoenix-emu-ir` | Shared guest state (`CpuState`) and instruction IR (`IrOp`) with a fixed layout addressed through `GS`. |
-| `phoenix-emu-decoder` | Hand-written 32-bit AArch64 decoder: integer, branches, memory, atomics, system registers and a NEON subset. |
-| `phoenix-emu-jit` | x86-64 emitter (`iced-x86`), W^X code cache, lazy NZCV, block chaining and the disk AOT cache. |
-| `phoenix-emu-loader` | `EM_AARCH64` ELF64 loader, `PT_INTERP`, IFUNC resolvers, auxv, TLS and AppImage extraction. |
-| `phoenix-emu-sys` | AArch64-to-x86-64 syscall translation, virtual `/proc` and `uname`, signal delivery and the virtual KVM shim. |
-| `phoenix-emu-thunks` | AAPCS64 ↔ SysV AMD64 bridges for Vulkan, EGL, GL, Wayland, X11 and PipeWire. |
-| `phoenix-emu-kvm` | User-space virtual KVM backend and a virtio-gpu / Venus DMA-BUF presentation skeleton. |
+| `ir` | Shared guest state (`CpuState`) and instruction IR (`IrOp`) with a fixed layout addressed through `GS`. |
+| `decoder` | Hand-written 32-bit AArch64 decoder: integer, branches, memory, atomics, system registers and a NEON subset. |
+| `jit` | x86-64 emitter (`iced-x86`), W^X code cache, lazy NZCV, block chaining and the disk AOT cache. |
+| `loader` | `EM_AARCH64` ELF64 loader, `PT_INTERP`, IFUNC resolvers, auxv, TLS and AppImage extraction. |
+| `sys` | AArch64-to-x86-64 syscall translation, virtual `/proc` and `uname`, signal delivery and the virtual KVM shim. |
+| `thunks` | AAPCS64 ↔ SysV AMD64 bridges for Vulkan, EGL, GL, Wayland, X11 and PipeWire. |
+| `kvm` | User-space virtual KVM backend and a virtio-gpu / Venus DMA-BUF presentation skeleton. |
 
 ## Current status
 

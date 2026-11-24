@@ -2,11 +2,11 @@
 //!
 //! Usage: phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
 
-use phoenix_emu_decoder::decode_block;
-use phoenix_emu_ir::{CpuState, GuestVaddr};
-use phoenix_emu_jit::{ExitReason, Jit};
-use phoenix_emu_loader::{try_load_elf, try_open_appimage, LoadedImage};
-use phoenix_emu_sys::{
+use decoder::decode_block;
+use ir::{CpuState, GuestVaddr};
+use jit::{ExitReason, Jit};
+use loader::{try_load_elf, try_open_appimage, LoadedImage};
+use sys::{
     dispatch, install_handlers, set_current_context, set_guest_process_info, set_gs_base,
     set_guest_arch, GuestArch, HostCallbacks, PcMapEntry,
 };

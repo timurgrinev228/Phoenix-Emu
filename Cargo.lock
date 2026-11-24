@@ -187,6 +187,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "decoder"
+version = "0.1.0"
+dependencies = [
+ "ir",
+]
+
+[[package]]
 name = "deku"
 version = "0.20.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -321,6 +328,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ir"
+version = "0.1.0"
+
+[[package]]
+name = "jit"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "iced-x86",
+ "ir",
+ "rkyv",
+ "rustix",
+ "sys",
+]
+
+[[package]]
 name = "js-sys"
 version = "0.3.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -329,6 +352,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "kvm"
+version = "0.1.0"
+dependencies = [
+ "ash",
+ "ir",
+ "rustix",
 ]
 
 [[package]]
@@ -358,6 +390,19 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "loader"
+version = "0.1.0"
+dependencies = [
+ "backhand",
+ "blake3",
+ "goblin",
+ "ir",
+ "lzma-rs",
+ "rustix",
+ "ruzstd",
+]
 
 [[package]]
 name = "log"
@@ -426,76 +471,13 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 name = "phoenix-emu"
 version = "0.1.0"
 dependencies = [
- "phoenix-emu-decoder",
- "phoenix-emu-ir",
- "phoenix-emu-jit",
- "phoenix-emu-kvm",
- "phoenix-emu-loader",
- "phoenix-emu-sys",
- "phoenix-emu-thunks",
-]
-
-[[package]]
-name = "phoenix-emu-decoder"
-version = "0.1.0"
-dependencies = [
- "phoenix-emu-ir",
-]
-
-[[package]]
-name = "phoenix-emu-ir"
-version = "0.1.0"
-
-[[package]]
-name = "phoenix-emu-jit"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "iced-x86",
- "phoenix-emu-ir",
- "phoenix-emu-sys",
- "rkyv",
- "rustix",
-]
-
-[[package]]
-name = "phoenix-emu-kvm"
-version = "0.1.0"
-dependencies = [
- "ash",
- "phoenix-emu-ir",
- "rustix",
-]
-
-[[package]]
-name = "phoenix-emu-loader"
-version = "0.1.0"
-dependencies = [
- "backhand",
- "blake3",
- "goblin",
- "lzma-rs",
- "phoenix-emu-ir",
- "rustix",
- "ruzstd",
-]
-
-[[package]]
-name = "phoenix-emu-sys"
-version = "0.1.0"
-dependencies = [
- "phoenix-emu-ir",
- "rustix",
-]
-
-[[package]]
-name = "phoenix-emu-thunks"
-version = "0.1.0"
-dependencies = [
- "goblin",
- "libloading",
- "phoenix-emu-ir",
- "rustix",
+ "decoder",
+ "ir",
+ "jit",
+ "kvm",
+ "loader",
+ "sys",
+ "thunks",
 ]
 
 [[package]]
@@ -738,6 +720,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sys"
+version = "0.1.0"
+dependencies = [
+ "ir",
+ "rustix",
+]
+
+[[package]]
 name = "tap"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -761,6 +751,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "thunks"
+version = "0.1.0"
+dependencies = [
+ "goblin",
+ "ir",
+ "libloading",
+ "rustix",
 ]
 
 [[package]]
