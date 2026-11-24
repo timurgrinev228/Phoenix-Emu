@@ -464,7 +464,13 @@ pub fn try_load_elf(
     // Apply dynamic relocations while the image is still RW. IFUNC resolvers
     // are deferred until the JIT is running; record their GOT slots here.
     let mut irelative: Vec<(u64, u64)> = Vec::new();
-    apply_relocations(&bytes, &elf, load_bias, &mut irelative)?;
+    let has_interp = elf.program_headers.iter().any(|p| p.p_type == PT_INTERP);
+    if !has_interp {
+        // With a PT_INTERP loader the dynamic linker relocates both itself and
+        // the main binary at startup. Applying RELATIVE/RELR here would add
+        // load_bias a second time and produce non-canonical guest addresses.
+        apply_relocations(&bytes, &elf, load_bias, &mut irelative)?;
+    }
 
     // PT_INTERP: load the guest's AArch64 dynamic linker as a second image and
     // start execution there. Its relocations are applied with its own bias.
@@ -520,21 +526,20 @@ pub fn try_load_elf(
                     std::ptr::write_bytes(dst.add(filesz), 0, memsz - filesz);
                 }
             }
-            let mut lifunc = Vec::new();
-            if apply_relocations(&loader_bytes, &loader_elf, bias, &mut lifunc).is_ok() {
-                irelative.extend(lifunc.into_iter().map(|(slot, r)| (slot, r)));
-                loader_bias = bias;
-                loader_entry = Some(bias + loader_elf.header.e_entry);
-                for p in &lloads {
-                    segments.push(SegmentInfo {
-                        guest_base: p.p_vaddr + bias,
-                        len: p.p_memsz as usize,
-                        prot: Prot::ReadWrite,
-                        p_type: p.p_type,
-                    });
-                }
-                mappings.push(map);
+            // ld.so is a self-relocating static PIE: it applies its own
+            // RELATIVE/RELR relocations and IFUNC resolvers in _dl_start.
+            // Do not touch its .dynamic/GOT here or the bias is applied twice.
+            loader_bias = bias;
+            loader_entry = Some(bias + loader_elf.header.e_entry);
+            for p in &lloads {
+                segments.push(SegmentInfo {
+                    guest_base: p.p_vaddr + bias,
+                    len: p.p_memsz as usize,
+                    prot: Prot::ReadWrite,
+                    p_type: p.p_type,
+                });
             }
+            mappings.push(map);
             break;
         }
     }
