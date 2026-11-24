@@ -1,4 +1,4 @@
-//! Shared, dependency-free types for all armrun crates.
+//! Shared, dependency-free types for all phoenix-emu crates.
 //!
 //! This crate is the coordination point: every other crate depends on it and
 //! nobody else owns these types. Keep it `no_std`-friendly (only `alloc`).
@@ -215,6 +215,10 @@ pub enum IrOp {
     Bfi { rd: RegIndex, rn: RegIndex, lsb: u32, width: u32, sf: bool },
     /// UBFM: unsigned bitfield move (UBFIZ when imms < immr, UBFX otherwise).
     Ubfm { rd: RegIndex, rn: RegIndex, immr: u32, imms: u32, wide: bool },
+    /// Register-controlled shift (LSLV/LSRV/ASRV/RORV). `kind` is 0..3.
+    ShiftReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, kind: u8, wide: bool },
+    /// Register divide (UDIV/SDIV). AArch64 returns zero on divide-by-zero.
+    DivReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, wide: bool },
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
