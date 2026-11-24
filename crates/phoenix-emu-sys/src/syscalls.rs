@@ -28,6 +28,9 @@ pub const GUEST_EPOLL_CTL: u64 = 21;
 pub const GUEST_EPOLL_PWAIT: u64 = 22;
 /// AArch64 `fstat` is `__NR3264_fstat` (80). `phoenix_emu_ir::syscalls::FSTAT`
 /// (62) is `__NR_lseek` on AArch64 and must never be treated as fstat.
+const AT_FDCWD: u64 = (-100i64) as u64;
+fn is_fdcwd(fd: u64) -> bool { fd == AT_FDCWD || fd == u64::MAX }
+
 pub const GUEST_FSTAT_AARCH64: u64 = 80;
 
 // Legacy x86-64 numbers. These are NOT valid for an AArch64 guest: in
@@ -196,6 +199,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "close" => unsafe_close(a[0] as i32),
             "uname" => handle_uname(a),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
+            "faccessat" => handle_faccessat(a),
             "newfstatat" => handle_newfstatat(a),
             "ioctl" => handle_ioctl(a),
             "epoll_create1" => raw::syscall1(raw::SYS_EPOLL_CREATE1, a[0]),
@@ -296,7 +300,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         state::log_str("phoenix-emu-sys: guest /dev/kvm is emulated in user space\n");
         return kvm::KVM_DEV_FD as i64;
     }
-    if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
+    if is_fdcwd(a[0]) {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
             let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
             let fd = VIRTUAL_FD_BASE + files.len() as u64;
@@ -304,7 +308,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
             return fd as i64;
         }
     }
-    let dirfd = if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
+    let dirfd = if is_fdcwd(a[0]) {
         rustix::fs::CWD
     } else {
         // SAFETY: the guest supplied an fd; validity is the guest's concern.
@@ -393,7 +397,7 @@ unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
         Ok(s) => s,
         Err(_) => return -(EINVAL as i64),
     };
-    let dirfd = if a[0] == u64::MAX || a[0] == 0xffff_ffff_ffff_ffff {
+    let dirfd = if is_fdcwd(a[0]) {
         rustix::fs::CWD
     } else {
         // SAFETY: the guest supplied the fd; validity is its own concern.
@@ -417,6 +421,11 @@ unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
         return -(EFAULT as i64);
     }
     0
+}
+
+unsafe fn handle_faccessat(a: &[u64; 6]) -> i64 {
+    let dirfd = if is_fdcwd(a[0]) { AT_FDCWD } else { a[0] };
+    raw::syscall4(269, dirfd, a[1], a[2], a[3])
 }
 
 unsafe fn handle_ioctl(a: &[u64; 6]) -> i64 {
