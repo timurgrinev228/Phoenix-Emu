@@ -1658,33 +1658,57 @@ impl Emitter {
                 a.movdqu(xmm1, slot(*vm))?;
                 match *immh {
                     4 => {
+                        // ADDHN 8H->8B: (a + b) >> 8, then narrow. Clear the
+                        // high byte of each word before packuswb, otherwise
+                        // 0x01FE saturates to 0xFF instead of narrowing to 0x01.
                         if *sub { a.psubw(xmm0, xmm1)?; } else { a.paddw(xmm0, xmm1)?; }
-                        a.packuswb(xmm0, xmm0)?;
+                        a.psrlw(xmm0, 8u32)?;
+                        a.mov(rax, 0x00ff00ff00ff00ffu64)?;
+                        a.movq(xmm2, rax)?;
+                        a.pand(xmm0, xmm2)?;
+                        a.pxor(xmm1, xmm1)?;
+                        a.packuswb(xmm0, xmm1)?;
                     }
                     8 => {
                         if *sub { a.psubd(xmm0, xmm1)?; } else { a.paddd(xmm0, xmm1)?; }
-                        a.packusdw(xmm0, xmm0)?;
+                        a.psrld(xmm0, 16u32)?;
+                        a.mov(rax, 0x0000ffff0000ffffu64)?;
+                        a.movq(xmm2, rax)?;
+                        a.pand(xmm0, xmm2)?;
+                        a.pxor(xmm1, xmm1)?;
+                        a.packusdw(xmm0, xmm1)?;
                     }
                     _ => {
                         if *sub { a.psubq(xmm0, xmm1)?; } else { a.paddq(xmm0, xmm1)?; }
                         a.psrlq(xmm0, 32u32)?;
+                        a.mov(rax, 0xffffffff00000000u64)?;
+                        a.movq(xmm2, rax)?;
+                        a.pand(xmm0, xmm2)?;
                         a.shufps(xmm0, xmm0, 0x08u32)?;
                     }
                 }
-                a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                // Narrowing clears Vd[127:64]; write all 16 bytes with the
+                // upper half zeroed.
+                a.movq(xmm0, xmm0)?;
+                a.movdqu(xmmword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
             }
             IrOp::NeonShrn { vd, vn, shift, immh } => {
                 a.movdqu(xmm0, slot(*vn))?;
                 match *immh {
                     1 => {
                         a.psrlw(xmm0, *shift as u32)?;
-                        a.packuswb(xmm0, xmm0)?;
-                        a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                        a.mov(rax, 0x00ff00ff00ff00ffu64)?;
+                        a.movq(xmm2, rax)?;
+                        a.pand(xmm0, xmm2)?;
+                        a.pxor(xmm1, xmm1)?;
+                        a.packuswb(xmm0, xmm1)?;
+                        a.movdqu(xmmword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
                     }
                     2 => {
                         a.psrld(xmm0, *shift as u32)?;
-                        a.packusdw(xmm0, xmm0)?;
-                        a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                        a.pxor(xmm1, xmm1)?;
+                        a.packusdw(xmm0, xmm1)?;
+                        a.movdqu(xmmword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
                     }
                     _ => {
                         a.psrlq(xmm0, *shift as u32)?;
