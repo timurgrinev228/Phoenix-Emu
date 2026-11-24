@@ -344,8 +344,9 @@ pub enum IrOp {
     FmovFromGpr { vd: u8, rn: RegIndex, wide: bool },
     NeonCnt { vd: u8, vn: u8, elem_bytes: u32 },
     NeonAddvB { vd: u8, vn: u8, elem_bytes: u32 },
-    NeonLogImm8h { vd: u8, vn: u8, imm8: u8, q: bool, bic: bool },
+    NeonLogImm8h { vd: u8, vn: u8, imm8: u8, shift: u8, q: bool, bic: bool },
     NeonLoadPost { vt: u8, base: RegIndex, disp: i32, size: u32 },
+    NeonAddpB { vd: u8, vn: u8, vm: u8, lanes: u8 },
     /// Vector pair load/store. `mode`: 0 = signed offset, 1 = pre-index,
     /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
     NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },

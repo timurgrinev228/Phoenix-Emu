@@ -983,6 +983,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             // mapped 0x29 to UMINP and ignored byte/halfword forms.
             (true, 0x29) => IrOp::NeonUmaxp { vd, vn, vm, lanes: 16u8 >> size },
             (true, 0x2b) => IrOp::NeonUminp { vd, vn, vm, lanes: 16u8 >> size },
+            (false, 0x2f) => IrOp::NeonAddpB { vd, vn, vm, lanes: 16u8 >> size },
             _ => IrOp::Raw(word),
         });
     }
@@ -1045,14 +1046,16 @@ fn decode_neon(word: u32) -> Option<IrOp> {
 
     // ---- NEON BIC/ORR with a byte immediate replicated into 16-bit lanes --
     // cmode 9: `bic/orr Vd.4h|8h, #imm8`. Fixed opcode bits are 0x0F00_9400.
-    if (word & 0x1F20_FC00) == 0x0F00_9400 && field(word, 12, 0xF) == 9 {
+    if (word & 0x1F20_FC00) == 0x0F00_9400 || (word & 0x1F20_FC00) == 0x0F00_B400 {
         let imm8 = (((field(word, 16, 0x7) as u8) << 5) | field(word, 5, 0x1F) as u8);
         // This is a unary operation: bits 9..5 are part of imm8, not an Rn.
         let vd = (word & 0x1F) as u8;
+        let shift: u8 = if field(word, 12, 0xF) == 11 { 8 } else { 0 };
         return Some(IrOp::NeonLogImm8h {
             vd,
             vn: vd,
             imm8,
+            shift,
             q: (word & 0x4000_0000) != 0,
             bic: (word & 0x2000_0000) != 0,
         });
@@ -1711,10 +1714,12 @@ mod tests {
         assert!(matches!(d(0x0e20_5bff), IrOp::NeonCnt { vd: 31, vn: 31, elem_bytes: 8 }));
         assert!(matches!(d(0x0e31_bbff), IrOp::NeonAddvB { vd: 31, vn: 31, elem_bytes: 8 }));
         assert!(matches!(d(0xf202_e465), IrOp::AndImm { rd: 5, rn: 3, imm: 0xcccc_cccc_cccc_cccc, .. }));
-        assert!(matches!(d(0x6f07_9604), IrOp::NeonLogImm8h { vd: 4, vn: 4, imm8: 0xf0, q: true, bic: true }));
+        assert!(matches!(d(0x6f07_9604), IrOp::NeonLogImm8h { vd: 4, vn: 4, imm8: 0xf0, shift: 0, q: true, bic: true }));
         assert!(matches!(d(0x4cdf_7041), IrOp::NeonLoadPost { vt: 1, base: 2, disp: 16, size: 16 }));
         assert!(matches!(d(0x6e22_a445), IrOp::NeonUmaxp { vd: 5, vn: 2, vm: 2, lanes: 16 }));
         assert!(matches!(d(0x6e22_ac45), IrOp::NeonUminp { vd: 5, vn: 2, vm: 2, lanes: 16 }));
+        assert!(matches!(d(0x4e22_bc45), IrOp::NeonAddpB { vd: 5, vn: 2, vm: 2, lanes: 16 }));
+        assert!(matches!(d(0x6f00_b5e2), IrOp::NeonLogImm8h { vd: 2, imm8: 0xf, shift: 8, bic: true, .. }));
     }
 
     #[test]

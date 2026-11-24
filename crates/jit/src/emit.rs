@@ -2060,6 +2060,33 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::NeonAddpB { vd, vn, vm, lanes } => {
+                if *lanes != 16 {
+                    return Err(JitError::Unsupported("NeonAddpB lanes"));
+                }
+                // Pairwise byte adds across Vn and Vm. Shift each vector by
+                // one byte, add, then keep the even result bytes.
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqa(xmm2, xmm0)?;
+                a.mov(rdx, 0x0807_0605_0403_0201u64)?;
+                a.movq(xmm4, rdx)?;
+                a.mov(rdx, 0x800f_0e0d_0c0b_0a09u64)?;
+                a.movq(xmm5, rdx)?;
+                a.punpcklqdq(xmm4, xmm5)?;
+                a.pshufb(xmm2, xmm4)?;
+                a.paddb(xmm0, xmm2)?;
+                a.movdqu(xmm1, slot(*vm))?;
+                a.movdqa(xmm3, xmm1)?;
+                a.pshufb(xmm3, xmm4)?;
+                a.paddb(xmm1, xmm3)?;
+                a.mov(rdx, 0x0e0c_0a08_0604_0200u64)?;
+                a.movq(xmm4, rdx)?;
+                a.punpcklqdq(xmm4, xmm4)?;
+                a.pshufb(xmm0, xmm4)?;
+                a.pshufb(xmm1, xmm4)?;
+                a.punpcklqdq(xmm0, xmm1)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonLoadPost { vt, base, disp, size } => {
                 self.load_reg(&mut a, *base, rdx)?;
                 match *size {
@@ -2072,8 +2099,8 @@ impl Emitter {
                 a.lea(rcx, qword_ptr(rdx + *disp as i32))?;
                 self.store_reg(&mut a, *base, rcx)?;
             }
-            IrOp::NeonLogImm8h { vd, vn, imm8, q, bic } => {
-                let mut pattern = (*imm8 as u64) * 0x0001_0001_0001_0001;
+            IrOp::NeonLogImm8h { vd, vn, imm8, shift, q, bic } => {
+                let mut pattern = ((*imm8 as u64) << (*shift & 63)) * 0x0001_0001_0001_0001;
                 if !*q { pattern &= 0x0000_0000_ffff_ffff; }
                 if *bic { pattern = !pattern; }
                 a.movdqu(xmm0, slot(*vn))?;
