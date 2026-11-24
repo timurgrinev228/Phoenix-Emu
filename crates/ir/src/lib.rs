@@ -399,6 +399,9 @@ pub enum BarrierKind {
 #[derive(Clone, Debug, Default)]
 pub struct IrBlock {
     pub pc_start: GuestVaddr,
+    /// PC just past the last decoded guest instruction, captured before
+    /// dead-flag elimination can drop the final op.
+    pub fallthrough: GuestVaddr,
     pub ops: Vec<IrOp>,
     /// Native code bytes (filled by the JIT).
     pub code: Vec<u8>,

@@ -2781,7 +2781,7 @@ pub(crate) fn emit_block(block: &IrBlock, features: CpuFeatures) -> Result<EmitO
         })?;
         e.cur_pc += 4;
     }
-    let fallthrough = e.cur_pc;
+    let fallthrough = if block.fallthrough != 0 { block.fallthrough } else { e.cur_pc };
     e.epilogue(fallthrough)?;
     e.emit_stubs()?;
     Ok(EmitOutput {

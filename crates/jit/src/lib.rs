@@ -188,13 +188,7 @@ fn decode_exit(info: ExitInfo) -> ExitReason {
 /// Cached blobs do not carry `fallthrough_pc`, so recompute it here instead of
 /// silently reporting the block start (which would break caller fallthrough).
 fn block_fallthrough(block: &IrBlock) -> GuestVaddr {
-    // Dead-flag elimination removes ops; the last pc_map entry is the only
-    // reliable source of the final guest instruction address.
-    block
-        .pc_map
-        .last()
-        .map_or(block.pc_start, |&(_, pc)| pc)
-        .wrapping_add(4)
+    if block.fallthrough != 0 { block.fallthrough } else { block.pc_start }
 }
 
 /// A cached blob embeds absolute guest PCs in its exit stubs and fallthrough,

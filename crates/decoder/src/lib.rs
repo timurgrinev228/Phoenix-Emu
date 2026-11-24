@@ -1386,6 +1386,7 @@ pub fn decode_block(bytes: &[u8], pc: u64, max_insns: usize) -> IrBlock {
 
     let mut offset = 0usize;
     let mut cur_pc = pc;
+    let mut decoded = 0usize;
     while offset + 4 <= bytes.len() && block.ops.len() < max_insns {
         let word = u32::from_le_bytes([
             bytes[offset],
@@ -1416,6 +1417,7 @@ pub fn decode_block(bytes: &[u8], pc: u64, max_insns: usize) -> IrBlock {
             block.guest_pages.push(page);
         }
         block.ops.push(op);
+        decoded += 1;
 
         if terminator {
             break;
@@ -1423,6 +1425,7 @@ pub fn decode_block(bytes: &[u8], pc: u64, max_insns: usize) -> IrBlock {
         cur_pc = cur_pc.wrapping_add(4);
     }
 
+    block.fallthrough = pc.wrapping_add((decoded * 4) as u64);
     eliminate_dead_flags(&mut block.ops, &mut block.pc_map);
     block.hash = hash_bytes(&bytes[..offset]);
     block
