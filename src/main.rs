@@ -508,6 +508,32 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let state = unsafe { &mut *state_ptr };
         if at == image.loader_bias + 0x1228 {
         }
+        if matches!(
+            at - image.loader_bias,
+            0xe20 | 0xe40 | 0xe68 | 0x51c0 | 0x1228 | 0x117c | 0x1ef00
+                | 0x5190 | 0x5168 | 0x5220 | 0x5230 | 0x51dc | 0x51f4
+        ) {
+            eprintln!(
+                "DBG pc={at:#x} off={:#x} x0={:#x} x1={:#x} x2={:#x} sp={:#x} lr={:#x} tp={:#x} flag={:#x}",
+                at - image.loader_bias,
+                state.x[0],
+                state.x[1],
+                state.x[2],
+                state.sp,
+                state.x[30],
+                state.tpidr_el0,
+                unsafe { *((image.loader_bias + 0x40db0) as *const u8) },
+            );
+        }
+        if matches!(at - image.loader_bias, 0x5190 | 0x5168 | 0x5220 | 0x5230 | 0x51dc | 0x51f4) {
+            let buf = unsafe { std::slice::from_raw_parts(state.x[21] as *const u8, 64) };
+            eprintln!(
+                "DBGVER off={:#x} x21={:#x} hdr={:02x?}",
+                at - image.loader_bias,
+                state.x[21],
+                buf,
+            );
+        }
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
         let next_pc = state.pc;
