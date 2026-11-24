@@ -44,7 +44,7 @@ impl SharedRam {
         if len == 0 {
             return Err(Error::InvalidConfig("RAM size must be non-zero".into()));
         }
-        let name = CStr::from_bytes_with_nul(b"armrun-guest-ram\0").unwrap();
+        let name = CStr::from_bytes_with_nul(b"phoenix-emu-guest-ram\0").unwrap();
         let fd = memfd_create(
             name,
             MemfdFlags::CLOEXEC | MemfdFlags::ALLOW_SEALING,
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn dma_buf_fd_lifecycle() {
-        let name = CStr::from_bytes_with_nul(b"armrun-test-frame\0").unwrap();
+        let name = CStr::from_bytes_with_nul(b"phoenix-emu-test-frame\0").unwrap();
         let buf = match DmaBuf::from_memfd(name, 4096) {
             Ok(b) => b,
             Err(Error::Io(e)) if e == rustix::io::Errno::NOSYS => return,
@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn udmabuf_absence_is_graceful() {
         // On hosts without /dev/udmabuf this must be an Io error, not a panic.
-        let name = CStr::from_bytes_with_nul(b"armrun-udmabuf-probe\0").unwrap();
+        let name = CStr::from_bytes_with_nul(b"phoenix-emu-udmabuf-probe\0").unwrap();
         let mem = DmaBuf::from_memfd(name, 4096).unwrap();
         let dup = fcntl_dupfd_cloexec(mem.fd(), 0).unwrap();
         match DmaBuf::try_new_udmabuf(&dup, 4096) {
