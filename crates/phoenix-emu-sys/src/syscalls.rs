@@ -296,6 +296,28 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         Ok(s) => s,
         Err(_) => return -(EINVAL as i64),
     };
+    // The host /etc/ld.so.cache lists x86-64 libraries. When the AArch64
+    // loader asks for a bare SONAME, resolving it through that cache yields
+    // host stubs ("file too short"). Prefer the guest's AArch64 sysroot.
+    let name = cstr.to_string_lossy();
+    if is_fdcwd(a[0]) && !name.contains('/') && state::guest_arch() == GuestArch::AArch64 {
+        let mut dirs = vec!["/usr/aarch64-linux-gnu/lib".to_string()];
+        if let Some(lp) = std::env::var_os("LD_LIBRARY_PATH") {
+            for d in std::env::split_paths(&lp) {
+                dirs.push(d.to_string_lossy().into_owned());
+            }
+        }
+        for dir in dirs {
+            let full = format!("{dir}/{name}");
+            if let Ok(owned) = rustix::fs::open(
+                full.as_str(),
+                rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+                rustix::fs::Mode::from_bits_retain(a[3] as u32),
+            ) {
+                return owned.into_raw_fd() as i64;
+            }
+        }
+    }
     if cstr.to_bytes() == b"/dev/kvm" && state::guest_arch() == GuestArch::AArch64 {
         state::log_str("phoenix-emu-sys: guest /dev/kvm is emulated in user space\n");
         return kvm::KVM_DEV_FD as i64;
