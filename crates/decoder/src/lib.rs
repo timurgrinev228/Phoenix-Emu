@@ -593,6 +593,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     // sf opc 100110 N immr imms Rn Rd
     if (word & 0x1F00_0000) == 0x1300_0000 {
         let sf = (word & 0x8000_0000) != 0;
+        let wide = sf;
         let opc = field(word, 29, 0x3);
         // bit 22 (N) must match sf: N=1 for 64-bit forms, N=0 for 32-bit.
         if ((word & 0x0040_0000) != 0) != sf {
@@ -608,13 +609,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             0b10 => {
                 // UBFM: LSL #0, LSL #s, LSR #s.
                 if imms == width - 1 && immr == 0 {
-                    return Some(IrOp::LslImm { rd, rn, amount: 0 });
+                    return Some(IrOp::LslImm { rd, rn, amount: 0, wide });
                 }
                 if imms == width - 1 {
-                    return Some(IrOp::LsrImm { rd, rn, amount: immr });
+                    return Some(IrOp::LsrImm { rd, rn, amount: immr, wide });
                 }
                 if immr > 0 && imms == immr - 1 {
-                    return Some(IrOp::LslImm { rd, rn, amount: width - immr });
+                    return Some(IrOp::LslImm { rd, rn, amount: width - immr, wide });
                 }
                 if immr == 0 && (imms == 7 || imms == 15 || (sf && imms == 31)) {
                     return Some(IrOp::Uxt { rd, rn, width: imms + 1 });
@@ -627,7 +628,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 // recognised before ROR: SXTW is immr=0, imms=31, which also
                 // looks like a rotate when Rn is X0.
                 if imms == width - 1 {
-                    return Some(IrOp::AsrImm { rd, rn, amount: immr });
+                    return Some(IrOp::AsrImm { rd, rn, amount: immr, wide });
                 }
                 if immr == 0 && (imms == 7 || imms == 15 || (sf && imms == 31)) {
                     return Some(IrOp::Sext { rd, rn, width: imms + 1 });
@@ -1421,9 +1422,9 @@ mod tests {
         assert!(matches!(d(0xd2a24680), IrOp::Movz { rd: 0, imm: 0x1234, shift: 16, .. }));
         assert!(matches!(d(0xf2d579a0), IrOp::Movk { rd: 0, imm: 0xabcd, shift: 32, .. }));
         assert!(matches!(d(0x928018f6), IrOp::Movn { rd: 22, imm, .. } if imm == (-200i64) as u64));
-        assert!(matches!(d(0xd37be820), IrOp::LslImm { rd: 0, rn: 1, amount: 5 }));
-        assert!(matches!(d(0xd345fc20), IrOp::LsrImm { rd: 0, rn: 1, amount: 5 }));
-        assert!(matches!(d(0x9345fc20), IrOp::AsrImm { rd: 0, rn: 1, amount: 5 }));
+        assert!(matches!(d(0xd37be820), IrOp::LslImm { rd: 0, rn: 1, amount: 5, .. }));
+        assert!(matches!(d(0xd345fc20), IrOp::LsrImm { rd: 0, rn: 1, amount: 5, .. }));
+        assert!(matches!(d(0x9345fc20), IrOp::AsrImm { rd: 0, rn: 1, amount: 5, .. }));
         // `ror x30, x30, #17` (glibc setjmp/longjmp pointer guards).
         assert!(matches!(d(0x93de47de), IrOp::RorImm { rd: 30, rn: 30, amount: 17, wide: true }));
         assert!(matches!(d(0x93c4bc84), IrOp::RorImm { rd: 4, rn: 4, amount: 47, wide: true }));

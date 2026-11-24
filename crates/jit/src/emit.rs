@@ -713,6 +713,7 @@ impl Emitter {
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
@@ -795,6 +796,7 @@ impl Emitter {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
@@ -1189,25 +1191,44 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
-            IrOp::LslImm { rd, rn, amount } => {
+            IrOp::LslImm { rd, rn, amount, wide } => {
                 // x86 shifts always write EFLAGS; preserve lazy guest flags.
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
-                a.shl(rax, (*amount & 63) as u32)?;
+                if *wide {
+                    a.shl(rax, (*amount & 63) as u32)?;
+                } else {
+                    // AArch64 W-form shifts operate on the low 32 bits only.
+                    a.mov(eax, eax)?;
+                    a.shl(eax, (*amount & 31) as u32)?;
+                    a.mov(eax, eax)?;
+                }
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
-            IrOp::LsrImm { rd, rn, amount } => {
+            IrOp::LsrImm { rd, rn, amount, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
-                a.shr(rax, (*amount & 63) as u32)?;
+                if *wide {
+                    a.shr(rax, (*amount & 63) as u32)?;
+                } else {
+                    a.mov(eax, eax)?;
+                    a.shr(eax, (*amount & 31) as u32)?;
+                    a.mov(eax, eax)?;
+                }
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
-            IrOp::AsrImm { rd, rn, amount } => {
+            IrOp::AsrImm { rd, rn, amount, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
-                a.sar(rax, (*amount & 63) as u32)?;
+                if *wide {
+                    a.sar(rax, (*amount & 63) as u32)?;
+                } else {
+                    a.mov(eax, eax)?;
+                    a.sar(eax, (*amount & 31) as u32)?;
+                    a.mov(eax, eax)?;
+                }
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }

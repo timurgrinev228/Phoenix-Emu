@@ -237,9 +237,9 @@ pub enum IrOp {
     Rev { rd: RegIndex, rn: RegIndex, kind: u8, wide: bool },
     /// Count leading zeros.
     Clz { rd: RegIndex, rn: RegIndex, wide: bool },
-    LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
-    LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
-    AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
+    LslImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
+    LsrImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
+    AsrImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
     /// ROR (immediate): rotate right by `amount` bits.
     RorImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
