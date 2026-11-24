@@ -231,7 +231,7 @@ pub enum IrOp {
     LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
-    Cmp { rn: RegIndex, rm: RegIndex, wide: bool },
+    Cmp { rn: RegIndex, rm: RegIndex, wide: bool, shift_kind: u8, amount: u32 },
     /// Conditional compare with an immediate: `ccmp Rn, #imm, #nzcv, cond`.
     CcmpImm { rn: RegIndex, imm: u64, nzcv: u32, cond: Cond, wide: bool },
     /// No architectural side effect (NOP, DC ZVA, hints).
@@ -254,14 +254,14 @@ pub enum IrOp {
     Store { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// Post-indexed store: store to [base], then base += disp.
     StorePost { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
-    LoadPair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
-    StorePair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    LoadPair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
+    StorePair { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// Write back the base before accessing: `[base, #disp]!`.
-    StorePairPre { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
-    LoadPairPre { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    StorePairPre { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
+    LoadPairPre { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// Access `[base]`, then add `disp` to the base: `[base], #disp`.
-    StorePairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
-    LoadPairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
+    StorePairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
+    LoadPairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// `add/sub xN, xM, <extend>(wR), #amount` used by glibc startup.
     AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool },
     Adr { rd: RegIndex, target: GuestVaddr },
@@ -321,8 +321,8 @@ pub enum IrOp {
     FmovToGpr { rd: RegIndex, vn: u8, wide: bool },
     /// Vector pair load/store. `mode`: 0 = signed offset, 1 = pre-index,
     /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
-    NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8 },
-    NeonStorePair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8 },
+    NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },
+    NeonStorePair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },
     /// DUP Vd.16B, Wn: broadcast the low byte of a GPR to all lanes.
     NeonDup { vd: u8, rn: RegIndex },
     /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.
@@ -330,9 +330,11 @@ pub enum IrOp {
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// Vector load/store with a register offset: [base + (index << lsl)].
-    NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool },
+    NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool, size: u32 },
     /// MOVI Vd.<T>, #0: zero the whole 128-bit vector register.
     NeonZero { vd: u8 },
+    /// MOVI Vd.16B, #imm8 (each byte replicated).
+    NeonMovImm { vd: u8, imm8: u8 },
 
     /// Fallback: raw 32-bit guest instruction, handled by the interpreter.
     Raw(u32),
