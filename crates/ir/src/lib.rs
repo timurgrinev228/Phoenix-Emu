@@ -237,6 +237,8 @@ pub enum IrOp {
     DivReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, wide: bool },
     /// Byte reverse (0 = full, 1 = halfwords, 2 = words).
     Rev { rd: RegIndex, rn: RegIndex, kind: u8, wide: bool },
+    /// RBIT: reverse the bits of a register (distinct from REV's byte swap).
+    Rbit { rd: RegIndex, rn: RegIndex, wide: bool },
     /// Count leading zeros.
     Clz { rd: RegIndex, rn: RegIndex, wide: bool },
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
@@ -333,6 +335,9 @@ pub enum IrOp {
     NeonAddhn { vd: u8, vn: u8, vm: u8, immh: u8, sub: bool },
     /// Vector compare-equal: Vd = (Vn == Vm) ? 0xff.. : 0.
     NeonCmeq { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// Vector integer compare. kind: 2=GT, 3=GE, 4=LT, 5=LE.
+    /// `signed` selects CMGT/CMGE vs CMHI/CMHS.
+    NeonCmp { vd: u8, vn: u8, vm: u8, lanes: u8, kind: u8, signed: bool },
     /// Vector compare-equal against zero: Vd = (Vn == 0) ? 0xff.. : 0.
     NeonCmeqZero { vd: u8, vn: u8, lanes: u8 },
     /// NEON unsigned maximum across vector pairs (UMAXP).
@@ -464,6 +469,8 @@ pub mod syscalls {
     pub const FCNTL: u64 = 25;
     /// AArch64 `__NR_close_range` (asm-generic).
     pub const CLOSE_RANGE: u64 = 436;
+    /// AArch64 `__NR_sched_getaffinity` (asm-generic; x86_64 uses 204).
+    pub const SCHED_GETAFFINITY: u64 = 123;
     pub const FUTEX: u64 = 98;
     pub const CLONE: u64 = 220;
     pub const CLONE3: u64 = 435;

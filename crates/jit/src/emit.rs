@@ -1186,6 +1186,37 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::Rbit { rd, rn, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, x)?;
+                let (m1, m2, m4) = if *wide {
+                    (0x5555_5555_5555_5555u64, 0x3333_3333_3333_3333u64, 0x0f0f_0f0f_0f0f_0f0fu64)
+                } else {
+                    (0x5555_5555u64, 0x3333_3333u64, 0x0f0f_0f0fu64)
+                };
+                for (shift, mask) in [(1u32, m1), (2, m2), (4, m4)] {
+                    a.mov(rdx, rax)?;
+                    if *wide {
+                        a.mov(rcx, mask)?;
+                        a.shr(rax, shift)?;
+                        a.and(rax, rcx)?;
+                        a.and(rdx, rcx)?;
+                        a.shl(rdx, shift)?;
+                        a.or(rax, rdx)?;
+                    } else {
+                        a.mov(ecx, mask as u32)?;
+                        a.shr(eax, shift)?;
+                        a.and(eax, ecx)?;
+                        a.and(edx, ecx)?;
+                        a.shl(edx, shift)?;
+                        a.or(eax, edx)?;
+                    }
+                }
+                if *wide { a.bswap(rax)?; } else { a.bswap(eax)?; a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::Rev { rd, rn, kind, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
@@ -2002,6 +2033,59 @@ impl Emitter {
                 } else {
                     return Err(JitError::Unsupported("NeonUminp lanes"));
                 }
+            }
+            IrOp::NeonCmp { vd, vn, vm, lanes, kind, signed } => {
+                // SSE only has signed `pcmpgt*`. For unsigned compares flip
+                // each element's sign bit first. LT/LE are GT/GE with the
+                // operands swapped.
+                let (mut src, mut op) = (*vn, *vm);
+                if *kind == 4 || *kind == 5 {
+                    std::mem::swap(&mut src, &mut op);
+                }
+                let gt = *kind == 2 || *kind == 4;
+                let ge = *kind == 3 || *kind == 5;
+                a.movdqu(xmm0, slot(src))?;
+                a.movdqu(xmm1, slot(op))?;
+                if !*signed && (gt || ge) {
+                    let mask = match *lanes {
+                        16 => 0x8080_8080_8080_8080u64,
+                        8 => 0x8000_8000_8000_8000u64,
+                        4 => 0x8000_0000_8000_0000u64,
+                        _ => 0,
+                    };
+                    if mask != 0 {
+                        a.mov(rax, mask)?;
+                        a.movq(xmm2, rax)?;
+                        if *lanes == 16 { a.punpcklqdq(xmm2, xmm2)?; }
+                        a.pxor(xmm0, xmm2)?;
+                        a.pxor(xmm1, xmm2)?;
+                    }
+                }
+                if ge || !gt {
+                    // Keep an equality mask before pcmpgt clobbers xmm0.
+                    a.movdqa(xmm2, xmm0)?;
+                    match *lanes {
+                        16 => a.pcmpeqb(xmm2, xmm1)?,
+                        8 => a.pcmpeqw(xmm2, xmm1)?,
+                        4 => a.pcmpeqd(xmm2, xmm1)?,
+                        2 => a.pcmpeqq(xmm2, xmm1)?,
+                        _ => return Err(JitError::Unsupported("NeonCmp lanes")),
+                    }
+                }
+                match *lanes {
+                    16 => a.pcmpgtb(xmm0, xmm1)?,
+                    8 => a.pcmpgtw(xmm0, xmm1)?,
+                    4 => a.pcmpgtd(xmm0, xmm1)?,
+                    2 => a.pcmpgtq(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonCmp lanes")),
+                }
+                if ge {
+                    a.por(xmm0, xmm2)?;
+                } else if !gt {
+                    a.pcmpeqb(xmm1, xmm1)?;
+                    a.pxor(xmm0, xmm1)?;
+                }
+                a.movdqu(slot(*vd), xmm0)?;
             }
             IrOp::NeonCmeq { vd, vn, vm, lanes } => {
                 a.movdqu(xmm0, slot(*vn))?;

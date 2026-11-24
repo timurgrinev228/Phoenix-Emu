@@ -144,6 +144,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::IOCTL => Translate { name: "ioctl" },
         g::FCNTL => Translate { name: "fcntl" },
         g::CLOSE_RANGE => Forward { host_nr: raw::SYS_CLOSE_RANGE, name: "close_range" },
+        g::SCHED_GETAFFINITY => Forward { host_nr: raw::SYS_SCHED_GETAFFINITY, name: "sched_getaffinity" },
         g::MMAP => Forward { host_nr: raw::SYS_MMAP, name: "mmap" },
         g::MPROTECT => Forward { host_nr: raw::SYS_MPROTECT, name: "mprotect" },
         g::MUNMAP => Forward { host_nr: raw::SYS_MUNMAP, name: "munmap" },

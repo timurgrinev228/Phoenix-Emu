@@ -30,6 +30,7 @@ pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_IOCTL: u64 = 16;
 pub const SYS_FCNTL: u64 = 72;
 pub const SYS_CLOSE_RANGE: u64 = 436;
+pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_CLONE: u64 = 56;
 pub const SYS_EXECVE: u64 = 59;

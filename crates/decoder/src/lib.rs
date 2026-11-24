@@ -608,7 +608,8 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let rd = (word & 0x1F) as RegIndex;
         let rn = field(word, 5, 0x1F) as RegIndex;
         return Some(match opcode {
-            0 | 3 => IrOp::Rev { rd, rn, kind: 0, wide },
+            0 => IrOp::Rbit { rd, rn, wide },
+            3 => IrOp::Rev { rd, rn, kind: 0, wide },
             1 => IrOp::Rev { rd, rn, kind: 1, wide },
             2 => IrOp::Rev { rd, rn, kind: 2, wide },
             4 => IrOp::Clz { rd, rn, wide },
@@ -1018,6 +1019,8 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (true, 0x21) => IrOp::NeonSub { vd, vn, vm, lanes: int_lanes }, // SUB
             (false, 0x27) => IrOp::NeonMul { vd, vn, vm, lanes: int_lanes },// MUL
             (true, 0x23) => IrOp::NeonCmeq { vd, vn, vm, lanes: int_lanes },// CMEQ reg
+            (u, 0x0d) => IrOp::NeonCmp { vd, vn, vm, lanes: int_lanes, kind: 2, signed: !u }, // CMGT/CMHI
+            (u, 0x0f) => IrOp::NeonCmp { vd, vn, vm, lanes: int_lanes, kind: 3, signed: !u }, // CMGE/CMHS
             // Vector bitwise AND/ORR/EOR/BSL (three-source misc).
             (false, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 0 }, // AND
             (false, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 1 }, // ORR
@@ -1954,6 +1957,9 @@ mod tests {
         assert!(matches!(d(0xc89ffd34), IrOp::Stlr { rt: 20, base: 9, size: 8 }));
         assert!(matches!(d(0x4e080d00), IrOp::NeonDup { vd: 0, rn: 8, elem_bytes: 8 }));
         assert!(matches!(d(0x4e081ec0), IrOp::NeonInsGpr { vd: 0, rn: 22, dst: 0, elem_bytes: 8 }));
+        assert!(matches!(d(0xdac00108), IrOp::Rbit { rd: 8, rn: 8, wide: true }));
+        assert!(matches!(d(0x6e213c62), IrOp::NeonCmp { vd: 2, vn: 3, vm: 1, lanes: 16, kind: 3, signed: false }), "{:?}", d(0x6e213c62));
+        assert!(matches!(d(0xdac00c08), IrOp::Rev { rd: 8, rn: 0, kind: 0, wide: true }));
         assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true, size: 8 }));
         // 32-bit variants must not write eight bytes of the mutex word.
         assert!(matches!(d(0x885f7c20), IrOp::Ldxr { rt: 0, base: 1, size: 4, .. }));
