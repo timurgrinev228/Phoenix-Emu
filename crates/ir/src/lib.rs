@@ -400,7 +400,7 @@ pub enum IrOp {
     /// MOVI Vd.<T>, #0: zero the whole 128-bit vector register.
     NeonZero { vd: u8 },
     /// MOVI Vd.16B, #imm8 (each byte replicated).
-    NeonMovImm { vd: u8, imm8: u8 },
+    NeonMovImm { vd: u8, imm8: u8, elem_bytes: u8, q: bool },
 
     /// Fallback: raw 32-bit guest instruction, handled by the interpreter.
     Raw(u32),

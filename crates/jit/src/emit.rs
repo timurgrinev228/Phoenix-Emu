@@ -2617,12 +2617,24 @@ impl Emitter {
                 a.movq(rax, xmm0)?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
-            IrOp::NeonMovImm { vd, imm8 } => {
+            IrOp::NeonMovImm { vd, imm8, elem_bytes, q } => {
                 let b = *imm8 as u64;
-                let wide = b * 0x0101_0101_0101_0101u64;
+                let wide = match *elem_bytes {
+                    1 => b * 0x0101_0101_0101_0101u64,
+                    2 => b * 0x0001_0001_0001_0001u64,
+                    4 => b | (b << 32),
+                    _ => return Err(JitError::Unsupported("NeonMovImm elem_bytes")),
+                };
                 a.mov(rax, wide)?;
                 a.movq(xmm0, rax)?;
-                a.punpcklqdq(xmm0, xmm0)?;
+                if *q {
+                    a.punpcklqdq(xmm0, xmm0)?;
+                } else {
+                    // 64-bit form leaves the high half of the vector intact.
+                    let hi = (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32;
+                    a.movq(xmm1, qword_ptr(r14 + hi))?;
+                    a.punpcklqdq(xmm0, xmm1)?;
+                }
                 a.movdqu(slot(*vd), xmm0)?;
             }
             IrOp::NeonZero { vd } => {
