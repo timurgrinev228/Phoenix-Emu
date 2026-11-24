@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Bump whenever the serialized layout, the cache key or the emitter changes.
-pub(crate) const FORMAT_VERSION: u32 = 37;
+pub(crate) const FORMAT_VERSION: u32 = 41;
 
 /// Length of the blake3 digest prepended to each cache file.
 const CHECKSUM_LEN: usize = 32;
@@ -35,7 +35,7 @@ pub(crate) struct CachedBlock {
 }
 
 pub(crate) fn cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("ARMRUN_CACHE_DIR") {
+    if let Ok(p) = std::env::var("PHOENIX_EMU_CACHE_DIR") {
         return PathBuf::from(p);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
