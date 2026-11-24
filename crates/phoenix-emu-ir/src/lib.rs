@@ -230,6 +230,8 @@ pub enum IrOp {
     LslImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     LsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32 },
+    /// ROR (immediate): rotate right by `amount` bits.
+    RorImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
     Cmp { rn: RegIndex, rm: RegIndex, wide: bool, shift_kind: u8, amount: u32 },
     /// Conditional compare with an immediate: `ccmp Rn, #imm, #nzcv, cond`.
