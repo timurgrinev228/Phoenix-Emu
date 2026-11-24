@@ -843,7 +843,7 @@ fn main() {
     // Do not leak emulator-internal markers or the host's native-architecture
     // toolchain hints into the guest environment.
     let envp: Vec<String> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("ARMRUN_"))
+        .filter(|(k, _)| !k.starts_with("PHOENIX_EMU_"))
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     // AArch64 entry ABI requires argc >= 1: argv[0] is the guest path itself.
@@ -863,7 +863,7 @@ fn main() {
         if image.loader_entry.is_some() {
             trace!("PT_INTERP {interp} translated; starting guest at the loader entry");
         } else {
-            let override_path = std::env::var_os("ARMRUN_LOADER")
+            let override_path = std::env::var_os("PHOENIX_EMU_LOADER")
                 .map(|p| PathBuf::from(p).display().to_string())
                 .unwrap_or_default();
             eprintln!(
@@ -871,7 +871,7 @@ fn main() {
                 if override_path.is_empty() {
                     String::new()
                 } else {
-                    format!(" from ARMRUN_LOADER={override_path}")
+                    format!(" from PHOENIX_EMU_LOADER={override_path}")
                 }
             );
         }
@@ -897,7 +897,7 @@ mod tests {
 
     fn temp_appdir(tag: &str) -> PathBuf {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("armrun-find-{tag}-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("phoenix-emu-find-{tag}-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
