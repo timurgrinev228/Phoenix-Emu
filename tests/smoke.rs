@@ -8,7 +8,7 @@ static DIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn temp_dir(tag: &str) -> std::path::PathBuf {
     let n = DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("armrun-cli-{tag}-{}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("phoenix-emu-cli-{tag}-{}-{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -66,7 +66,7 @@ fn minimal_exit_elf() -> Vec<u8> {
 
 #[test]
 fn guest_exit_status_reaches_the_host() {
-    let dir = std::env::temp_dir().join(format!("armrun-smoke-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("phoenix-emu-smoke-{}", std::process::id()));
     std::fs::create_dir_all(&dir).expect("temp dir");
     let path = dir.join("exit42.elf");
     std::fs::write(&path, minimal_exit_elf()).expect("write ELF");
