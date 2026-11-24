@@ -1653,6 +1653,46 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonAddhn { vd, vn, vm, immh, sub } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *immh {
+                    4 => {
+                        if *sub { a.psubw(xmm0, xmm1)?; } else { a.paddw(xmm0, xmm1)?; }
+                        a.packuswb(xmm0, xmm0)?;
+                    }
+                    8 => {
+                        if *sub { a.psubd(xmm0, xmm1)?; } else { a.paddd(xmm0, xmm1)?; }
+                        a.packusdw(xmm0, xmm0)?;
+                    }
+                    _ => {
+                        if *sub { a.psubq(xmm0, xmm1)?; } else { a.paddq(xmm0, xmm1)?; }
+                        a.psrlq(xmm0, 32u32)?;
+                        a.shufps(xmm0, xmm0, 0x08u32)?;
+                    }
+                }
+                a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+            }
+            IrOp::NeonShrn { vd, vn, shift, immh } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                match *immh {
+                    1 => {
+                        a.psrlw(xmm0, *shift as u32)?;
+                        a.packuswb(xmm0, xmm0)?;
+                        a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                    }
+                    2 => {
+                        a.psrld(xmm0, *shift as u32)?;
+                        a.packusdw(xmm0, xmm0)?;
+                        a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                    }
+                    _ => {
+                        a.psrlq(xmm0, *shift as u32)?;
+                        a.shufps(xmm0, xmm0, 0x08u32)?;
+                        a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                    }
+                }
+            }
             IrOp::NeonBitwise { vd, vn, vm, op } => {
                 a.movdqu(xmm0, slot(*vn))?;
                 a.movdqu(xmm1, slot(*vm))?;
@@ -1803,66 +1843,86 @@ impl Emitter {
                 a.pxor(xmm0, xmm0)?;
                 a.movdqu(slot(*vd), xmm0)?;
             }
-            IrOp::NeonLoad { vt, base, disp, size } => {
+            IrOp::NeonLoad { vt, base, disp, size, mode } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
+                if *mode == 1 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rdx)?;
+                } else if *mode == 0 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                }
                 match *size {
                     16 => {
-                        a.movdqu(xmm0, xmmword_ptr(rdx + *disp))?;
+                        a.movdqu(xmm0, xmmword_ptr(rdx))?;
                         a.movdqu(slot(*vt), xmm0)?;
                     }
                     8 => {
                         // movq from memory zero-extends bits [127:64] in xmm0.
-                        a.movq(xmm0, qword_ptr(rdx + *disp))?;
+                        a.movq(xmm0, qword_ptr(rdx))?;
                         a.movdqu(slot(*vt), xmm0)?;
                     }
                     4 => {
-                        a.movd(xmm0, dword_ptr(rdx + *disp))?;
+                        a.movd(xmm0, dword_ptr(rdx))?;
                         a.movdqu(slot(*vt), xmm0)?;
                     }
                     2 => {
-                        a.movzx(eax, word_ptr(rdx + *disp))?;
+                        a.movzx(eax, word_ptr(rdx))?;
                         a.movd(xmm0, eax)?;
                         a.movdqu(slot(*vt), xmm0)?;
                     }
                     1 => {
-                        a.movzx(eax, byte_ptr(rdx + *disp))?;
+                        a.movzx(eax, byte_ptr(rdx))?;
                         a.movd(xmm0, eax)?;
                         a.movdqu(slot(*vt), xmm0)?;
                     }
                     _ => return Err(JitError::Unsupported("NeonLoad size")),
                 }
+                if *mode == 2 {
+                    a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rsi)?;
+                }
             }
-            IrOp::NeonStore { vt, base, disp, size } => {
+            IrOp::NeonStore { vt, base, disp, size, mode } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
+                if *mode == 1 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rdx)?;
+                } else if *mode == 0 {
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
+                }
                 match *size {
                     16 => {
                         a.movdqu(xmm0, slot(*vt))?;
-                        a.movdqu(xmmword_ptr(rdx + *disp), xmm0)?;
+                        a.movdqu(xmmword_ptr(rdx), xmm0)?;
                     }
                     8 | 4 | 2 | 1 => {
                         let slot_off = (CTX_VREGS + (*vt as usize & 31) * 16) as i32;
                         match *size {
                             8 => {
                                 a.movq(xmm0, qword_ptr(r14 + slot_off))?;
-                                a.movq(qword_ptr(rdx + *disp), xmm0)?;
+                                a.movq(qword_ptr(rdx), xmm0)?;
                             }
                             4 => {
                                 a.movd(xmm0, dword_ptr(r14 + slot_off))?;
-                                a.movd(dword_ptr(rdx + *disp), xmm0)?;
+                                a.movd(dword_ptr(rdx), xmm0)?;
                             }
                             2 => {
                                 a.movzx(eax, word_ptr(r14 + slot_off))?;
-                                a.mov(word_ptr(rdx + *disp), ax)?;
+                                a.mov(word_ptr(rdx), ax)?;
                             }
                             _ => {
                                 a.mov(al, byte_ptr(r14 + slot_off))?;
-                                a.mov(byte_ptr(rdx + *disp), al)?;
+                                a.mov(byte_ptr(rdx), al)?;
                             }
                         }
                     }
                     _ => return Err(JitError::Unsupported("NeonStore size")),
+                }
+                if *mode == 2 {
+                    a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
+                    self.store_reg(&mut a, *base, rsi)?;
                 }
             }
             IrOp::NeonStoreReg { vt, base, index, lsl, store } => {
