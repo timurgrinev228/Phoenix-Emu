@@ -1135,10 +1135,18 @@ impl Emitter {
                 self.flags_live = true;
                 self.carry_inverted = true;
             }
-            IrOp::Cmp { rn, rm, wide } => {
+            IrOp::Cmp { rn, rm, wide, shift_kind, amount } => {
                 self.discard_flags(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
-                self.load_reg(&mut a, *rm, rdx)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rdx, y)?;
+                if *amount != 0 {
+                    match *shift_kind {
+                        1 => a.shr(rdx, *amount)?,
+                        2 | 3 => a.sar(rdx, *amount)?,
+                        _ => a.shl(rdx, *amount)?,
+                    }
+                }
                 if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
                 if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
                 self.flags_live = true;
@@ -1282,25 +1290,35 @@ impl Emitter {
                 a.mov(rax, v)?;
                 store_mem(&mut a, rdx, *disp, rax, *size)?;
             }
-            IrOp::LoadPair { rt, rt2, base, disp } => {
+            IrOp::LoadPair { rt, rt2, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
-                a.mov(rax, qword_ptr(rdx + *disp))?;
-                a.mov(rcx, qword_ptr(rdx + *disp + 8i64))?;
+                if *size == 4 {
+                    a.mov(eax, dword_ptr(rdx + *disp))?;
+                    a.mov(ecx, dword_ptr(rdx + *disp + 4i64))?;
+                } else {
+                    a.mov(rax, qword_ptr(rdx + *disp))?;
+                    a.mov(rcx, qword_ptr(rdx + *disp + 8i64))?;
+                }
                 self.store_reg(&mut a, *rt, rax)?;
                 self.store_reg(&mut a, *rt2, rcx)?;
             }
-            IrOp::StorePair { rt, rt2, base, disp } => {
+            IrOp::StorePair { rt, rt2, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 let v = self.load_reg(&mut a, *rt, rax)?;
                 let v2 = self.load_reg(&mut a, *rt2, rcx)?;
                 a.mov(rdx, b)?;
                 a.mov(rax, v)?;
                 a.mov(rcx, v2)?;
-                a.mov(qword_ptr(rdx + *disp), rax)?;
-                a.mov(qword_ptr(rdx + *disp + 8i64), rcx)?;
+                if *size == 4 {
+                    a.mov(dword_ptr(rdx + *disp), eax)?;
+                    a.mov(dword_ptr(rdx + *disp + 4i64), ecx)?;
+                } else {
+                    a.mov(qword_ptr(rdx + *disp), rax)?;
+                    a.mov(qword_ptr(rdx + *disp + 8i64), rcx)?;
+                }
             }
-            IrOp::StorePairPre { rt, rt2, base, disp } => {
+            IrOp::StorePairPre { rt, rt2, base, disp, size } => {
                 // Snapshot the stored values before the base writeback, in
                 // case the base is also one of the stored registers.
                 let v = self.load_reg(&mut a, *rt, rax)?;
@@ -1311,36 +1329,56 @@ impl Emitter {
                 a.mov(rdx, b)?;
                 a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                 self.store_reg(&mut a, *base, rdx)?;
-                a.mov(qword_ptr(rdx), rax)?;
-                a.mov(qword_ptr(rdx + 8i64), rcx)?;
+                if *size == 4 {
+                    a.mov(dword_ptr(rdx), eax)?;
+                    a.mov(dword_ptr(rdx + 4i64), ecx)?;
+                } else {
+                    a.mov(qword_ptr(rdx), rax)?;
+                    a.mov(qword_ptr(rdx + 8i64), rcx)?;
+                }
             }
-            IrOp::LoadPairPre { rt, rt2, base, disp } => {
+            IrOp::LoadPairPre { rt, rt2, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
                 a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                 self.store_reg(&mut a, *base, rdx)?;
-                a.mov(rax, qword_ptr(rdx))?;
-                a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                if *size == 4 {
+                    a.mov(eax, dword_ptr(rdx))?;
+                    a.mov(ecx, dword_ptr(rdx + 4i64))?;
+                } else {
+                    a.mov(rax, qword_ptr(rdx))?;
+                    a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                }
                 self.store_reg(&mut a, *rt, rax)?;
                 self.store_reg(&mut a, *rt2, rcx)?;
             }
-            IrOp::StorePairPost { rt, rt2, base, disp } => {
+            IrOp::StorePairPost { rt, rt2, base, disp, size } => {
                 let v = self.load_reg(&mut a, *rt, rax)?;
                 let v2 = self.load_reg(&mut a, *rt2, rcx)?;
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rax, v)?;
                 a.mov(rcx, v2)?;
                 a.mov(rdx, b)?;
-                a.mov(qword_ptr(rdx), rax)?;
-                a.mov(qword_ptr(rdx + 8i64), rcx)?;
+                if *size == 4 {
+                    a.mov(dword_ptr(rdx), eax)?;
+                    a.mov(dword_ptr(rdx + 4i64), ecx)?;
+                } else {
+                    a.mov(qword_ptr(rdx), rax)?;
+                    a.mov(qword_ptr(rdx + 8i64), rcx)?;
+                }
                 a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
                 self.store_reg(&mut a, *base, rsi)?;
             }
-            IrOp::LoadPairPost { rt, rt2, base, disp } => {
+            IrOp::LoadPairPost { rt, rt2, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
-                a.mov(rax, qword_ptr(rdx))?;
-                a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                if *size == 4 {
+                    a.mov(eax, dword_ptr(rdx))?;
+                    a.mov(ecx, dword_ptr(rdx + 4i64))?;
+                } else {
+                    a.mov(rax, qword_ptr(rdx))?;
+                    a.mov(rcx, qword_ptr(rdx + 8i64))?;
+                }
                 self.store_reg(&mut a, *rt, rax)?;
                 self.store_reg(&mut a, *rt2, rcx)?;
                 a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
@@ -1683,11 +1721,11 @@ impl Emitter {
                     _ => {
                         if *sub { a.psubq(xmm0, xmm1)?; } else { a.paddq(xmm0, xmm1)?; }
                         a.psrlq(xmm0, 32u32)?;
-                        a.mov(rax, 0xffffffff00000000u64)?;
+                        a.mov(rax, 0x00000000ffffffffu64)?;
                         a.movq(xmm2, rax)?;
                         a.punpcklqdq(xmm2, xmm2)?; // replicate mask into both halves
                         a.pand(xmm0, xmm2)?;
-                        a.shufps(xmm0, xmm0, 0x08u32)?;
+                        a.shufps(xmm0, xmm0, 0x58u32)?;
                     }
                 }
                 // Narrowing clears Vd[127:64]; write all 16 bytes with the
@@ -1716,7 +1754,7 @@ impl Emitter {
                     }
                     _ => {
                         a.psrlq(xmm0, *shift as u32)?;
-                        a.shufps(xmm0, xmm0, 0x08u32)?;
+                        a.shufps(xmm0, xmm0, 0x58u32)?;
                         a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
                     }
                 }
@@ -1731,8 +1769,17 @@ impl Emitter {
                     3 => {
                         // BSL: Vd = (Vn & Vd) | (Vm & ~Vd)
                         a.movdqu(xmm2, slot(*vd))?;
-                        a.pand(xmm0, xmm2)?;     // Vn & Vd
-                        a.pandn(xmm2, xmm1)?;    // ~Vd & Vm
+                        a.pand(xmm0, xmm2)?;
+                        a.pandn(xmm2, xmm1)?;
+                        a.por(xmm0, xmm2)?;
+                    }
+                    4 | 5 => {
+                        // BIT/BIF: Vd = (Vn & Vm) | (Vd & ~Vm)
+                        a.movdqu(xmm2, slot(*vd))?;
+                        a.movdqu(xmm3, xmm1)?;
+                        a.pand(xmm0, xmm1)?;     // Vn & Vm
+                        if *op == 4 { a.pandn(xmm2, xmm3)?; }
+                        else { a.pandn(xmm3, xmm2)?; a.movdqu(xmm2, xmm3)?; }
                         a.por(xmm0, xmm2)?;
                     }
                     _ => a.pandn(xmm0, xmm1)?,  // BIC: vn & ~vm
@@ -1810,7 +1857,7 @@ impl Emitter {
                     a.movdqu(slot(*vd), xmm0)?;
                 }
             }
-            IrOp::NeonStorePair { vt, vt2, base, disp, mode } => {
+            IrOp::NeonStorePair { vt, vt2, base, disp, mode, elem_bytes } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
                 if *mode == 1 {
@@ -1823,16 +1870,33 @@ impl Emitter {
                     // `stp q, q, [sp, #imm]` clobber [SP] / [SP+16].
                     a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                 }
-                a.movdqu(xmm0, slot(*vt))?;
-                a.movdqu(xmmword_ptr(rdx), xmm0)?;
-                a.movdqu(xmm1, slot(*vt2))?;
-                a.movdqu(xmmword_ptr(rdx + 16i64), xmm1)?;
+                let step = *elem_bytes as i64;
+                match *elem_bytes {
+                    4 => {
+                        a.movd(xmm0, slot(*vt))?;
+                        a.movd(dword_ptr(rdx), xmm0)?;
+                        a.movd(xmm1, slot(*vt2))?;
+                        a.movd(dword_ptr(rdx + step), xmm1)?;
+                    }
+                    8 => {
+                        a.movq(xmm0, slot(*vt))?;
+                        a.movq(qword_ptr(rdx), xmm0)?;
+                        a.movq(xmm1, slot(*vt2))?;
+                        a.movq(qword_ptr(rdx + step), xmm1)?;
+                    }
+                    _ => {
+                        a.movdqu(xmm0, slot(*vt))?;
+                        a.movdqu(xmmword_ptr(rdx), xmm0)?;
+                        a.movdqu(xmm1, slot(*vt2))?;
+                        a.movdqu(xmmword_ptr(rdx + step), xmm1)?;
+                    }
+                }
                 if *mode == 2 {
                     a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
                     self.store_reg(&mut a, *base, rsi)?;
                 }
             }
-            IrOp::NeonLoadPair { vt, vt2, base, disp, mode } => {
+            IrOp::NeonLoadPair { vt, vt2, base, disp, mode, elem_bytes } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
                 if *mode == 1 {
@@ -1842,10 +1906,27 @@ impl Emitter {
                     // Signed-offset form: include disp in the load address.
                     a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                 }
-                a.movdqu(xmm0, xmmword_ptr(rdx))?;
-                a.movdqu(xmm1, xmmword_ptr(rdx + 16i64))?;
-                a.movdqu(slot(*vt), xmm0)?;
-                a.movdqu(slot(*vt2), xmm1)?;
+                let step = *elem_bytes as i64;
+                match *elem_bytes {
+                    4 => {
+                        a.movd(xmm0, dword_ptr(rdx))?;
+                        a.movd(xmm1, dword_ptr(rdx + step))?;
+                        a.movd(slot(*vt), xmm0)?;
+                        a.movd(slot(*vt2), xmm1)?;
+                    }
+                    8 => {
+                        a.movq(xmm0, qword_ptr(rdx))?;
+                        a.movq(xmm1, qword_ptr(rdx + step))?;
+                        a.movq(slot(*vt), xmm0)?;
+                        a.movq(slot(*vt2), xmm1)?;
+                    }
+                    _ => {
+                        a.movdqu(xmm0, xmmword_ptr(rdx))?;
+                        a.movdqu(xmm1, xmmword_ptr(rdx + step))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                        a.movdqu(slot(*vt2), xmm1)?;
+                    }
+                }
                 if *mode == 2 {
                     a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
                     self.store_reg(&mut a, *base, rsi)?;
@@ -1866,6 +1947,14 @@ impl Emitter {
                 a.movdqu(xmm0, slot(*vn))?;
                 a.movq(rax, xmm0)?;
                 self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::NeonMovImm { vd, imm8 } => {
+                let b = *imm8 as u64;
+                let wide = b * 0x0101_0101_0101_0101u64;
+                a.mov(rax, wide)?;
+                a.movq(xmm0, rax)?;
+                a.punpcklqdq(xmm0, xmm0)?;
+                a.movdqu(slot(*vd), xmm0)?;
             }
             IrOp::NeonZero { vd } => {
                 a.pxor(xmm0, xmm0)?;
@@ -1953,7 +2042,7 @@ impl Emitter {
                     self.store_reg(&mut a, *base, rsi)?;
                 }
             }
-            IrOp::NeonStoreReg { vt, base, index, lsl, store } => {
+            IrOp::NeonStoreReg { vt, base, index, lsl, store, size } => {
                 let saved = self.begin_clobber(&mut a)?;
                 let b = self.load_reg(&mut a, *base, rax)?;
                 let i = self.load_reg(&mut a, *index, rdx)?;
@@ -1964,11 +2053,17 @@ impl Emitter {
                 }
                 a.add(rax, rdx)?;
                 if *store {
-                    a.movdqu(xmm0, slot(*vt))?;
-                    a.movdqu(xmmword_ptr(rax), xmm0)?;
+                    match *size {
+                        4 => { a.movd(xmm0, slot(*vt))?; a.movd(dword_ptr(rax), xmm0)?; }
+                        8 => { a.movq(xmm0, slot(*vt))?; a.movq(qword_ptr(rax), xmm0)?; }
+                        _ => { a.movdqu(xmm0, slot(*vt))?; a.movdqu(xmmword_ptr(rax), xmm0)?; }
+                    }
                 } else {
-                    a.movdqu(xmm0, xmmword_ptr(rax))?;
-                    a.movdqu(slot(*vt), xmm0)?;
+                    match *size {
+                        4 => { a.movd(xmm0, dword_ptr(rax))?; a.movd(slot(*vt), xmm0)?; }
+                        8 => { a.movq(xmm0, qword_ptr(rax))?; a.movq(slot(*vt), xmm0)?; }
+                        _ => { a.movdqu(xmm0, xmmword_ptr(rax))?; a.movdqu(slot(*vt), xmm0)?; }
+                    }
                 }
                 self.end_clobber(&mut a, saved)?;
             }
