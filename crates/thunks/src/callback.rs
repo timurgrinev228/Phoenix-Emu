@@ -432,8 +432,15 @@ pub extern "C" fn trampoline<const I: usize>(
 
     (view.call_fn)(view.call_ctx, view.guest_pc, &mut cpu);
 
-    let bits = guest_return_to_host(&cpu, &fp, view.ret);
-    write_back_fp(&mut cpu, &fp);
+    // The JIT writes guest v0..v31 into CURRENT_FP while it runs. `fp` above
+    // is only the pre-call snapshot; converting from it would hand the host
+    // stale zeroes and then roll the guest's FP registers back.
+    let fp_after = CURRENT_FP.with(|c| {
+        let p = c.get();
+        if p.is_null() { fp.clone() } else { unsafe { (*p).clone() } }
+    });
+    let bits = guest_return_to_host(&cpu, &fp_after, view.ret);
+    write_back_fp(&mut cpu, &fp_after);
     write_back_context(&cpu);
     bits.into()
 }
