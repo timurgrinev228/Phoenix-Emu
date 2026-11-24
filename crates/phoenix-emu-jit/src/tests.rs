@@ -15,6 +15,18 @@ fn contains(code: &[u8], pat: &[u8]) -> bool {
 }
 
 #[test]
+fn csel_selects_first_operand_when_condition_true() {
+    // AArch64 CSEL keeps Xn when cond is true. We lower that to x86 CMOVE
+    // (0F 44 /r): copy Xm into the destination only when the condition is
+    // false. CMOVNE here would invert Xn and Xm.
+    use phoenix_emu_ir::Cond;
+    let code = emit(vec![IrOp::Csel {
+        rd: 0, rn: 1, rm: 2, cond: Cond::Eq,
+    }]);
+    assert!(contains(&code, &[0x0f, 0x44]), "Csel must emit CMOVE (0F 44)");
+}
+
+#[test]
 fn add_imm_uses_lea_when_flags_are_dead() {
     // add x0, x1, #8 -> mov rax,r12; lea rax,[rax+8]; mov rbx,rax
     let code = emit(vec![IrOp::AddImm {
