@@ -258,6 +258,9 @@ pub enum IrOp {
 
     // ---- memory ----
     Load { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
+    /// LDRSB/LDRSH Wt: sign-extend a narrow byte/halfword to 32 bits, then
+    /// zero-extend the W register into the host 64-bit register.
+    LoadS32 { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// Post-indexed load: load from [base], then base += disp.
     LoadPost { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
     /// Pre-indexed load: base += disp, then load from [base].

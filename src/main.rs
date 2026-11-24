@@ -342,15 +342,40 @@ pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
 // ---------------------------------------------------------------------------
 
 fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(max);
-    let mut cur = pc;
-    while out.len() < max {
-        let Some(p) = image.host_ptr(cur) else { break };
-        // SAFETY: p points into a live anonymous mapping owned by image.
-        out.push(unsafe { *p });
-        cur += 1;
+    let _ = image;
+    // Guest libraries are mapped by the guest's own mmap syscalls, not by
+    // LoadedImage, so image.host_ptr() cannot see their executable segments.
+    // Read through the guest-memory interface instead: with the flat guest
+    // address space process_vm_readv resolves any live guest mapping and
+    // reports EFAULT for an unmapped PC instead of faulting the host.
+    #[repr(C)]
+    struct IoVec {
+        base: *mut u8,
+        len: usize,
     }
-    out
+    let mut buf = vec![0u8; max];
+    let local = IoVec { base: buf.as_mut_ptr(), len: max };
+    let remote = IoVec { base: pc as *mut u8, len: max };
+    let n: isize;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 310isize => n, // SYS_process_vm_readv on x86-64
+            in("rdi") std::process::id() as usize,
+            in("rsi") &local as *const IoVec as usize,
+            in("rdx") 1usize,
+            in("r10") &remote as *const IoVec as usize,
+            in("r8") 1usize,
+            in("r9") 0usize,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    if n <= 0 {
+        return Vec::new();
+    }
+    buf.truncate(n as usize);
+    buf
 }
 
 fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {

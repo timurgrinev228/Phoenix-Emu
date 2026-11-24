@@ -760,6 +760,8 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
             0 => IrOp::Store { rt, base, disp, size },
             1 => IrOp::Load { rt, base, disp, size, signed: false },
             2 if size_bits < 3 => IrOp::Load { rt, base, disp, size, signed: true },
+            // opc=3 is the signed Wt form: LDRSB/LDRSH Wt.
+            3 if size_bits < 2 => IrOp::LoadS32 { rt, base, disp, size },
             _ => IrOp::Raw(word),
         });
     }

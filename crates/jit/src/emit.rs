@@ -1399,6 +1399,16 @@ impl Emitter {
                 load_mem(&mut a, rax, rdx, *disp, *size, *signed)?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
+            IrOp::LoadS32 { rt, base, disp, size } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                match size {
+                    1 => a.movsx(eax, byte_ptr(rdx + *disp))?,
+                    2 => a.movsx(eax, word_ptr(rdx + *disp))?,
+                    _ => return Err(JitError::Unsupported("load signed 32 width")),
+                }
+                self.store_reg(&mut a, *rt, rax)?;
+            }
             IrOp::LoadPost { rt, base, disp, size, signed } => {
                 // The post-index `add` writes EFLAGS; keep lazy flags intact.
                 let saved = self.begin_clobber(&mut a)?;

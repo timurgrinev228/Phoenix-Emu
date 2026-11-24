@@ -289,11 +289,12 @@ impl LoadedImage {
         }) {
             return None;
         }
-        for seg in &self.segments {
-            if guest >= seg.guest_base && guest - seg.guest_base < seg.len as u64 {
-                return Some((guest as usize) as *mut u8);
-            }
-        }
+        // The guest maps shared libraries (including their executable
+        // segments) into the same flat address space. A live mapping is the
+        // only liveness check needed: restricting lookups to `self.segments`
+        // made the JIT unable to fetch code from libc/ld.so and turned an
+        // IFUNC `blr` into "cannot fetch guest code".
+        return Some((guest as usize) as *mut u8);
         // Variant I: TLS data sits below TP, with the TCB at TP itself.
         let tls_start = self.tls.wrapping_sub(self.tls_len as u64);
         if guest >= tls_start && guest - tls_start < (self.tls_len + 16) as u64 {
