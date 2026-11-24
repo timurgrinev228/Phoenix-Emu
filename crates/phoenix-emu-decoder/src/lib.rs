@@ -469,6 +469,22 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- UMULH / SMULH: high half of rn * rm -------------------------------
+    // Same 0x1B family as MADD, but bits 15..10 hold 0x1F/0x1D instead of Ra.
+    if (word & 0x1F00_0000) == 0x1B00_0000 {
+        let opcode = field(word, 10, 0x3F);
+        if opcode == 0x1F || opcode == 0x1D {
+            let rd = (word & 0x1F) as RegIndex;
+            let rn = field(word, 5, 0x1F) as RegIndex;
+            let rm = field(word, 16, 0x1F) as RegIndex;
+            return Some(IrOp::MulHigh {
+                rd, rn, rm,
+                signed: opcode == 0x1D,
+                wide: (word & 0x8000_0000) != 0,
+            });
+        }
+    }
+
     // ---- MADD / MSUB: rd = ra +/- rn * rm --------------------------------
     // sf op 0 11011 Rm Ra Rn Rd
     if (word & 0x1F00_0000) == 0x1B00_0000 {
@@ -753,9 +769,9 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
         let disp = (field(word, 10, 0xFFF) * bytes) as i64;
         return Some(if load {
-            IrOp::NeonLoad { vt, base, disp, size: bytes }
+            IrOp::NeonLoad { vt, base, disp, size: bytes, mode: 0 }
         } else {
-            IrOp::NeonStore { vt, base, disp, size: bytes }
+            IrOp::NeonStore { vt, base, disp, size: bytes, mode: 0 }
         });
     }
 
@@ -809,6 +825,15 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         return Some(IrOp::NeonZero { vd: (word & 0x1F) as u8 });
     }
 
+    // ---- CMEQ Vd.<T>, Vn.<T>, #0 (two-register misc) ------------------------
+    if (word & 0xDF3F_FC00) == 0x4E20_9800 {
+        return Some(IrOp::NeonCmeqZero {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            lanes: 16u8 >> field(word, 22, 0x3),
+        });
+    }
+
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
     if (word & 0xDF20_0000) == 0x4E20_0000 {
@@ -851,6 +876,34 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- ADDHN / SUBHN Vd.<T>, Vn.<T2>, Vm.<T2> ---------------------------
+    if (word & 0xFF1F_C400) == 0x0E01_4000 {
+        let immh = field(word, 19, 0xF);
+        if matches!(immh, 4 | 8 | 12) {
+            return Some(IrOp::NeonAddhn {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                vm: field(word, 16, 0x1F) as u8,
+                immh: immh as u8,
+                sub: (word & 0x2000_0000) != 0,
+            });
+        }
+    }
+
+    // ---- SHRN Vd.<T>, Vn.<T2>, #shift -------------------------------------
+    if (word & 0xFF1F_C400) == 0x0F0C_8400 {
+        let immh = field(word, 19, 0xF);
+        let immb = field(word, 12, 0xF);
+        if matches!(immh, 1 | 2 | 4) {
+            return Some(IrOp::NeonShrn {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                shift: ((16u32 << (immh - 1)) - immb) as u8,
+                immh: immh as u8,
+            });
+        }
+    }
+
     // ---- DUP / UMOV between a vector and a general-purpose register --------
     // 4E010C20 = dup v0.16b, w1 ; 4E051C81 = mov x1, v0.d[0]. These appear in
     // glibc's memset and are pure byte/word moves, not real FP arithmetic.
@@ -864,15 +917,6 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         return Some(IrOp::NeonMovFrom {
             rt: (word & 0x1F) as RegIndex,
             vn: field(word, 5, 0x1F) as u8,
-        });
-    }
-
-    // ---- CMEQ Vd.<T>, Vn.<T>, #0 (two-register misc) ------------------------
-    if (word & 0xDF3F_FC00) == 0x4E20_9800 {
-        return Some(IrOp::NeonCmeqZero {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            lanes: 16u8 >> field(word, 22, 0x3),
         });
     }
 
@@ -967,10 +1011,18 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             return Some(IrOp::Raw(word));
         };
         let disp = sx(field(word, 12, 0x1FF) as u64, 9);
+        // Addressing mode: 01 = post-index, 10 = unscaled/unsigned offset,
+        // 11 = pre-index. `ldr q0, [x1, #32]!` must write X1 back or every
+        // strlen iteration re-reads the same 16 bytes forever.
+        let mode = match field(word, 10, 0x3) {
+            1 => 2, // post-index
+            3 => 1, // pre-index
+            _ => 0, // offset
+        };
         return Some(if load {
-            IrOp::NeonLoad { vt, base, disp, size }
+            IrOp::NeonLoad { vt, base, disp, size, mode }
         } else {
-            IrOp::NeonStore { vt, base, disp, size }
+            IrOp::NeonStore { vt, base, disp, size, mode }
         });
     }
 
@@ -984,9 +1036,9 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             let vt = (word & 0x1F) as u8;
             let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
             return Some(if load {
-                IrOp::NeonLoad { vt, base, disp: 0, size: total_bytes }
+                IrOp::NeonLoad { vt, base, disp: 0, size: total_bytes, mode: 0 }
             } else {
-                IrOp::NeonStore { vt, base, disp: 0, size: total_bytes }
+                IrOp::NeonStore { vt, base, disp: 0, size: total_bytes, mode: 0 }
             });
         }
     }
@@ -1261,6 +1313,7 @@ mod tests {
     #[test]
     fn golden_cond_select_and_carry() {
         assert!(matches!(d(0x9a820020), IrOp::Csel { rd: 0, rn: 1, rm: 2, cond: Cond::Eq }));
+        assert!(matches!(d(0x4e209801), IrOp::NeonCmeqZero { .. }));
         assert!(matches!(d(0x1ac02040), IrOp::ShiftReg { rd: 0, rn: 2, rm: 0, kind: 0, wide: false }));
         assert!(matches!(d(0x1ac00840), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: false, wide: false }));
         assert!(matches!(d(0x9ac00c40), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: true, wide: true }));
@@ -1390,7 +1443,7 @@ mod tests {
         // stur q0, [x5, #-16] = 0x3c9f00a0
         assert!(matches!(
             d(0x3c9f_00a0),
-            IrOp::NeonStore { vt: 0, base: 5, disp: -16, size: 16 }
+            IrOp::NeonStore { vt: 0, base: 5, disp: -16, size: 16, .. }
         ));
     }
 
@@ -1415,13 +1468,13 @@ mod tests {
     fn stur_d_is_decoded() {
         assert!(matches!(
             d(0xfc1d_03a1),
-            IrOp::NeonStore { vt: 1, base: 29, disp: -48, size: 8 }
+            IrOp::NeonStore { vt: 1, base: 29, disp: -48, size: 8, .. }
         ));
     }
 
     #[test]
     fn vector_memory_forms() {
-        assert!(matches!(d(0x3d800000), IrOp::NeonStore { vt: 0, base: 0, disp: 0, size: 16 }));
+        assert!(matches!(d(0x3d800000), IrOp::NeonStore { vt: 0, base: 0, disp: 0, size: 16, .. }));
         assert!(matches!(d(0xad010060), IrOp::NeonStorePair { mode: 0, .. }));
         assert!(matches!(d(0xadbf0460), IrOp::NeonStorePair { mode: 1, .. }));
         assert!(matches!(d(0xac810460), IrOp::NeonStorePair { mode: 2, .. }));
@@ -1506,10 +1559,10 @@ mod tests {
         assert!(matches!(d(0x4ea29c20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // mul 4s
         assert!(matches!(d(0x4e020020), IrOp::NeonTbl { vd: 0, vn: 1, vm: 2, tables: 1 }));
         assert!(matches!(d(0x4e032020), IrOp::NeonTbl { vd: 0, vn: 1, vm: 3, tables: 2 }));
-        assert!(matches!(d(0x4c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16 }));
-        assert!(matches!(d(0x4c407820), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16 }));
-        assert!(matches!(d(0x0c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 8 }));
-        assert!(matches!(d(0x4c007020), IrOp::NeonStore { vt: 0, base: 1, disp: 0, size: 16 }));
+        assert!(matches!(d(0x4c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16, .. }));
+        assert!(matches!(d(0x4c407820), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 16, .. }));
+        assert!(matches!(d(0x0c407020), IrOp::NeonLoad { vt: 0, base: 1, disp: 0, size: 8, .. }));
+        assert!(matches!(d(0x4c007020), IrOp::NeonStore { vt: 0, base: 1, disp: 0, size: 16, .. }));
         assert!(matches!(d(0x4cdf7020), IrOp::Raw(0x4cdf7020))); // post-index
     }
 
