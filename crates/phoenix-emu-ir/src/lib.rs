@@ -293,6 +293,10 @@ pub enum IrOp {
     NeonAdd { vd: u8, vn: u8, vm: u8, lanes: u8 },
     /// NEON bitwise EOR/AND/ORR on 128-bit vectors.
     NeonBitwise { vd: u8, vn: u8, vm: u8, op: u8 },
+    /// SHRN: shift right and narrow vector elements.
+    NeonShrn { vd: u8, vn: u8, shift: u8, immh: u8 },
+    /// ADDHN/SUBHN: add/subtract vectors then narrow the results.
+    NeonAddhn { vd: u8, vn: u8, vm: u8, immh: u8, sub: bool },
     /// Vector compare-equal: Vd = (Vn == Vm) ? 0xff.. : 0.
     NeonCmeq { vd: u8, vn: u8, vm: u8, lanes: u8 },
     /// Vector compare-equal against zero: Vd = (Vn == 0) ? 0xff.. : 0.
@@ -323,8 +327,8 @@ pub enum IrOp {
     NeonDup { vd: u8, rn: RegIndex },
     /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.
     NeonMovFrom { rt: RegIndex, vn: u8 },
-    NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32 },
-    NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32 },
+    NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
+    NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// Vector load/store with a register offset: [base + (index << lsl)].
     NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool },
     /// MOVI Vd.<T>, #0: zero the whole 128-bit vector register.
@@ -374,6 +378,11 @@ pub mod syscalls {
     /// AArch64 Linux syscall numbers used in the dispatcher.
     pub const READ: u64 = 63;
     pub const WRITE: u64 = 64;
+    /// AArch64 `readv`/`writev`/`preadv`/`pwritev`.
+    pub const READV: u64 = 65;
+    pub const WRITEV: u64 = 66;
+    pub const PREADV: u64 = 69;
+    pub const PWRITEV: u64 = 70;
     pub const OPENAT: u64 = 56;
     pub const CLOSE: u64 = 57;
     pub const FSTAT: u64 = 62;
