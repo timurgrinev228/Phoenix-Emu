@@ -194,6 +194,11 @@ pub extern "C" fn fault_handler(
         state::log_u64(host_pc);
         state::log_str(" guest pc ");
         state::log_u64(mapped.guest_pc);
+        state::log_str(" si_addr ");
+        state::log_u64(host_info.si_addr);
+        state::log_str(" guest_sp ");
+        let ctx = state::current_context();
+        state::log_u64(if ctx.is_null() { 0 } else { unsafe { (*ctx).sp } });
         state::log_str("\n");
     }
     if lookup != 0 {

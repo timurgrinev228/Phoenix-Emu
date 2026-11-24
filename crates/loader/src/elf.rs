@@ -299,7 +299,12 @@ impl LoadedImage {
         if guest >= tls_start && guest - tls_start < (self.tls_len + 16) as u64 {
             return Some((guest as usize) as *mut u8);
         }
-        if guest <= self.stack_top && self.stack_top - guest <= STACK_SIZE as u64 {
+        // AArch64 guest frames and libc buffers can reach slightly above the
+        // initial stack pointer (the area where argc/argv/envp/auxv live).
+        // Keep a guard region mapped there instead of faulting at stack_top.
+        if guest <= self.stack_top + STACK_HEADROOM as u64
+            && guest >= self.stack_top - STACK_SIZE as u64
+        {
             return Some((guest as usize) as *mut u8);
         }
         None
@@ -310,7 +315,10 @@ const STACK_SIZE: usize = 8 * 1024 * 1024;
 /// Extra mapped bytes above the initial stack top. AArch64 strlen/memchr use
 /// aligned 16-byte loads that can read a few bytes past the last string byte;
 /// without a guard-free headroom those loads fault at the mapping boundary.
-const STACK_HEADROOM: usize = 0;
+/// Slack mapped above the initial stack pointer. AArch64 places argc, argv,
+/// envp and auxv at the top and guest code may still touch a few pages above
+/// its current SP (for example a string buffer ending at the initial top).
+const STACK_HEADROOM: usize = 256 * 1024;
 
 fn align_down(v: u64, a: u64) -> u64 {
     v & !(a - 1)

@@ -1048,6 +1048,25 @@ impl Emitter {
                 if *wide { a.test(rcx, rcx)?; } else { a.test(ecx, ecx)?; }
                 a.jz(zero)?;
                 if *signed {
+                    // SDIV of MIN / -1 wraps to MIN on AArch64, but x86 IDIV
+                    // raises #DE. Leave RAX (already the dividend) as the
+                    // result for that one case.
+                    let mut normal = a.create_label();
+                    let min = if *wide { i64::MIN as u64 } else { i32::MIN as u64 };
+                    if *wide {
+                        a.cmp(rcx, -1i32)?;
+                        a.jne(normal)?;
+                        a.mov(rdx, min)?;
+                        a.cmp(rax, rdx)?;
+                    } else {
+                        a.cmp(ecx, -1i32)?;
+                        a.jne(normal)?;
+                        a.mov(edx, min as i32)?;
+                        a.cmp(eax, edx)?;
+                    }
+                    a.jne(normal)?;
+                    a.jmp(done)?;
+                    a.set_label(&mut normal)?;
                     if *wide { a.idiv(rcx)?; } else { a.idiv(ecx)?; }
                 } else if *wide {
                     a.div(rcx)?;

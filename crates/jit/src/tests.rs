@@ -380,6 +380,34 @@ fn sp_relative_store_and_load_offsets() {
 }
 
 #[test]
+fn sdiv_int_min_by_minus_one_wraps_instead_of_trapping() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = i64::MIN as u64;
+    state.x[1] = u64::MAX; // -1
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::DivReg {
+        rd: 2, rn: 0, rm: 1, signed: true, wide: true,
+    }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[2], i64::MIN as u64);
+}
+
+#[test]
+fn udiv_by_zero_returns_zero() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 42;
+    state.x[1] = 0;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::DivReg {
+        rd: 2, rn: 0, rm: 1, signed: false, wide: true,
+    }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[2], 0);
+}
+
+#[test]
 fn ccmp_register_false_path_installs_fixed_nzcv() {
     // `cmp x0, x1` (equal) followed by `ccmp x0, x2, #4, ne`: the condition
     // is false, so the fixed NZCV (Z=1) must become the live flags. A
