@@ -311,6 +311,12 @@ pub enum IrOp {
     // ---- atomics ----
     Ldxr { rt: RegIndex, base: RegIndex, acquire: bool, size: u32 },
     Stxr { rs: RegIndex, rt: RegIndex, base: RegIndex, release: bool, size: u32 },
+    /// LDAR: a plain acquire load, *not* an exclusive monitor load.
+    Ldar { rt: RegIndex, base: RegIndex, size: u32 },
+    /// STLR: a plain release store, *not* an exclusive monitor store.
+    /// Encoding is STLXR with Rs=31; treating it as STXR silently drops
+    /// every store whose address was not previously marked exclusive.
+    Stlr { rt: RegIndex, base: RegIndex, size: u32 },
     Cas { rs: RegIndex, rt: RegIndex, base: RegIndex, size: u32 },
 
     // ---- NEON (subset; see jit) ----

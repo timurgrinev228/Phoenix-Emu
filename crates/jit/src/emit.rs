@@ -1804,6 +1804,21 @@ impl Emitter {
                 a.mov(rax, gs(OFF_EXCL_VAL))?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
+            IrOp::Ldar { rt, base, size } => {
+                self.spill_all(&mut a)?;
+                self.load_reg(&mut a, *base, rdx)?;
+                load_mem(&mut a, rax, rdx, 0, *size, false)?;
+                self.reload_all(&mut a)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
+            IrOp::Stlr { rt, base, size } => {
+                self.spill_all(&mut a)?;
+                self.load_reg(&mut a, *base, rdx)?;
+                self.load_reg(&mut a, *rt, rcx)?;
+                // x86 stores are already release-ordered; no fence needed.
+                store_mem(&mut a, rdx, 0, rcx, *size)?;
+                self.reload_all(&mut a)?;
+            }
             IrOp::Stxr { rs, rt, base, release, size } => {
                 self.spill_all(&mut a)?;
                 self.load_reg(&mut a, *base, rdx)?;

@@ -265,8 +265,17 @@ fn decode_exclusive(word: u32) -> Option<IrOp> {
     let size_bits = field(word, 30, 0x3);
 
     if !o0 {
-        // LDXR / LDAXR / STXR / STLXR.
         let size = 1u32 << size_bits;
+        // LDAR / STLR are encoded as LDAXR/STLXR with Rs=31 and o2=1.
+        // They do not touch the exclusive monitor: STLR must always store.
+        if o2 && rs == 31 {
+            return Some(if l {
+                IrOp::Ldar { rt, base, size }
+            } else {
+                IrOp::Stlr { rt, base, size }
+            });
+        }
+        // LDXR / LDAXR / STXR / STLXR.
         if l {
             return Some(IrOp::Ldxr { rt, base, acquire: aq, size });
         }
@@ -1827,6 +1836,10 @@ mod tests {
         assert!(matches!(d(0xc85f7c20), IrOp::Ldxr { rt: 0, base: 1, acquire: false, size: 8 }));
         assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true, size: 8 }));
         assert!(matches!(d(0xc8007c41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: false, size: 8 }));
+        // LDAR/STLR (Rs=31, o2=1) are plain loads/stores, not exclusive ones.
+        assert!(matches!(d(0xc8dffe88), IrOp::Ldar { rt: 8, base: 20, size: 8 }));
+        assert!(matches!(d(0xc89ffd34), IrOp::Stlr { rt: 20, base: 9, size: 8 }));
+        assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true, size: 8 }));
         // 32-bit variants must not write eight bytes of the mutex word.
         assert!(matches!(d(0x885f7c20), IrOp::Ldxr { rt: 0, base: 1, size: 4, .. }));
         assert!(matches!(d(0x88007c22), IrOp::Stxr { rt: 2, base: 1, size: 4, .. }));
