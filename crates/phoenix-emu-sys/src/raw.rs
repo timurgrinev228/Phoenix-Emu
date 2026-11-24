@@ -15,6 +15,8 @@ pub const SYS_READ: u64 = 0;
 /// x86-64 `uname`; AArch64 guest number is 160.
 pub const SYS_UNAME: u64 = 63;
 pub const SYS_WRITE: u64 = 1;
+pub const SYS_READV: u64 = 19;
+pub const SYS_WRITEV: u64 = 20;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_FSTAT: u64 = 5;
@@ -37,6 +39,8 @@ pub const SYS_CLOCK_GETTIME: u64 = 228;
 pub const SYS_EPOLL_WAIT: u64 = 232;
 pub const SYS_EPOLL_CTL: u64 = 233;
 pub const SYS_EPOLL_PWAIT: u64 = 281;
+pub const SYS_PREADV: u64 = 327;
+pub const SYS_PWRITEV: u64 = 328;
 pub const SYS_EXIT_GROUP: u64 = 231;
 pub const SYS_TGKILL: u64 = 234;
 pub const SYS_SET_TID_ADDRESS: u64 = 218;
