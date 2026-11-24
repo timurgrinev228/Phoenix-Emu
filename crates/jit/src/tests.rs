@@ -148,6 +148,41 @@ fn and_imm32_zero_extends() {
 }
 
 #[test]
+fn version_hash_store_pair_keeps_value() {
+    let mut mem = vec![0u8; 256];
+    let base = mem.as_mut_ptr() as u64;
+    let mut state = CpuState::new(0x1000, base, 0);
+    let vernaux = base;
+    let vers = base + 128;
+    unsafe {
+        std::ptr::write_unaligned(vernaux as *mut u32, 0x6969197);
+        std::ptr::write_unaligned((vernaux + 6) as *mut u16, 3);
+    }
+    state.x[1] = vernaux;
+    state.x[3] = 0x8000;
+    state.x[0] = vers;
+    state.x[2] = 3;
+    state.x[9] = 24;
+    state.x[19] = 1009;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::Load { rt: 3, base: 1, disp: 6, size: 2, signed: false },
+        IrOp::AndImm32 { rd: 2, rn: 3, imm: 32767 },
+        IrOp::Cmp { rn: 19, rm: 2, wide: false, shift_kind: 0, amount: 0, negate: false },
+        IrOp::MulWide { rd: 2, rn: 2, rm: 9, signed: false },
+        IrOp::Load { rt: 5, base: 1, disp: 0, size: 4, signed: false },
+        IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 },
+        IrOp::AddReg { rd: 4, rn: 0, rm: 2, flags: FlagInfo::default(), wide: true },
+        IrOp::StorePair { rt: 5, rt2: 3, base: 4, disp: 8, size: 4 },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    let stored = unsafe { std::ptr::read_unaligned((vers + 72 + 8) as *const u64) };
+    assert_eq!(stored as u32, 0x6969197, "version hash corrupted in store pair");
+}
+
+#[test]
 fn ldr_uses_mov() {
     let code = emit(vec![IrOp::Load {
         rt: 0,
