@@ -2287,7 +2287,7 @@ fn load_mem(
         (1, true) => { a.movsx(dst, byte_ptr(base + disp))?; }
         (2, false) => { a.movzx(dst, word_ptr(base + disp))?; }
         (2, true) => { a.movsx(dst, word_ptr(base + disp))?; }
-        (4, false) => { a.mov(dst, dword_ptr(base + disp))?; }
+        (4, false) => { a.mov(eax, dword_ptr(base + disp))?; } // zero-extends into rax
         (4, true) => { a.movsxd(dst, dword_ptr(base + disp))?; }
         (8, _) => { a.mov(dst, qword_ptr(base + disp))?; }
         _ => return Err(JitError::Unsupported("load size")),
