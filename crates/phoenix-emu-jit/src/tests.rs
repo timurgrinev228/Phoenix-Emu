@@ -21,7 +21,7 @@ fn neon_store_pair_offset_includes_displacement() {
     // otherwise it clobbers [SP] and [SP+16] (saved X19/X20).
     use phoenix_emu_ir::IrOp;
     let code = emit(vec![IrOp::NeonStorePair {
-        vt: 31, vt2: 31, base: 32, disp: 144, mode: 0,
+        vt: 31, vt2: 31, base: 32, disp: 144, mode: 0, elem_bytes: 16,
     }]);
     // lea rdx, [rdx+0x90] -> 48 8d 92 90 00 00 00
     assert!(
@@ -131,6 +131,8 @@ fn cmp_reg_w_uses_32bit_compare() {
         rn: 4,
         rm: 5,
         wide: false,
+        shift_kind: 0,
+        amount: 0,
     }]);
     assert!(contains(&code, &[0x39, 0xd0]), "32-bit cmp missing: {:02x?}", code);
 }
