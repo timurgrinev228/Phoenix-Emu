@@ -540,7 +540,7 @@ impl Emitter {
         Ok(())
     }
 
-    fn indirect_dispatch(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+    fn indirect_dispatch(&self, mut a: &mut CodeAssembler) -> Result<(), JitError> {
         // Hot registers were spilled before this point, so rbx is free and
         // callee-saved: it survives the Rust dispatcher call and carries the
         // guest target on the miss path.
@@ -562,8 +562,14 @@ impl Emitter {
         a.set_label(&mut slot1)?;
         a.mov(rax, qword_ptr(r14 + CTX_ICACHE_ADDR as i32))?;
         a.set_label(&mut jump)?;
+        // Never tail-call a null/stale icache entry.
+        a.test(rax, rax)?;
+        a.jz(slow)?;
+        // Stash the state pointers in caller-saved registers before unwinding:
+        // the pops restore this block's prologue values of r15/r14.
         a.mov(rdi, r15)?;
         a.mov(rsi, r14)?;
+        self.unwind_frame(&mut a)?;
         a.jmp(rax)?;
         // Slow path: Rust dispatcher, then tail-call the resolved block.
         a.set_label(&mut slow)?;
@@ -575,11 +581,22 @@ impl Emitter {
         a.jz(miss)?;
         a.mov(rdi, r15)?;
         a.mov(rsi, r14)?;
+        self.unwind_frame(&mut a)?;
         a.jmp(rax)?;
         a.set_label(&mut miss)?;
         a.mov(rdx, rbx)?; // miss payload = guest target PC
         a.mov(rax, exit::MISS)?;
         self.return_to_host(a)?;
+        Ok(())
+    }
+
+    /// Undo the six callee-saved pushes from `prologue` before a tail jump.
+    /// A direct block chain uses `chain_trampoline` for this; an indirect
+    /// jump resolves its target at runtime, so the unwind has to be inline.
+    fn unwind_frame(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        for reg in [r15, r14, r13, r12, rbp, rbx] {
+            a.pop(reg)?;
+        }
         Ok(())
     }
 
@@ -663,7 +680,7 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide } => {
+            IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
                 let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
@@ -672,10 +689,11 @@ impl Emitter {
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
                 if *amount != 0 {
-                    if *asr {
-                        a.sar(rdx, *amount)?;
-                    } else {
-                        a.shl(rdx, *amount)?;
+                    match *shift_kind {
+                        1 => a.shr(rdx, *amount)?,
+                        2 | 3 => a.sar(rdx, *amount)?,
+                        _ if *asr => a.sar(rdx, *amount)?,
+                        _ => a.shl(rdx, *amount)?,
                     }
                 }
                 if *sub {
@@ -918,6 +936,25 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::MulHigh { rd, rn, rm, signed, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rcx)?;
+                a.mov(rax, x)?;
+                a.mov(rcx, y)?;
+                if *wide {
+                    if *signed { a.imul_2(rax, rcx)?; a.mov(rax, rdx)?; }
+                    else { a.mul(rcx)?; a.mov(rax, rdx)?; }
+                } else {
+                    a.mov(eax, eax)?;
+                    a.mov(ecx, ecx)?;
+                    if *signed { a.imul_2(eax, ecx)?; a.mov(eax, edx)?; }
+                    else { a.mul(ecx)?; a.mov(eax, edx)?; }
+                }
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::DivReg { rd, rn, rm, signed, wide } => {
                 // AArch64 UDIV/SDIV return 0 for divide-by-zero; x86 traps.
                 let saved = self.begin_clobber(&mut a)?;
@@ -952,6 +989,77 @@ impl Emitter {
                 a.xor(rax, rax)?;
                 a.set_label(&mut done)?;
                 if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Sbfm { rd, rn, immr, imms, wide } => {
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, x)?;
+                let bits = if *wide { 64u32 } else { 32u32 };
+                let field = (*imms + 1).min(bits);
+                if *immr != 0 { a.ror(rax, (*immr % bits) as u32)?; }
+                if !*wide { a.mov(eax, eax)?; }
+                let mask = if field >= bits { u64::MAX } else { (1u64 << field) - 1 };
+                a.mov(rcx, mask)?;
+                a.and(rax, rcx)?;
+                let shift = bits - field;
+                if shift != 0 {
+                    if *wide { a.shl(rax, shift as u32)?; a.sar(rax, shift as u32)?; }
+                    else { a.shl(eax, shift as u32)?; a.sar(eax, shift as u32)?; }
+                }
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Rev { rd, rn, kind, wide } => {
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, x)?;
+                match *kind {
+                    0 => {
+                        if *wide { a.bswap(rax)?; } else { a.bswap(eax)?; }
+                    }
+                    1 => {
+                        let (mask_lo, mask_hi) = if *wide {
+                            (0x00ff00ff00ff00ffu64, 0xff00ff00ff00ff00u64)
+                        } else {
+                            (0x00ff00ffu64, 0xff00ff00u64)
+                        };
+                        a.mov(rdx, rax)?;
+                        a.mov(rcx, mask_lo)?;
+                        a.and(rax, rcx)?;
+                        a.shl(rax, 8u32)?;
+                        a.mov(rcx, mask_hi)?;
+                        a.and(rdx, rcx)?;
+                        a.shr(rdx, 8u32)?;
+                        a.or(rax, rdx)?;
+                    }
+                    _ => {
+                        if *wide { a.bswap(rax)?; a.ror(rax, 32u32)?; }
+                        else { a.bswap(eax)?; }
+                    }
+                }
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Clz { rd, rn, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, x)?;
+                let mut nonzero = a.create_label();
+                let mut done = a.create_label();
+                if *wide {
+                    a.mov(rcx, 63u64)?;
+                    a.bsr(rdx, rax)?;
+                } else {
+                    a.mov(ecx, 31i32)?;
+                    a.bsr(edx, eax)?;
+                }
+                a.jnz(nonzero)?;
+                if *wide { a.mov(rcx, 64u64)?; } else { a.mov(ecx, 32i32)?; }
+                a.jmp(done)?;
+                a.set_label(&mut nonzero)?;
+                if *wide { a.sub(rcx, rdx)?; } else { a.sub(ecx, edx)?; }
+                a.set_label(&mut done)?;
+                a.mov(rax, rcx)?;
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
