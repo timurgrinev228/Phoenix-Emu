@@ -693,7 +693,11 @@ impl Emitter {
             IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
-                let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
+                // x86 shifts also write EFLAGS, so a flag-dead
+                // `add xN, xM, lsl #k` must preserve the guest's flags just
+                // like the SUB form does. Losing them here made ld.so's
+                // following CSEL pick XZR instead of the GOT base.
+                let saved = if *sub || *amount != 0 { self.begin_clobber(&mut a)? } else { false };
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
@@ -718,12 +722,12 @@ impl Emitter {
                     a.mov(eax, eax)?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
-                if *sub {
+                if *sub || *amount != 0 {
                     self.end_clobber(&mut a, saved)?;
                 }
             }
             IrOp::AddExt { rd, rn, rm, signed, narrow, amount, sub } => {
-                let saved = if *sub { self.begin_clobber(&mut a)? } else { false };
+                let saved = if *sub || *amount != 0 { self.begin_clobber(&mut a)? } else { false };
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
@@ -743,11 +747,12 @@ impl Emitter {
                 }
                 if *sub {
                     a.sub(rax, rdx)?;
-                    self.store_reg(&mut a, *rd, rax)?;
-                    self.end_clobber(&mut a, saved)?;
                 } else {
                     a.lea(rax, rax + rdx)?;
-                    self.store_reg(&mut a, *rd, rax)?;
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                if *sub || *amount != 0 {
+                    self.end_clobber(&mut a, saved)?;
                 }
             }
             IrOp::SubReg { rd, rn, rm, flags, wide } => {

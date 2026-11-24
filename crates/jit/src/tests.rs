@@ -408,6 +408,36 @@ fn ccmp_register_false_path_installs_fixed_nzcv() {
 }
 
 #[test]
+fn flag_dead_shifted_add_preserves_flags_for_csel() {
+    // `add x1, x1, x1, lsl #1` is flag-dead, but x86 SHL writes EFLAGS.
+    // If the lazy guest flags are not spilled here, the following CSEL
+    // reads the wrong ZF. ld.so relies on this exact sequence to decide
+    // whether to add the object's load bias to a hash-table pointer.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 7; // cmp x0, #0 -> NE
+    state.x[1] = 3;
+    state.x[3] = 0x1234;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::SubImm {
+            rd: 31, rn: 0, imm: 0,
+            flags: FlagInfo { flags_written: true, ..Default::default() },
+            wide: true,
+        },
+        IrOp::AddRegShift {
+            rd: 1, rn: 1, rm: 1, amount: 1,
+            asr: false, sub: false, wide: true, shift_kind: 0,
+        },
+        IrOp::Csel { rd: 2, rn: 3, rm: 31, cond: ir::Cond::Ne },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[1], 9, "add x1,x1,x1,lsl #1 must compute 3 + 6");
+    assert_eq!(state.x[2], 0x1234, "NE from cmp must survive shifted add");
+}
+
+#[test]
 fn memcmpeq_tail_returns_zero_for_equal_buffers() {
     // glibc __memcmpeq tail: cmp/csel/rev/cset/cneg. Equal words yield 0 (memcmp convention).
     let mut state = CpuState::new(0x1000, 0x8000, 0);
