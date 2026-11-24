@@ -333,7 +333,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 let wide = (word & 0x8000_0000) != 0;
                 if setflags && rd == 31 {
                     return Some(IrOp::Cmp {
-                        rn, rm, wide, shift_kind: shift as u8, amount: imm6,
+                        rn, rm, wide, shift_kind: shift as u8, amount: imm6, negate: !sub,
                     });
                 }
                 let flags = if setflags { flags_set(sub) } else { flags_none() };
@@ -346,7 +346,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             if setflags && rd == 31 && imm6 < 64 {
                 return Some(IrOp::Cmp {
                     rn, rm, wide: (word & 0x8000_0000) != 0,
-                    shift_kind: shift as u8, amount: imm6,
+                    shift_kind: shift as u8, amount: imm6, negate: !sub,
                 });
             }
             // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
@@ -382,6 +382,7 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     width,
                     amount: imm3,
                     wide,
+                    negate: !sub,
                 });
             }
             if option == 0b011 && imm3 == 0 {
@@ -446,8 +447,20 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         let shift = field(word, 22, 0x3);
         let imm6 = field(word, 10, 0x3F);
         if (shift != 0 && shift != 1) || imm6 != 0 {
-            // LSR #0 is the plain register form; other shifts are Raw.
-            return Some(IrOp::Raw(word));
+            // LSR #0 is the plain register form. Keep the shifted operand in
+            // the IR instead of falling back to Raw: glibc's memset uses
+            // `and x3, x3, x2, lsr #1` in its 16-byte tail path.
+            return Some(IrOp::LogicalShift {
+                op: opc as u8,
+                rd: (word & 0x1F) as RegIndex,
+                rn: field(word, 5, 0x1F) as RegIndex,
+                rm: field(word, 16, 0x1F) as RegIndex,
+                shift_kind: shift as u8,
+                amount: imm6,
+                flags: if opc == 3 { flags_set(false) } else { flags_none() },
+                wide: (word & 0x8000_0000) != 0,
+                invert_rm: n,
+            });
         }
         let rd = (word & 0x1F) as RegIndex;
         let rn = field(word, 5, 0x1F) as RegIndex;
@@ -517,12 +530,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
     }
 
     // ---- UMULH / SMULH and UMULL / SMULL ----------------------------------
-    // Both live in the 0x1B MADD family with Ra = 31. Bit 22 selects the
-    // high-half form (UMULH/SMULH); when it is clear the instruction is a
-    // widening 32x32->64 multiply (UMULL/SMULL). Bit 23 is 1 for the unsigned
-    // form and 0 for the signed one. Treating UMULL as UMULH made ld.so's
-    // dynamic-alloca size collapse to zero and overwrite the caller's saved
-    // frame with callee-saved registers.
+    // The Ra=31 slot of the 0x1B MADD family holds three different products:
+    // bit 22 selects the high half (UMULH/SMULH), bit 21 selects a widening
+    // 32x32->64 product (UMULL/SMULL), and neither bit is the plain MUL low
+    // product (MADD with Ra=XZR), which falls through to the MADD decoder.
+    // Bit 23 is 1 for unsigned and 0 for signed. Confusing these made ld.so
+    // compute wrong alloca sizes and alignment offsets, clobbering its frame
+    // and later calling memset with a bogus destination.
     if (word & 0x1F00_0000) == 0x1B00_0000 && field(word, 10, 0x1F) == 31 {
         let rd = (word & 0x1F) as RegIndex;
         let rn = field(word, 5, 0x1F) as RegIndex;
@@ -534,7 +548,10 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 wide: (word & 0x8000_0000) != 0,
             });
         }
-        return Some(IrOp::MulWide { rd, rn, rm, signed });
+        if (word & 0x0020_0000) != 0 {
+            return Some(IrOp::MulWide { rd, rn, rm, signed });
+        }
+        // Plain MUL: handled by the MADD path below with Ra = XZR.
     }
 
     // ---- MADD / MSUB: rd = ra +/- rn * rm --------------------------------
@@ -1153,6 +1170,7 @@ fn flag_behavior(op: &IrOp) -> (bool, bool, bool) {
                 | IrOp::AddReg { flags, .. }
                 | IrOp::SubReg { flags, .. }
                 | IrOp::And { flags, .. }
+                | IrOp::LogicalShift { flags, .. }
                 | IrOp::Orr { flags, .. }
                 | IrOp::Eor { flags, .. } => flags.flags_written,
                 _ => false,
@@ -1169,6 +1187,7 @@ fn clear_flag_written(op: &mut IrOp) {
         | IrOp::AddReg { flags, .. }
         | IrOp::SubReg { flags, .. }
         | IrOp::And { flags, .. }
+        | IrOp::LogicalShift { flags, .. }
         | IrOp::Orr { flags, .. }
         | IrOp::Eor { flags, .. } => flags.flags_written = false,
         _ => {}
@@ -1377,6 +1396,9 @@ mod tests {
         assert!(matches!(d(0xab020020), IrOp::AddReg { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_set(false)));
         assert!(matches!(d(0xeb020020), IrOp::SubReg { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_set(true)));
         assert!(matches!(d(0xeb02003f), IrOp::Cmp { rn: 1, rm: 2, .. }));
+        assert!(matches!(d(0x8a420463), IrOp::LogicalShift {
+            op: 0, rd: 3, rn: 3, rm: 2, shift_kind: 1, amount: 1, wide: true, ..
+        }));
         assert!(matches!(d(0x8a020020), IrOp::And { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
         assert!(matches!(d(0xaa020020), IrOp::Orr { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
         assert!(matches!(d(0xca020020), IrOp::Eor { rd: 0, rn: 1, rm: 2, flags, .. } if flags == flags_none()));
@@ -1572,6 +1594,10 @@ mod tests {
             d(0x9b42_7c20), // smulh x0, x1, x2
             IrOp::MulHigh { rd: 0, rn: 1, rm: 2, signed: true, wide: true }
         ));
+        assert!(matches!(
+            d(0x9b00_7e73), // mul x19, x19, x0 (Ra = XZR, no widening)
+            IrOp::Madd { rd: 19, rn: 19, rm: 0, ra: 31, sf: true, sub: false }
+        ));
     }
 
     #[test]
@@ -1580,6 +1606,20 @@ mod tests {
         assert!(matches!(
             d(0x3300_7808),
             IrOp::Bfi { rd: 8, rn: 0, lsb: 0, width: 31, sf: false }
+        ));
+    }
+
+    #[test]
+    fn cmn_register_is_negated_cmp() {
+        // `cmn x1, x2` and `cmn x1, x2, lsl #3` must set flags from Rn + Rm,
+        // not Rn - Rm. The register-form op bit (30) selects CMN.
+        assert!(matches!(
+            d(0xab02_003f),
+            IrOp::Cmp { rn: 1, rm: 2, negate: true, .. }
+        ));
+        assert!(matches!(
+            d(0xab02_0c3f),
+            IrOp::Cmp { rn: 1, rm: 2, negate: true, amount: 3, .. }
         ));
     }
 

@@ -775,6 +775,37 @@ impl Emitter {
                 if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
                 else { self.end_clobber(&mut a, saved)?; }
             }
+            IrOp::LogicalShift { op, rd, rn, rm, shift_kind, amount, flags, wide, invert_rm } => {
+                let saved = self.begin_clobber(&mut a)?;
+                self.load_reg(&mut a, *rn, rax)?;
+                self.load_reg(&mut a, *rm, rdx)?;
+                if *amount != 0 {
+                    match *shift_kind {
+                        1 => a.shr(rdx, *amount)?,
+                        2 | 3 => a.sar(rdx, *amount)?,
+                        _ => a.shl(rdx, *amount)?,
+                    }
+                }
+                if *invert_rm { a.not(rdx)?; }
+                if *wide {
+                    match *op {
+                        0 => a.and(rax, rdx)?,
+                        1 => a.or(rax, rdx)?,
+                        _ => a.xor(rax, rdx)?,
+                    }
+                } else {
+                    a.mov(eax, eax)?;
+                    a.mov(edx, edx)?;
+                    match *op {
+                        0 => a.and(eax, edx)?,
+                        1 => a.or(eax, edx)?,
+                        _ => a.xor(eax, edx)?,
+                    }
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
+                else { self.end_clobber(&mut a, saved)?; }
+            }
             IrOp::TestImm { rn, imm, wide } => {
                 // ANDS with Rd == XZR: the x86 AND sets SF/ZF and clears CF/OF,
                 // which matches AArch64 ANDS-immediate for both widths.
@@ -1224,11 +1255,12 @@ impl Emitter {
                 self.flags_live = true;
                 self.carry_inverted = true;
             }
-            IrOp::Cmp { rn, rm, wide, shift_kind, amount } => {
+            IrOp::Cmp { rn, rm, wide, shift_kind, amount, negate } => {
                 self.discard_flags(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rdx, y)?;
+                if *negate { a.neg(rdx)?; }
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
@@ -1241,7 +1273,7 @@ impl Emitter {
                 self.flags_live = true;
                 self.carry_inverted = true;
             }
-            IrOp::CmpExt { rn, rm, signed, width, amount, wide } => {
+            IrOp::CmpExt { rn, rm, signed, width, amount, wide, negate } => {
                 self.discard_flags(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 self.load_reg(&mut a, *rm, rdx)?;
@@ -1259,6 +1291,7 @@ impl Emitter {
                     _ => return Err(JitError::Unsupported("cmp extend width")),
                 }
                 if *amount != 0 { a.shl(rdx, *amount)?; }
+                if *negate { a.neg(rdx)?; }
                 if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
                 if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
                 self.flags_live = true;

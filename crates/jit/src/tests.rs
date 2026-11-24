@@ -133,6 +133,7 @@ fn cmp_reg_w_uses_32bit_compare() {
         wide: false,
         shift_kind: 0,
         amount: 0,
+        negate: false,
     }]);
     assert!(contains(&code, &[0x39, 0xd0]), "32-bit cmp missing: {:02x?}", code);
 }
@@ -389,7 +390,7 @@ fn ccmp_register_false_path_installs_fixed_nzcv() {
     state.x[2] = 9;
     unsafe { sys::set_gs_base(&state).unwrap() };
     let ops = vec![
-        IrOp::Cmp { rn: 0, rm: 1, wide: true, shift_kind: 0, amount: 0 },
+        IrOp::Cmp { rn: 0, rm: 1, wide: true, shift_kind: 0, amount: 0, negate: false },
         IrOp::CcmpReg {
             rn: 0,
             rm: 2,
@@ -416,12 +417,12 @@ fn memcmpeq_tail_returns_zero_for_equal_buffers() {
     state.x[6] = 0;
     unsafe { sys::set_gs_base(&state).unwrap() };
     let ops = vec![
-        IrOp::Cmp { rn: 3, rm: 4, wide: true, shift_kind: 0, amount: 0 },
+        IrOp::Cmp { rn: 3, rm: 4, wide: true, shift_kind: 0, amount: 0, negate: false },
         IrOp::Csel { rd: 3, rn: 3, rm: 5, cond: ir::Cond::Ne },
         IrOp::Csel { rd: 4, rn: 4, rm: 6, cond: ir::Cond::Ne },
         IrOp::Rev { rd: 3, rn: 3, kind: 0, wide: true },
         IrOp::Rev { rd: 4, rn: 4, kind: 0, wide: true },
-        IrOp::Cmp { rn: 3, rm: 4, wide: true, shift_kind: 0, amount: 0 },
+        IrOp::Cmp { rn: 3, rm: 4, wide: true, shift_kind: 0, amount: 0, negate: false },
         IrOp::Cset { rd: 0, cond: ir::Cond::Ne },
         IrOp::CsInc { rd: 0, rn: 0, rm: 0, cond: ir::Cond::Cc, kind: 2 },
     ];

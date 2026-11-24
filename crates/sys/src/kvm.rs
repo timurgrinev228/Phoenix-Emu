@@ -30,10 +30,10 @@ pub const EFAULT: i32 = 14;
 // distinct from the x86-64 numbers: none of these ever reach the host /dev/kvm.
 pub const KVM_CHECK_EXTENSION: u32 = 0xAE03;
 pub const KVM_GET_VCPU_MMAP_SIZE: u32 = 0xAE04;
-pub const KVM_RUN: u32 = 0xAE83;
+pub const KVM_RUN: u32 = 0xAE80;
 pub const KVM_CREATE_VCPU: u32 = 0xAE41;
-pub const KVM_GET_REGS: u32 = 0x8110_AE50;  // _IOR(KVMIO, 0x50, 272-byte kvm_regs)
-pub const KVM_SET_REGS: u32 = 0x4010_AE50;  // _IOW(KVMIO, 0x50, ...)
+pub const KVM_GET_REGS: u32 = 0x8110_AE81;  // _IOR(KVMIO, 0x81, 272-byte kvm_regs)
+pub const KVM_SET_REGS: u32 = 0x4010_AE82;  // _IOW(KVMIO, 0x82, ...)
 pub const KVM_SET_USER_MEMORY_REGION: u32 = 0x4020_AE46; // _IOW(..., 32 bytes)
 
 /// Virtual descriptors returned by our emulated `/dev/kvm` node.
@@ -248,7 +248,17 @@ pub unsafe fn emulate_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
                 vcpu.regs = regs;
             }
             if arg != 0 {
-                std::ptr::write_unaligned(arg as *mut KvmExit, exit);
+                // `struct kvm_run` has exit_reason at byte 8 and the MMIO
+                // union at byte 32. Writing our compact KvmExit at offset 0
+                // made the guest read KVM_EXIT_UNKNOWN and garbage MMIO data.
+                let mut run = [0u8; 56];
+                run[8..12].copy_from_slice(&exit.exit_type.to_ne_bytes());
+                run[32..40].copy_from_slice(&exit.phys_addr.to_ne_bytes());
+                run[40..44].copy_from_slice(&exit.len.to_ne_bytes());
+                run[44] = exit.is_write;
+                run[45..53].copy_from_slice(&exit.data.to_ne_bytes());
+                let len = run.len().min(53);
+                std::ptr::copy_nonoverlapping(run.as_ptr(), arg as *mut u8, len);
             }
             0
         }

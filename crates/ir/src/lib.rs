@@ -196,6 +196,12 @@ pub enum IrOp {
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool, shift_kind: u8 },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     And { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool, invert_rm: bool },
+    /// Logical shifted-register form: op 0=AND, 1=ORR, 2=EOR, 3=ANDS.
+    /// `shift_kind` is 0=LSL, 1=LSR, 2=ASR, 3=ROR; `amount` is imm6.
+    LogicalShift {
+        op: u8, rd: RegIndex, rn: RegIndex, rm: RegIndex,
+        shift_kind: u8, amount: u32, flags: FlagInfo, wide: bool, invert_rm: bool,
+    },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
     /// rd == 31 means the stack pointer (SP), not the zero register.
     AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
@@ -235,11 +241,11 @@ pub enum IrOp {
     /// ROR (immediate): rotate right by `amount` bits.
     RorImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
-    Cmp { rn: RegIndex, rm: RegIndex, wide: bool, shift_kind: u8, amount: u32 },
+    Cmp { rn: RegIndex, rm: RegIndex, wide: bool, shift_kind: u8, amount: u32, negate: bool },
     /// CMP (extended register): compare Rn with an extended/shifted Rm.
     /// `width` is 8/16/32/64, `signed` selects SXT*/UXT*, and `amount` is the
     /// left shift applied after extension.
-    CmpExt { rn: RegIndex, rm: RegIndex, signed: bool, width: u32, amount: u32, wide: bool },
+    CmpExt { rn: RegIndex, rm: RegIndex, signed: bool, width: u32, amount: u32, wide: bool, negate: bool },
     /// Conditional compare with an immediate: `ccmp Rn, #imm, #nzcv, cond`.
     CcmpImm { rn: RegIndex, imm: u64, nzcv: u32, cond: Cond, wide: bool, negate: bool },
     /// Conditional compare with a register: `ccmp Rn, Rm, #nzcv, cond`.
