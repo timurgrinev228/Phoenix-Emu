@@ -981,7 +981,9 @@ impl Emitter {
                 a.mov(rdx, y)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.test(al, al)?;
-                a.cmovne(rax, rdx)?;
+                // set_cond leaves 1 in AL when the condition is TRUE (NE),
+                // so keep Xn (rax) on true and select Xm only on false (E).
+                a.cmove(rax, rdx)?;
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
@@ -1001,7 +1003,9 @@ impl Emitter {
                     _ => { a.neg(rdx)?; }
                 }
                 a.test(rcx, rcx)?;
-                a.cmovne(rax, rdx)?;
+                // rcx = condition (NE when true): keep Xn on true, transformed
+                // Xm on false.
+                a.cmove(rax, rdx)?;
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
