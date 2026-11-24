@@ -1060,17 +1060,34 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     // ---- DUP / UMOV between a vector and a general-purpose register --------
     // 4E010C20 = dup v0.16b, w1 ; 4E051C81 = mov x1, v0.d[0]. These appear in
     // glibc's memset and are pure byte/word moves, not real FP arithmetic.
-    if (word & 0xFFE0_FC00) == 0x4E00_0C00 && field(word, 16, 0x1F) == 1 {
-        return Some(IrOp::NeonDup {
-            vd: (word & 0x1F) as u8,
-            rn: field(word, 5, 0x1F) as RegIndex,
-        });
+    if (word & 0xFFE0_FC00) == 0x4E00_0C00 {
+        let imm5 = field(word, 16, 0x1F);
+        let elem_bytes = match imm5 { 1 => 1, 2 => 2, 4 => 4, 8 => 8, _ => 0 };
+        if elem_bytes != 0 {
+            return Some(IrOp::NeonDup {
+                vd: (word & 0x1F) as u8,
+                rn: field(word, 5, 0x1F) as RegIndex,
+                elem_bytes,
+            });
+        }
     }
-    if (word & 0xFFE0_FC00) == 0x4E00_1C00 && field(word, 16, 0x1F) == 5 {
-        return Some(IrOp::NeonMovFrom {
-            rt: (word & 0x1F) as RegIndex,
-            vn: field(word, 5, 0x1F) as u8,
-        });
+    if (word & 0xFFE0_FC00) == 0x4E00_1C00 {
+        let imm5 = field(word, 16, 0x1F);
+        if imm5 == 5 {
+            return Some(IrOp::NeonMovFrom {
+                rt: (word & 0x1F) as RegIndex,
+                vn: field(word, 5, 0x1F) as u8,
+            });
+        }
+        let elem_bytes = match imm5 { 1 => 1, 2 => 2, 4 => 4, 8 => 8, _ => 0 };
+        if elem_bytes != 0 {
+            return Some(IrOp::NeonInsGpr {
+                vd: (word & 0x1F) as u8,
+                rn: field(word, 5, 0x1F) as RegIndex,
+                dst: ((word >> 21) & 1) as u8,
+                elem_bytes,
+            });
+        }
     }
 
     // ---- NEON bitwise EOR/AND/ORR/VBIC (vector 16B/8B) ---------------------
@@ -1839,6 +1856,8 @@ mod tests {
         // LDAR/STLR (Rs=31, o2=1) are plain loads/stores, not exclusive ones.
         assert!(matches!(d(0xc8dffe88), IrOp::Ldar { rt: 8, base: 20, size: 8 }));
         assert!(matches!(d(0xc89ffd34), IrOp::Stlr { rt: 20, base: 9, size: 8 }));
+        assert!(matches!(d(0x4e080d00), IrOp::NeonDup { vd: 0, rn: 8, elem_bytes: 8 }));
+        assert!(matches!(d(0x4e081ec0), IrOp::NeonInsGpr { vd: 0, rn: 22, dst: 0, elem_bytes: 8 }));
         assert!(matches!(d(0xc800fc41), IrOp::Stxr { rs: 0, rt: 1, base: 2, release: true, size: 8 }));
         // 32-bit variants must not write eight bytes of the mutex word.
         assert!(matches!(d(0x885f7c20), IrOp::Ldxr { rt: 0, base: 1, size: 4, .. }));

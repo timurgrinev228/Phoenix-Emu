@@ -1808,7 +1808,11 @@ impl Emitter {
                 self.spill_all(&mut a)?;
                 self.load_reg(&mut a, *base, rdx)?;
                 load_mem(&mut a, rax, rdx, 0, *size, false)?;
+                // reload_all rebuilds host flags in RAX; keep the loaded value
+                // in a scratch slot across it (same trick as Ldxr).
+                a.mov(gs(OFF_EXCL_VAL), rax)?;
                 self.reload_all(&mut a)?;
+                a.mov(rax, gs(OFF_EXCL_VAL))?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
             IrOp::Stlr { rt, base, size } => {
@@ -2354,16 +2358,51 @@ impl Emitter {
                     self.store_reg(&mut a, *base, rsi)?;
                 }
             }
-            IrOp::NeonDup { vd, rn } => {
+            IrOp::NeonDup { vd, rn, elem_bytes } => {
                 let v = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, v)?;
-                a.movzx(eax, al)?; // only the low byte is replicated
-                a.movd(xmm0, eax)?;
-                a.punpcklbw(xmm0, xmm0)?;
-                a.punpcklwd(xmm0, xmm0)?;
-                a.punpckldq(xmm0, xmm0)?;
-                a.punpcklqdq(xmm0, xmm0)?;
+                match *elem_bytes {
+                    1 => {
+                        a.movzx(eax, al)?;
+                        a.movd(xmm0, eax)?;
+                        a.punpcklbw(xmm0, xmm0)?;
+                        a.punpcklwd(xmm0, xmm0)?;
+                        a.punpckldq(xmm0, xmm0)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    2 => {
+                        a.movzx(eax, ax)?;
+                        a.movd(xmm0, eax)?;
+                        a.punpcklwd(xmm0, xmm0)?;
+                        a.punpckldq(xmm0, xmm0)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    4 => {
+                        a.movd(xmm0, eax)?;
+                        a.punpckldq(xmm0, xmm0)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    8 => {
+                        a.movq(xmm0, rax)?;
+                        a.punpcklqdq(xmm0, xmm0)?;
+                    }
+                    _ => return Err(JitError::Unsupported("NeonDup elem_bytes")),
+                }
                 a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonInsGpr { vd, rn, dst, elem_bytes } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16
+                    + (*dst as usize & 1) * 8
+                    + (8 - *elem_bytes as usize)) as i32;
+                match *elem_bytes {
+                    8 => a.mov(qword_ptr(r14 + off), rax)?,
+                    4 => a.mov(dword_ptr(r14 + off), eax)?,
+                    2 => a.mov(word_ptr(r14 + off), ax)?,
+                    1 => a.mov(byte_ptr(r14 + off), al)?,
+                    _ => return Err(JitError::Unsupported("NeonInsGpr elem_bytes")),
+                }
             }
             IrOp::NeonMovFrom { rt, vn } => {
                 a.movdqu(xmm0, slot(*vn))?;

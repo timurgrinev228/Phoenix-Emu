@@ -627,6 +627,29 @@ fn udiv_by_zero_returns_zero() {
 }
 
 #[test]
+fn ldar_preserves_loaded_value_across_flag_reload() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    let mut data = Box::new(0u32);
+    let addr = &mut *data as *mut u32 as u64;
+    state.x[1] = addr;
+    state.x[2] = 0x4100; // must not leak into the loaded register
+    unsafe {
+        sys::set_gs_base(&state).unwrap();
+        *(addr as *mut u32) = 0x1234_5678;
+    }
+    let ops = vec![
+        IrOp::Cmp { rn: 2, rm: 2, wide: true, shift_kind: 0, amount: 0, negate: false },
+        IrOp::Ldar { rt: 10, base: 1, size: 4 },
+        IrOp::Orr { rd: 0, rn: 31, rm: 10, flags: FlagInfo::default(), wide: true, invert_rm: false },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[10], 0x1234_5678, "Ldar must not return the flag image");
+    assert_eq!(state.x[0], 0x1234_5678);
+}
+
+#[test]
 fn ccmp_equal_with_ne_predicate_clears_zero_flag() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     state.x[8] = 0x1234;

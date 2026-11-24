@@ -363,8 +363,11 @@ pub enum IrOp {
     /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
     NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },
     NeonStorePair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },
-    /// DUP Vd.16B, Wn: broadcast the low byte of a GPR to all lanes.
-    NeonDup { vd: u8, rn: RegIndex },
+    /// DUP Vd.<T>, Xn: broadcast a GPR element to all vector lanes.
+    /// `elem_bytes` is 1/2/4/8 (B/H/S/D).
+    NeonDup { vd: u8, rn: RegIndex, elem_bytes: u8 },
+    /// INS Vd.<T>[index], Xn: insert a GPR element into one vector lane.
+    NeonInsGpr { vd: u8, rn: RegIndex, dst: u8, elem_bytes: u8 },
     /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.
     NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
@@ -438,6 +441,8 @@ pub mod syscalls {
     pub const RT_SIGACTION: u64 = 134;
     pub const RT_SIGPROCMASK: u64 = 135;
     pub const RT_SIGRETURN: u64 = 139;
+    /// AArch64 `__NR_sigaltstack` (asm-generic; x86_64 uses 131).
+    pub const SIGALTSTACK: u64 = 132;
     pub const IOCTL: u64 = 29;
     pub const FUTEX: u64 = 98;
     pub const CLONE: u64 = 220;

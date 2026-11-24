@@ -110,6 +110,21 @@ pub fn guest_restorer() -> u64 {
     GUEST_RESTORER.load(Ordering::Acquire)
 }
 
+// Alternate signal stack installed by `sigaltstack`.
+static ALT_SP: AtomicU64 = AtomicU64::new(0);
+static ALT_SIZE: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn set_altstack(sp: u64, size: u64) {
+    ALT_SP.store(sp, Ordering::Release);
+    ALT_SIZE.store(size, Ordering::Release);
+}
+
+#[inline]
+pub fn altstack() -> (u64, u64) {
+    (ALT_SP.load(Ordering::Acquire), ALT_SIZE.load(Ordering::Acquire))
+}
+
 // Disposition replaced by the most recent `set_guest_handler`. The host
 // `KernelSigAction` visible to us contains *our* handler and a forced
 // SA_SIGINFO, so `translate_host_sigaction` cannot reconstruct the guest's

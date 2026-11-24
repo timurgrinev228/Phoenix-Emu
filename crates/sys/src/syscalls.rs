@@ -147,6 +147,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::MUNMAP => Forward { host_nr: raw::SYS_MUNMAP, name: "munmap" },
         g::BRK => Forward { host_nr: raw::SYS_BRK, name: "brk" },
         g::RT_SIGACTION => Translate { name: "rt_sigaction" },
+        g::SIGALTSTACK => Translate { name: "sigaltstack" },
         g::RT_SIGPROCMASK => Translate { name: "rt_sigprocmask" },
         g::RT_SIGRETURN => Translate { name: "rt_sigreturn" },
         g::FUTEX => Translate { name: "futex" },
@@ -226,6 +227,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "epoll_ctl" => handle_epoll_ctl(a),
             "epoll_wait/pwait" => handle_epoll_wait(a),
             "rt_sigaction" => handle_rt_sigaction(a),
+            "sigaltstack" => handle_sigaltstack(a),
             "rt_sigprocmask" => handle_rt_sigprocmask(a),
             "rt_sigreturn" => signal::handle_rt_sigreturn(c as *mut CpuState),
             "futex" => handle_futex(a),
@@ -485,6 +487,35 @@ unsafe fn handle_ioctl(a: &[u64; 6]) -> i64 {
 // Signals
 // ---------------------------------------------------------------------------
 
+unsafe fn handle_sigaltstack(a: &[u64; 6]) -> i64 {
+    // struct stack_t { void *ss_sp; int ss_flags; (padding); size_t ss_size; }
+    const ALT_SP: usize = 0;
+    const ALT_FLAGS: usize = 1;
+    const ALT_SIZE: usize = 2;
+    if a[1] != 0 {
+        let mut words = [0u64; 3];
+        let cb_r = match state::callbacks() { Some(c) => c, None => return -(EFAULT as i64) };
+        if (cb_r.read_guest)(a[1], words.as_mut_ptr() as *mut u8, 24) != 0
+        {
+            return -(EFAULT as i64);
+        }
+        let disabled = (words[ALT_FLAGS] as u32) & 2 != 0; // SS_DISABLE
+        state::set_altstack(
+            if disabled { 0 } else { words[ALT_SP] },
+            if disabled { 0 } else { words[ALT_SIZE] },
+        );
+    }
+    if a[1] != 0 {
+        let (sp, size) = state::altstack();
+        let words = [sp, 0u64, size];
+        let cb = match state::callbacks() { Some(c) => c, None => return -(EFAULT as i64) };
+        if (cb.write_guest)(a[1], words.as_ptr() as *const u8, 24) != 0 {
+            return -(EFAULT as i64);
+        }
+    }
+    0
+}
+
 unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
     let signum = a[0] as i32;
     if signum <= 0 || signum >= 65 {
@@ -549,9 +580,15 @@ unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
 }
 
 unsafe fn handle_rt_sigprocmask(a: &[u64; 6]) -> i64 {
-    // Guest sigset_t is 128 bytes; host kernel sigset_t is 8 bytes.
+    // The kernel sigset size comes from the 4th syscall argument. AArch64
+    // passes 8 (64 signals); writing a fixed 128 bytes used to clobber the
+    // caller's saved registers when oldset pointed into its stack frame.
+    let sigsetsize = a[3] as usize;
+    if sigsetsize == 0 || sigsetsize > 128 || sigsetsize & 7 != 0 {
+        return -(EINVAL as i64);
+    }
     let mut host_set = 0u64;
-    if a[1] != 0 && memory::read_guest(a[1], &mut host_set as *mut u64 as *mut u8, 8) != 0 {
+    if a[1] != 0 && memory::read_guest(a[1], &mut host_set as *mut u64 as *mut u8, sigsetsize) != 0 {
         return -(EFAULT as i64);
     }
     let mut old_set = 0u64;
@@ -567,9 +604,9 @@ unsafe fn handle_rt_sigprocmask(a: &[u64; 6]) -> i64 {
         return -(raw::errno_raw(ret) as i64);
     }
     if a[2] != 0 {
-        let mut buf = [0u8; 128];
-        buf[..8].copy_from_slice(&old_set.to_ne_bytes());
-        if memory::write_guest(a[2], buf.as_ptr(), buf.len()) != 0 {
+        let buf = old_set.to_ne_bytes();
+        let n = sigsetsize.min(buf.len());
+        if memory::write_guest(a[2], buf.as_ptr(), n) != 0 {
             return -(EFAULT as i64);
         }
     }
