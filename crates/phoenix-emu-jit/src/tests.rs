@@ -15,6 +15,22 @@ fn contains(code: &[u8], pat: &[u8]) -> bool {
 }
 
 #[test]
+fn neon_store_pair_offset_includes_displacement() {
+    // `stp q31, q31, [sp, #144]` is decoded as mode 0 (signed offset). The
+    // emitter must add 0x90 to the base before the two 16-byte stores;
+    // otherwise it clobbers [SP] and [SP+16] (saved X19/X20).
+    use phoenix_emu_ir::IrOp;
+    let code = emit(vec![IrOp::NeonStorePair {
+        vt: 31, vt2: 31, base: 32, disp: 144, mode: 0,
+    }]);
+    // lea rdx, [rdx+0x90] -> 48 8d 92 90 00 00 00
+    assert!(
+        contains(&code, &[0x48, 0x8d, 0x92, 0x90, 0x00, 0x00, 0x00]),
+        "NeonStorePair offset form must apply disp"
+    );
+}
+
+#[test]
 fn csel_selects_first_operand_when_condition_true() {
     // AArch64 CSEL keeps Xn when cond is true. We lower that to x86 CMOVE
     // (0F 44 /r): copy Xm into the destination only when the condition is
@@ -267,3 +283,4 @@ fn cpu_features_bits_roundtrip() {
     assert!(!f.has(CpuFeatures::AVX2));
     assert!(!CpuFeatures::from_bits(0).has(CpuFeatures::SSE2));
 }
+
