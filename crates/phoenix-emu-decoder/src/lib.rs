@@ -337,10 +337,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             }
             // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
             // `add x10, x0, x10, asr #29` (seen in Bionic's startup).
-            if (shift == 0 || shift == 2) && !setflags && imm6 < 64 {
+            if !setflags && imm6 < 64 {
                 return Some(IrOp::AddRegShift {
                     rd, rn, rm, amount: imm6, asr: shift == 2, sub,
                     wide: (word & 0x8000_0000) != 0,
+                    shift_kind: shift as u8,
                 });
             }
         } else {
@@ -480,6 +481,21 @@ fn decode_integer(word: u32) -> Option<IrOp> {
         return Some(IrOp::Madd { rd, rn, rm, ra, sf, sub });
     }
 
+    // ---- Data-processing (1 source): REV / CLZ -----------------------------
+    if (word & 0x7FE0_0000) == 0x5AC0_0000 {
+        let wide = (word & 0x8000_0000) != 0;
+        let opcode = field(word, 10, 0x3F);
+        let rd = (word & 0x1F) as RegIndex;
+        let rn = field(word, 5, 0x1F) as RegIndex;
+        return Some(match opcode {
+            0 | 3 => IrOp::Rev { rd, rn, kind: 0, wide },
+            1 => IrOp::Rev { rd, rn, kind: 1, wide },
+            2 => IrOp::Rev { rd, rn, kind: 2, wide },
+            4 => IrOp::Clz { rd, rn, wide },
+            _ => IrOp::Raw(word),
+        });
+    }
+
     // ---- Bitfield: LSL/LSR/ASR (immediate), SXTB/SXTH/SXTW -----------------
     // sf opc 100110 N immr imms Rn Rd
     if (word & 0x1F00_0000) == 0x1300_0000 {
@@ -521,18 +537,34 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 if immr == 0 && (imms == 7 || imms == 15 || (sf && imms == 31)) {
                     return Some(IrOp::Sext { rd, rn, width: imms + 1 });
                 }
+                // General SBFM: SBFIZ (imms < immr) or SBFX (imms >= immr).
+                return Some(IrOp::Sbfm { rd, rn, immr, imms, wide: sf });
             }
             0b01 => {
-                // BFM: BFI/BFXIL. The destination keeps its bits outside the
-                // [immr, imms] window; the source supplies the window's low
-                // bits. `bfxil w8, w0, #0, #31` is immr=0, imms=31.
-                if imms >= immr {
+                // BFM rotates Rn right by immr and replaces the low imms+1
+                // bits while preserving the rest of Rd. For the BFI alias the
+                // destination lsb is `width - immr`, not `immr`:
+                // `bfi w1, w0, #5, #1` encodes immr=27, imms=0.
+                let bits = imms + 1;
+                let dest_lsb = (width - immr % width) % width;
+                if immr == 0 || (immr < width && bits <= dest_lsb) {
                     return Some(IrOp::Bfi {
                         rd,
                         rn,
-                        lsb: immr,
-                        width: imms - immr + 1,
+                        lsb: dest_lsb,
+                        width: bits,
                         sf,
+                    });
+                }
+                // BFXIL: extract the high source bits into low destination
+                // bits, which is UBFM with a field width of `width - immr`.
+                if immr < width {
+                    return Some(IrOp::Ubfm {
+                        rd,
+                        rn,
+                        immr,
+                        imms: width - immr - 1,
+                        wide: sf,
                     });
                 }
             }
@@ -556,6 +588,8 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             let opcode = field(word, 10, 0x3F);
             return Some(match opcode {
                 0x02 => IrOp::DivReg { rd, rn, rm, signed: false, wide },
+                0x1F => IrOp::MulHigh { rd, rn, rm, signed: false, wide },
+                0x1D => IrOp::MulHigh { rd, rn, rm, signed: true, wide },
                 0x03 => IrOp::DivReg { rd, rn, rm, signed: true, wide },
                 0x08..=0x0B => IrOp::ShiftReg {
                     rd, rn, rm, kind: (opcode - 0x08) as u8, wide,
@@ -1189,11 +1223,11 @@ mod tests {
         assert!(matches!(d(0xf8410c20), IrOp::LoadPre { rt: 0, base: 1, disp: 16, size: 8, .. }));
         assert!(matches!(
             d(0x8b020e62),
-            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, asr: false, sub: false, wide: true }
+            IrOp::AddRegShift { rd: 2, rn: 19, rm: 2, amount: 3, asr: false, sub: false, wide: true, .. }
         ));
         assert!(matches!(
             d(0x8b8a740a),
-            IrOp::AddRegShift { rd: 10, rn: 0, rm: 10, amount: 29, asr: true, sub: false, wide: true }
+            IrOp::AddRegShift { rd: 10, rn: 0, rm: 10, amount: 29, asr: true, sub: false, wide: true, .. }
         ));
     }
 
@@ -1329,7 +1363,7 @@ mod tests {
         // 0x4b840400 = sub w0, w0, w4, asr #1
         assert!(matches!(
             d(0x4b84_0400),
-            IrOp::AddRegShift { rd: 0, rn: 0, rm: 4, amount: 1, asr: true, sub: true, wide: false }
+            IrOp::AddRegShift { rd: 0, rn: 0, rm: 4, amount: 1, asr: true, sub: true, wide: false, .. }
         ));
     }
 
