@@ -365,7 +365,7 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
     }
     let compiled = jit.compile(&block).map_err(|e| format!("emit failed: {e:?}"))?;
     let key = compiled.key.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    trace!("emit   {pc:#x}: {} host bytes, key {key}", compiled.code.len());
+    trace!("emit   {pc:#x}: {} host bytes at {:#x}, key {key}", compiled.code.len(), compiled.entry_addr());
     record_block(compiled.entry_addr() as u64, compiled.code.len(), pc);
     Ok(())
 }
@@ -487,6 +487,11 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 (state.x[0] as usize).saturating_mul(state.x[1] as usize)
             };
             state.x[0] = guest_early_alloc(bytes);
+            // The host thunk returns by writing X30 into PC without executing
+            // a guest `ret`, so the RAS entry pushed by the caller's `bl`/`blr`
+            // would otherwise survive and the next real `ret` would pop it
+            // instead of its own return address.
+            let _ = jit.pop_return_address();
             state.pc = state.x[30];
             continue;
         }
@@ -501,9 +506,13 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             let _ = jit.chain_blocks(from, at);
         }
         let state = unsafe { &mut *state_ptr };
+        if at == image.loader_bias + 0x1228 {
+        }
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
         let next_pc = state.pc;
+        if at == image.loader_bias + 0x1ef94 {
+        }
         trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
         match reason {
             ExitReason::BlockEnd(pc) => {
