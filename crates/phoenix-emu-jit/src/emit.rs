@@ -890,6 +890,71 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
             }
+            IrOp::ShiftReg { rd, rn, rm, kind, wide } => {
+                // x86 variable shifts mask the count to 5/6 bits, exactly like
+                // AArch64 W/X register shifts. They clobber EFLAGS, so spill.
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rcx)?;
+                a.mov(rax, x)?;
+                a.mov(rcx, y)?;
+                if *wide {
+                    match *kind {
+                        0 => a.shl(rax, cl)?,
+                        1 => a.shr(rax, cl)?,
+                        2 => a.sar(rax, cl)?,
+                        _ => a.ror(rax, cl)?,
+                    }
+                } else {
+                    a.mov(eax, eax)?;
+                    a.mov(ecx, ecx)?;
+                    match *kind {
+                        0 => a.shl(eax, cl)?,
+                        1 => a.shr(eax, cl)?,
+                        2 => a.sar(eax, cl)?,
+                        _ => a.ror(eax, cl)?,
+                    }
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::DivReg { rd, rn, rm, signed, wide } => {
+                // AArch64 UDIV/SDIV return 0 for divide-by-zero; x86 traps.
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rcx)?;
+                a.mov(rax, x)?;
+                a.mov(rcx, y)?;
+                if !*wide {
+                    a.mov(eax, eax)?;
+                    a.mov(ecx, ecx)?;
+                }
+                if *signed {
+                    if *wide { a.cqo()?; } else { a.cdq()?; }
+                } else if *wide {
+                    a.xor(rdx, rdx)?;
+                } else {
+                    a.xor(edx, edx)?;
+                }
+                let mut zero = a.create_label();
+                let mut done = a.create_label();
+                if *wide { a.test(rcx, rcx)?; } else { a.test(ecx, ecx)?; }
+                a.jz(zero)?;
+                if *signed {
+                    if *wide { a.idiv(rcx)?; } else { a.idiv(ecx)?; }
+                } else if *wide {
+                    a.div(rcx)?;
+                } else {
+                    a.div(ecx)?;
+                }
+                a.jmp(done)?;
+                a.set_label(&mut zero)?;
+                a.xor(rax, rax)?;
+                a.set_label(&mut done)?;
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::LslImm { rd, rn, amount } => {
                 // x86 shifts always write EFLAGS; preserve lazy guest flags.
                 let saved = self.begin_clobber(&mut a)?;
@@ -972,31 +1037,47 @@ impl Emitter {
                 self.carry_inverted = true;
             }
             IrOp::Csel { rd, rn, rm, cond } => {
-                // Spill before set_cond: begin_clobber's `seto al` overwrites
-                // the condition result that set_cond leaves in AL.
+                // begin_clobber spills live flags, and its `and eax,0xffff`
+                // destroys the host ZF. set_cond must read the *guest* flags,
+                // so restore them from the saved image before evaluating the
+                // condition. Do this before loading operands: restore_flags
+                // clobbers rax/rdx via eax/edx.
                 let saved = self.begin_clobber(&mut a)?;
+                if saved {
+                    self.restore_flags(&mut a)?;
+                }
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                // set_cond writes AL. Latch the condition into ECX *before*
+                // loading Xn into RAX, otherwise the low byte of Xn is
+                // overwritten (bias 0x7fff...3000 became ...3001).
+                a.movzx(ecx, al)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
-                self.set_cond(&mut a, *cond, self.carry_inverted)?;
-                a.test(al, al)?;
-                // set_cond leaves 1 in AL when the condition is TRUE (NE),
-                // so keep Xn (rax) on true and select Xm only on false (E).
+                a.test(ecx, ecx)?;
+                // ECX = 1 when the condition is TRUE, so keep Xn on true and
+                // select Xm only on false.
                 a.cmove(rax, rdx)?;
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::CsInc { rd, rn, rm, cond, kind } => {
+                // Same as Csel: restore the guest flags before set_cond reads
+                // them, otherwise the spilled `and eax,0xffff` makes every
+                // condition look true. Restore before operand loads (eax/edx).
                 let saved = self.begin_clobber(&mut a)?;
+                if saved {
+                    self.restore_flags(&mut a)?;
+                }
+                // Evaluate the condition before loading Xn: set_cond writes
+                // AL and would corrupt the low byte of the operand in RAX.
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
-                // Evaluate the condition into a register before modifying the
-                // second operand (add/not/neg all clobber EFLAGS).
-                self.set_cond(&mut a, *cond, self.carry_inverted)?;
-                a.movzx(ecx, al)?;
                 match *kind {
                     0 => { a.add(rdx, 1i32)?; }
                     1 => { a.not(rdx)?; }
@@ -1557,8 +1638,14 @@ impl Emitter {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
                 if *mode == 1 {
+                    // Pre-indexed: base writeback before the stores.
                     a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                     self.store_reg(&mut a, *base, rdx)?;
+                } else if *mode == 0 {
+                    // Signed-offset form: disp is part of the address, but the
+                    // base register is not updated. Ignoring it made every
+                    // `stp q, q, [sp, #imm]` clobber [SP] / [SP+16].
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                 }
                 a.movdqu(xmm0, slot(*vt))?;
                 a.movdqu(xmmword_ptr(rdx), xmm0)?;
@@ -1575,6 +1662,9 @@ impl Emitter {
                 if *mode == 1 {
                     a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                     self.store_reg(&mut a, *base, rdx)?;
+                } else if *mode == 0 {
+                    // Signed-offset form: include disp in the load address.
+                    a.lea(rdx, qword_ptr(rdx + *disp as i32))?;
                 }
                 a.movdqu(xmm0, xmmword_ptr(rdx))?;
                 a.movdqu(xmm1, xmmword_ptr(rdx + 16i64))?;
