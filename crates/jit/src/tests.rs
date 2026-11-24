@@ -155,13 +155,13 @@ fn version_hash_store_pair_keeps_value() {
     let vernaux = base;
     let vers = base + 128;
     unsafe {
-        std::ptr::write_unaligned(vernaux as *mut u32, 0x6969197);
+        for i in 0..8 { std::ptr::write_unaligned((vernaux + i * 24) as *mut u32, 0x6969197); }
         std::ptr::write_unaligned((vernaux + 6) as *mut u16, 3);
     }
     state.x[1] = vernaux;
-    state.x[3] = 0x8000;
+    state.x[3] = 0;
     state.x[0] = vers;
-    state.x[2] = 3;
+    state.x[2] = 0;
     state.x[9] = 24;
     state.x[19] = 1009;
     unsafe { sys::set_gs_base(&state).unwrap() };
@@ -170,6 +170,7 @@ fn version_hash_store_pair_keeps_value() {
         IrOp::AndImm32 { rd: 2, rn: 3, imm: 32767 },
         IrOp::Cmp { rn: 19, rm: 2, wide: false, shift_kind: 0, amount: 0, negate: false },
         IrOp::MulWide { rd: 2, rn: 2, rm: 9, signed: false },
+        IrOp::AddExt { rd: 1, rn: 1, rm: 2, signed: false, narrow: true, amount: 0, sub: false },
         IrOp::Load { rt: 5, base: 1, disp: 0, size: 4, signed: false },
         IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 },
         IrOp::AddReg { rd: 4, rn: 0, rm: 2, flags: FlagInfo::default(), wide: true },
