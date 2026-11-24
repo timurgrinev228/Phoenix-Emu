@@ -133,6 +133,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         // quiet, and report rseq as unsupported without spamming the log.
         99 => Translate { name: "set_robust_list" },
         293 => Translate { name: "rseq" },
+        261 => Translate { name: "prlimit64" },
         // 62 is AArch64 lseek; g::FSTAT is wrong. Leave it unmapped -> -ENOSYS.
         48 => Translate { name: "faccessat" },
         GUEST_EPOLL_CREATE1 => Translate { name: "epoll_create1" },
@@ -211,6 +212,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "close" => unsafe_close(a[0] as i32),
             "set_robust_list" => 0,
             "rseq" => -(ENOSYS as i64),
+            "prlimit64" => -(ENOSYS as i64),
             "uname" => handle_uname(a),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "faccessat" => handle_faccessat(a),

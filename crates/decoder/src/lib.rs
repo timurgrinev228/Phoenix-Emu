@@ -495,15 +495,19 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     if rd == 31 {
                         return Some(IrOp::TestImm { rn, imm, wide: sf });
                     }
-                    return Some(IrOp::Raw(word));
+                    return Some(if sf {
+                        IrOp::AndImm { rd, rn, imm, flags: flags_set(false) }
+                    } else {
+                        IrOp::AndImm32 { rd, rn, imm, flags: flags_set(false) }
+                    });
                 }
                 if opc == 1 || opc == 2 {
                     return Some(IrOp::OrrImm { rd, rn, imm, sf, eor: opc == 2 });
                 }
                 return Some(if sf {
-                    IrOp::AndImm { rd, rn, imm }
+                    IrOp::AndImm { rd, rn, imm, flags: flags_none() }
                 } else {
-                    IrOp::AndImm32 { rd, rn, imm }
+                    IrOp::AndImm32 { rd, rn, imm, flags: flags_none() }
                 });
             }
         }
@@ -1038,8 +1042,37 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- ADDV Bd, Vn.8B / Vn.16B (horizontal byte sum) -------------------
+    if (word & 0xBF20_FC00) == 0x0E20_B800 {
+        return Some(IrOp::NeonAddvB {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if (word & 0x4000_0000) != 0 { 16 } else { 8 },
+        });
+    }
+
+    // ---- CNT Vd.8B / Vd.16B, Vn (population count per byte) ---------------
+    if (word & 0xBF20_FC00) == 0x0E20_5800 {
+        return Some(IrOp::NeonCnt {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if (word & 0x4000_0000) != 0 { 16 } else { 8 },
+        });
+    }
+
+    // ---- FMOV Dd, Xn / Sd, Wn (move GPR bits into FP register) ------------
+    if (word & 0xFFFF_FC00) == 0x9E67_0000 || (word & 0xFFFF_FC00) == 0x1E27_0000 {
+        return Some(IrOp::FmovFromGpr {
+            vd: (word & 0x1F) as u8,
+            rn: field(word, 5, 0x1F) as RegIndex,
+            wide: (word & 0xFFFF_FC00) == 0x9E67_0000,
+        });
+    }
+
     // ---- FMOV Xd, Dn / Wd, Sn (move FP register bits to GPR) ---------------
-    if (word & 0xFFFF_FC00) == 0x9E66_0000 || (word & 0xFFFF_FC00) == 0x9E26_0000 {
+    if (word & 0xFFFF_FC00) == 0x9E66_0000 || (word & 0xFFFF_FC00) == 0x9E26_0000
+        || (word & 0xFFFF_FC00) == 0x1E26_0000
+    {
         return Some(IrOp::FmovToGpr {
             rd: (word & 0x1F) as RegIndex,
             vn: field(word, 5, 0x1F) as u8,
@@ -1644,6 +1677,20 @@ mod tests {
             d(0xab02_0c3f),
             IrOp::Cmp { rn: 1, rm: 2, negate: true, amount: 3, .. }
         ));
+    }
+
+    #[test]
+    fn neon_cnt_and_addv_are_decoded() {
+        assert!(matches!(d(0x0e20_5bff), IrOp::NeonCnt { vd: 31, vn: 31, elem_bytes: 8 }));
+        assert!(matches!(d(0x0e31_bbff), IrOp::NeonAddvB { vd: 31, vn: 31, elem_bytes: 8 }));
+        assert!(matches!(d(0xf202_e465), IrOp::AndImm { rd: 5, rn: 3, imm: 0xcccc_cccc_cccc_cccc, .. }));
+    }
+
+    #[test]
+    fn fmov_gpr_to_vector_is_decoded() {
+        assert!(matches!(d(0x9e67_001f), IrOp::FmovFromGpr { vd: 31, rn: 0, wide: true }));
+        assert!(matches!(d(0x1e27_001f), IrOp::FmovFromGpr { vd: 31, rn: 0, wide: false }));
+        assert!(matches!(d(0x1e26_03e0), IrOp::FmovToGpr { rd: 0, vn: 31, wide: false }));
     }
 
     #[test]

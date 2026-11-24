@@ -17,6 +17,9 @@ use iced_x86::BlockEncoderOptions;
 /// Far enough that iced cannot shrink a rel32 branch into a rel8.
 const FAR: u64 = 0x4000_0000;
 
+/// Byte population-count lookup for NEON CNT (SSSE3 PSHUFB).
+const CNT_LUT: [u8; 16] = [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4];
+
 /// Number of high address bits that are tag/PAC bits, not guest VA bits.
 ///
 /// This guest runs 32-bit code addresses (ELF load bias 0x400000 etc.). AArch64
@@ -837,18 +840,24 @@ impl Emitter {
                 self.flags_live = true;
                 self.carry_inverted = false;
             }
-            IrOp::AndImm32 { rd, rn, imm } => {
+            IrOp::AndImm32 { rd, rn, imm, flags } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 a.mov(eax, eax)?;
                 a.and(eax, *imm as i32)?;
                 self.store_reg(&mut a, *rd, rax)?;
-                self.end_clobber(&mut a, saved)?;
+                if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
+                else { self.end_clobber(&mut a, saved)?; }
             }
-            IrOp::AndImm { rd, rn, imm } => {
+            IrOp::AndImm { rd, rn, imm, flags } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
-                a.and(rax, *imm as i32)?;
+                // AArch64 logical immediates are zero-extended to 64 bits.
+                // Passing the same value as i32 sign-extends 0xf0000000 to
+                // 0xfffffffff0000000, which silently keeps stale high bits
+                // in the ELF-hash loop and corrupts version hashes later.
+                a.mov(rcx, *imm)?;
+                a.and(rax, rcx)?;
                 if *rd == 31 {
                     // Logical instructions encode SP as register 31.
                     a.mov(rbp, rax)?;
@@ -856,7 +865,8 @@ impl Emitter {
                 } else {
                     self.store_reg(&mut a, *rd, rax)?;
                 }
-                self.end_clobber(&mut a, saved)?;
+                if flags.flags_written { self.flags_live = true; self.carry_inverted = false; }
+                else { self.end_clobber(&mut a, saved)?; }
             }
             IrOp::Orr { rd, rn, rm, flags, wide, invert_rm } => {
                 let saved = self.begin_clobber(&mut a)?;
@@ -2030,6 +2040,52 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::NeonAddvB { vd, vn, elem_bytes } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let dst = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(rax, qword_ptr(r14 + src))?;
+                // Sum pairs of bytes, then 16-bit and 32-bit halves. The
+                // architectural result is a single byte; mask at the end.
+                a.mov(rdx, rax)?;
+                a.shr(rdx, 8u32)?;
+                a.mov(rcx, 0x00ff_00ff_00ff_00ffu64)?;
+                a.and(rax, rcx)?;
+                a.and(rdx, rcx)?;
+                a.add(rax, rdx)?;
+                a.mov(rdx, rax)?;
+                a.shr(rdx, 16u32)?;
+                a.mov(rcx, 0x0000_ffff_0000_ffffu64)?;
+                a.and(rax, rcx)?;
+                a.and(rdx, rcx)?;
+                a.add(rax, rdx)?;
+                a.mov(rdx, rax)?;
+                a.shr(rdx, 32u32)?;
+                a.add(eax, edx)?;
+                a.movzx(rax, al)?;
+                a.movq(xmm0, rax)?;
+                let _ = elem_bytes; // 8B and 16B differ only in source width
+                a.movdqu(xmmword_ptr(r14 + dst), xmm0)?;
+            }
+            IrOp::NeonCnt { vd, vn, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.mov(rdx, CNT_LUT.as_ptr() as u64)?;
+                a.movdqu(xmm1, xmmword_ptr(rdx))?;
+                a.pshufb(xmm0, xmm1)?;
+                if *elem_bytes == 8 {
+                    // CNT V.8B clears the upper 64 bits of the register.
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32), 0i32)?;
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::FmovFromGpr { vd, rn, wide } => {
+                let slot_off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                self.load_reg(&mut a, *rn, rax)?;
+                a.mov(qword_ptr(r14 + slot_off), rax)?;
+                if !*wide {
+                    // `fmov Sd, Wn` zeroes the upper 96 bits of the vector.
+                    a.mov(qword_ptr(r14 + slot_off + 8), 0i32)?;
+                }
             }
             IrOp::FmovToGpr { rd, vn, wide } => {
                 let slot_off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;

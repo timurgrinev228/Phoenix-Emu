@@ -15,6 +15,17 @@ fn contains(code: &[u8], pat: &[u8]) -> bool {
 }
 
 #[test]
+fn and_imm_64_zero_extends_the_mask() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 0x1234_f000_1234;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::AndImm { rd: 1, rn: 0, imm: 0xf000_0000 , flags: FlagInfo::default() }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[1], 0xf000_0000, "64-bit AND immediate must be zero-extended");
+}
+
+#[test]
 fn neon_store_pair_offset_includes_displacement() {
     // `stp q31, q31, [sp, #144]` is decoded as mode 0 (signed offset). The
     // emitter must add 0x90 to the base before the two 16-byte stores;
@@ -140,7 +151,7 @@ fn cmp_reg_w_uses_32bit_compare() {
 
 #[test]
 fn and_imm32_zero_extends() {
-    let code = emit(vec![IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 }]);
+    let code = emit(vec![IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 , flags: FlagInfo::default() }]);
     // 32-bit AND must zero the upper half; `and rax, imm32` would preserve it
     // and corrupt the hidden-bit/version fields ld.so builds on the stack.
     assert!(contains(&code, &[0x25, 0x00, 0x80, 0x00, 0x00]), "32-bit and missing: {:02x?}", code);
@@ -167,12 +178,12 @@ fn version_hash_store_pair_keeps_value() {
     unsafe { sys::set_gs_base(&state).unwrap() };
     let ops = vec![
         IrOp::Load { rt: 3, base: 1, disp: 6, size: 2, signed: false },
-        IrOp::AndImm32 { rd: 2, rn: 3, imm: 32767 },
+        IrOp::AndImm32 { rd: 2, rn: 3, imm: 32767 , flags: FlagInfo::default() },
         IrOp::Cmp { rn: 19, rm: 2, wide: false, shift_kind: 0, amount: 0, negate: false },
         IrOp::MulWide { rd: 2, rn: 2, rm: 9, signed: false },
         IrOp::AddExt { rd: 1, rn: 1, rm: 2, signed: false, narrow: true, amount: 0, sub: false },
         IrOp::Load { rt: 5, base: 1, disp: 0, size: 4, signed: false },
-        IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 },
+        IrOp::AndImm32 { rd: 3, rn: 3, imm: 0x8000 , flags: FlagInfo::default() },
         IrOp::AddReg { rd: 4, rn: 0, rm: 2, flags: FlagInfo::default(), wide: true },
         IrOp::StorePair { rt: 5, rt2: 3, base: 4, disp: 8, size: 4 },
     ];
@@ -197,9 +208,9 @@ fn elf_hash_loop_matches_glibc_2_17() {
     let ops = vec![
         IrOp::LoadPost { rt: 1, base: 2, disp: 1, size: 1, signed: false },
         IrOp::AddRegShift { rd: 0, rn: 1, rm: 0, amount: 4, asr: false, sub: false, wide: true, shift_kind: 0 },
-        IrOp::AndImm { rd: 1, rn: 0, imm: 0xf0000000 },
+        IrOp::AndImm { rd: 1, rn: 0, imm: 0xf0000000 , flags: FlagInfo::default() },
         IrOp::LogicalShift { op: 2, rd: 0, rn: 0, rm: 1, shift_kind: 1, amount: 24, flags: FlagInfo::default(), wide: true, invert_rm: false },
-        IrOp::AndImm32 { rd: 0, rn: 0, imm: 0x0fffffff },
+        IrOp::AndImm32 { rd: 0, rn: 0, imm: 0x0fffffff , flags: FlagInfo::default() },
     ];
     let mut jit = Jit::new();
     jit.compile(&block(ops)).unwrap();

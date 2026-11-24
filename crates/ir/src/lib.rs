@@ -204,9 +204,9 @@ pub enum IrOp {
     },
     /// Bitwise AND with an expanded AArch64 bitmask immediate.
     /// rd == 31 means the stack pointer (SP), not the zero register.
-    AndImm { rd: RegIndex, rn: RegIndex, imm: u64 },
+    AndImm { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     /// 32-bit AND immediate: zero-extend the W result into the host register.
-    AndImm32 { rd: RegIndex, rn: RegIndex, imm: u64 },
+    AndImm32 { rd: RegIndex, rn: RegIndex, imm: u64, flags: FlagInfo },
     /// TST (ANDS with Rd == XZR): write flags, discard the result.
     /// `wide` selects the 64-bit form; the 32-bit form zeroes-extends first.
     TestImm { rn: RegIndex, imm: u64, wide: bool },
@@ -341,6 +341,9 @@ pub enum IrOp {
     Mvn { rd: RegIndex, rn: RegIndex, wide: bool },
     /// FMOV Xd, Dn: move 64-bit FP register bits to a GPR.
     FmovToGpr { rd: RegIndex, vn: u8, wide: bool },
+    FmovFromGpr { vd: u8, rn: RegIndex, wide: bool },
+    NeonCnt { vd: u8, vn: u8, elem_bytes: u32 },
+    NeonAddvB { vd: u8, vn: u8, elem_bytes: u32 },
     /// Vector pair load/store. `mode`: 0 = signed offset, 1 = pre-index,
     /// 2 = post-index (base writeback happens around the 2 x 16-byte access).
     NeonLoadPair { vt: u8, vt2: u8, base: RegIndex, disp: i64, mode: u8, elem_bytes: u32 },
