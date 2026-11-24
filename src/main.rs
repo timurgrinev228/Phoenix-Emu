@@ -890,7 +890,7 @@ fn main() {
     if Path::new("/usr/aarch64-linux-gnu/lib").is_dir() {
         let extra = "/usr/aarch64-linux-gnu/lib";
         let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-        let merged = if current.is_empty() {
+        let merged = if current.is_empty() || current.split(':').any(|p| p == extra) {
             extra.to_string()
         } else {
             format!("{extra}:{current}")
