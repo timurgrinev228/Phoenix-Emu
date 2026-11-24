@@ -795,7 +795,7 @@ mod tests {
         assert_eq!(map_syscall(GUEST_EPOLL_PWAIT), Some(SyscallAction::Translate { name: "epoll_wait/pwait" }));
         // x86-64 numbers collide with aarch64 mincore/madvise/statx.
         assert_eq!(map_syscall(GUEST_EPOLL_WAIT_ALT), None);
-        assert_eq!(map_syscall(GUEST_EPOLL_CTL_ALT), None);
+        assert_eq!(map_syscall(GUEST_EPOLL_CTL_ALT), Some(SyscallAction::Translate { name: "madvise" }));
         assert_eq!(map_syscall(GUEST_EPOLL_CREATE1_ALT), None);
     }
 
