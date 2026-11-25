@@ -28,6 +28,9 @@ use crate::memory;
 use crate::raw;
 use crate::state::{self, HostCallbacks, PcMapEntry};
 use ir::CpuState;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static PENDING_SI_ADDR: AtomicU64 = AtomicU64::new(0);
 use core::mem::size_of;
 
 pub const SIGSEGV: i32 = 11;
@@ -112,7 +115,7 @@ pub fn translate_host_sigaction(k: &KernelSigAction) -> GuestSigAction {
 unsafe fn synthesize_frame(
     ctx: &CpuState,
     signo: i32,
-    host_info: &KernelSigInfo,
+    si_addr: u64,
     guest_pc: u64,
 ) -> Result<(u64, u64, u64), i32> {
     let new_sp = ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf;
@@ -121,9 +124,9 @@ unsafe fn synthesize_frame(
 
     let mut si = GuestSigInfo::default();
     si.si_signo = signo;
-    si.si_errno = host_info.si_errno;
-    si.si_code = host_info.si_code;
-    si.si_addr = host_info.si_addr;
+    si.si_errno = 0;
+    si.si_code = 0;
+    si.si_addr = si_addr;
 
     let mut uc = core::mem::zeroed::<GuestUContext>();
     uc.uc_flags = 0;
@@ -131,7 +134,7 @@ unsafe fn synthesize_frame(
     uc.uc_stack = [0; 3];
     uc.uc_sigmask = [0; 16];
     let mut mc = core::mem::zeroed::<GuestMContext>();
-    mc.fault_address = host_info.si_addr;
+    mc.fault_address = si_addr;
     mc.regs = ctx.x;
     mc.sp = ctx.sp;
     mc.pc = guest_pc;
@@ -201,33 +204,45 @@ pub extern "C" fn fault_handler(
         state::log_u64(if ctx.is_null() { 0 } else { unsafe { (*ctx).sp } });
         state::log_str("\n");
     }
-    let raised = state::take_guest_raised_signal();    if lookup != 0 && raised != signo {
-        // Only a fault whose host RIP is inside JIT code, or a signal raised
-        // by a guest syscall, can be delivered to a guest handler. Everything
-        // else is a host bug and must crash honestly.
+    let raised = state::take_guest_raised_signal();
+    if lookup != 0 && raised == signo {
+        // The signal was raised by a guest syscall while the host RIP was in
+        // our helper, not in JIT code. Defer delivery until the dispatch loop
+        // is back in host control and can compile the guest handler block.
+        let ctx = state::current_context();
+        if !ctx.is_null() {
+            unsafe { (*ctx).pending_signal = signo as u32; }
+            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            return;
+        }
+    }
+    let ctx = state::current_context();
+    let (handler, flags) = state::guest_handler(signo as usize);
+    // 0 = SIG_DFL, 1 = SIG_IGN. Both mean "no guest handler installed".
+    if lookup != 0 {
+        // Host RIP outside JIT: defer to the dispatch loop if the guest has a
+        // handler, otherwise this is a genuine host fault and must crash.
+        if !ctx.is_null() && handler != 0 && handler != 1 {
+            unsafe { (*ctx).pending_signal = signo as u32; }
+            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            return;
+        }
         state::log_str("phoenix-emu-sys: host fault outside JIT code\n");
         restore_default_and_reraise(signo);
         return;
     }
-
-    let ctx = state::current_context();
-    if ctx.is_null() {
+    if ctx.is_null() || handler == 0 || handler == 1 {
         restore_default_and_reraise(signo);
         return;
     }
-    let (handler, flags) = state::guest_handler(signo as usize);
-    // 0 = SIG_DFL, 1 = SIG_IGN. Both mean "no guest handler installed".
-    if handler == 0 || handler == 1 {
-        restore_default_and_reraise(signo);
-        return;
-    }
+    let _ = raised;
 
     let guest_pc = if mapped.guest_pc != 0 {
         mapped.guest_pc
     } else {
         unsafe { (*ctx).pc }
     };
-    let frame = unsafe { synthesize_frame(&*ctx, signo, host_info, guest_pc) };
+    let frame = unsafe { synthesize_frame(&*ctx, signo, host_info.si_addr, guest_pc) };
     let (si_addr, uc_addr, new_sp) = match frame {
         Ok(v) => v,
         Err(_) => {
@@ -261,6 +276,31 @@ pub extern "C" fn fault_handler(
         // instruction.
         host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
     }
+}
+
+/// Deliver a signal deferred from a guest syscall to its guest handler.
+/// Called from the dispatch loop, where the handler PC can be compiled.
+pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
+    let si_addr = PENDING_SI_ADDR.swap(0, Ordering::AcqRel);
+    let (handler, flags) = state::guest_handler(signo as usize);
+    if ctx.is_null() || handler == 0 || handler == 1 {
+        return false;
+    }
+    let pc = (*ctx).pc;
+    let Ok((siginfo_addr, uc_addr, new_sp)) = synthesize_frame(&*ctx, signo, si_addr, pc) else {
+        return false;
+    };
+    let c = &mut *ctx;
+    c.x[0] = signo as u64;
+    c.x[1] = if flags & SA_SIGINFO as u64 != 0 { siginfo_addr } else { si_addr };
+    c.x[2] = uc_addr;
+    c.sp = new_sp;
+    c.pc = handler;
+    let restorer = state::guest_restorer();
+    if restorer != 0 {
+        c.x[30] = restorer;
+    }
+    true
 }
 
 /// The kernel returns here via `rt_sigreturn` after the host handler exits.

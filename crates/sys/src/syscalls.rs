@@ -178,6 +178,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
         g::UNAME => Translate { name: "uname" },
         g::READLINKAT => Translate { name: "readlinkat" },
+        g::EVENTFD2 => Forward { host_nr: raw::SYS_EVENTFD2, name: "eventfd2" },
         // AArch64 79 is newfstatat; forwarding it to host 79 (getcwd) made
         // ld.so think the main executable did not exist.
         79 => Translate { name: "newfstatat" },

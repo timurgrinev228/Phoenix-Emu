@@ -582,6 +582,11 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let state = unsafe { &mut *state_ptr };
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
+        if state.pending_signal != 0 {
+            let signo = state.pending_signal as i32;
+            state.pending_signal = 0;
+            unsafe { sys::signal::deliver_pending_signal(state, signo) };
+        }
         let end = unsafe { PHOENIX_STACK_END };
         if end != 0 {
             for (i, v) in state.x.iter().enumerate() {
