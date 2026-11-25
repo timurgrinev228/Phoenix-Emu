@@ -282,3 +282,76 @@ impl JitContext {
         self.sras_sp = 0;
     }
 }
+
+#[no_mangle]
+pub extern "C" fn phoenix_trunc_f64(x: f64) -> f64 { x.trunc() }
+
+#[no_mangle]
+pub extern "C" fn phoenix_umaxv(v: *const u8, elem: u64) -> u64 {
+    unsafe {
+        let p = core::slice::from_raw_parts(v, 16);
+        match elem {
+            1 => p.iter().copied().max().unwrap_or(0) as u64,
+            2 => p.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).max().unwrap_or(0) as u64,
+            4 => p.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).max().unwrap_or(0) as u64,
+            _ => 0,
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_umlal(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, flags: u64) {
+    let high = flags & 1 != 0;
+    let sub = flags & 2 != 0;
+    unsafe {
+        let off = if high { 8usize } else { 0 };
+        let pa = core::slice::from_raw_parts(a.add(off), 8);
+        let pb = core::slice::from_raw_parts(b.add(off), 8);
+        match elem {
+            2 => for i in 0..4 {
+                let x = u16::from_le_bytes([pa[i*2], pa[i*2+1]]) as u32;
+                let y = u16::from_le_bytes([pb[i*2], pb[i*2+1]]) as u32;
+                let p = dst.add(i*4) as *mut u32;
+                let v = core::ptr::read_unaligned(p);
+                core::ptr::write_unaligned(p, if sub { v.wrapping_sub(x*y) } else { v.wrapping_add(x*y) });
+            },
+            4 => for i in 0..2 {
+                let x = u32::from_le_bytes([pa[i*4],pa[i*4+1],pa[i*4+2],pa[i*4+3]]) as u64;
+                let y = u32::from_le_bytes([pb[i*4],pb[i*4+1],pb[i*4+2],pb[i*4+3]]) as u64;
+                let p = dst.add(i*8) as *mut u64;
+                let v = core::ptr::read_unaligned(p);
+                core::ptr::write_unaligned(p, if sub { v.wrapping_sub(x*y) } else { v.wrapping_add(x*y) });
+            },
+            _ => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_vshr(dst: *mut u8, src: *const u8, elem: u64, amount: u64) {
+    unsafe {
+        let b = core::slice::from_raw_parts(src, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        match elem {
+            1 => for i in 0..16 { out[i] = b[i] >> amount.min(7) },
+            2 => for i in 0..8 { let v=u16::from_le_bytes([b[i*2],b[i*2+1]]) >> amount.min(15); out[i*2..i*2+2].copy_from_slice(&v.to_le_bytes()); },
+            4 => for i in 0..4 { let v=u32::from_le_bytes([b[i*4],b[i*4+1],b[i*4+2],b[i*4+3]]) >> amount.min(31); out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes()); },
+            8 => for i in 0..2 { let mut a=[0u8;8]; a.copy_from_slice(&b[i*8..i*8+8]); let v=u64::from_le_bytes(a) >> amount.min(63); out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); },
+            _ => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_xtn(dst: *mut u8, src: *const u8, elem: u64, high: bool) {
+    unsafe {
+        let b = core::slice::from_raw_parts(src.add(if high {8} else {0}), 8);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let n = 16 / (elem as usize * 2);
+        for i in 0..n {
+            out[i * elem as usize] = b[i * elem as usize * 2];
+        }
+        let upper = 8 * (1 - high as usize);
+        for i in upper..16 { out[i] = 0; }
+    }
+}

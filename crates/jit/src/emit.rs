@@ -2088,6 +2088,342 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonXtn { vd, vn, elem_bytes, high } => {
+                extern "C" { fn phoenix_xtn(dst: *mut u8, src: *const u8, elem: u64, high: bool); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, *elem_bytes as i64)?;
+                a.mov(rcx, *high as i64)?;
+                a.mov(rax, phoenix_xtn as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonVshrImm { vd, vn, elem_bytes, amount } => {
+                extern "C" { fn phoenix_vshr(dst: *mut u8, src: *const u8, elem: u64, amount: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, *elem_bytes as i64)?;
+                a.mov(rcx, *amount as i64)?;
+                a.mov(rax, phoenix_vshr as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonUmlal { vd, vn, vm, elem_bytes, high, sub, acc } => {
+                extern "C" { fn phoenix_umlal(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, flags: u64); }
+                if !*acc {
+                    a.mov(rax, 0i64)?;
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rax)?;
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32), rax)?;
+                }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                a.mov(rcx, *elem_bytes as i64)?;
+                a.mov(r8, ((*high as u64) | ((*sub as u64) << 1)) as i64)?;
+                a.mov(rax, phoenix_umlal as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonMovLane { vd, vn, dst, src, elem_bytes } => {
+                let from = (CTX_VREGS + (*vn as usize & 31) * 16 + *src as usize * *elem_bytes as usize) as i32;
+                let to = (CTX_VREGS + (*vd as usize & 31) * 16 + *dst as usize * *elem_bytes as usize) as i32;
+                match *elem_bytes {
+                    8 => { a.mov(rax, qword_ptr(r14 + from))?; a.mov(qword_ptr(r14 + to), rax)?; }
+                    4 => { a.mov(eax, dword_ptr(r14 + from))?; a.mov(dword_ptr(r14 + to), eax)?; }
+                    2 => { a.mov(ax, word_ptr(r14 + from))?; a.mov(word_ptr(r14 + to), ax)?; }
+                    1 => { a.mov(al, byte_ptr(r14 + from))?; a.mov(byte_ptr(r14 + to), al)?; }
+                    _ => return Err(JitError::Unsupported("MovLane elem_bytes")),
+                }
+            }
+            IrOp::NeonCmtst { vd, vn, vm, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                a.pand(xmm0, xmm1)?;
+                a.pxor(xmm1, xmm1)?;
+                match *elem_bytes {
+                    1 => a.pcmpeqb(xmm0, xmm1)?,
+                    2 => a.pcmpeqw(xmm0, xmm1)?,
+                    4 => a.pcmpeqd(xmm0, xmm1)?,
+                    8 => a.pcmpeqq(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("Cmtst elem_bytes")),
+                }
+                a.pcmpeqb(xmm1, xmm1)?;
+                a.pxor(xmm0, xmm1)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonUmaxv { vd, vn, elem_bytes } => {
+                extern "C" { fn phoenix_umaxv(v: *const u8, elem: u64) -> u64; }
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rsi, *elem_bytes as i64)?;
+                a.mov(rax, phoenix_umaxv as usize as i64)?;
+                a.call(rax)?;
+                a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rax)?;
+            }
+            IrOp::Fabd { vd, vn, vm, size } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.subsd(xmm0, xmm1)?;
+                    a.mov(rax, 0x7fff_ffff_ffff_ffffu64)?;
+                    a.movq(xmm1, rax)?;
+                    a.pand(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.subss(xmm0, xmm1)?;
+                    a.mov(rax, 0x7fff_ffffu64)?;
+                    a.movd(xmm1, eax)?;
+                    a.pand(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Frintz { vd, vn, size } => {
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                a.movq(xmm0, qword_ptr(r14 + src))?;
+                if self.features.has(CpuFeatures::SSE41) {
+                    a.roundsd(xmm0, xmm0, 3i32)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    extern "C" { fn phoenix_trunc_f64(x: f64) -> f64; }
+                    a.mov(rax, phoenix_trunc_f64 as usize as i64)?;
+                    a.call(rax)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                }
+                let _ = size;
+            }
+            IrOp::Fdiv { vd, vn, vm, size } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.divsd(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.divss(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Fcmp { vn, vm, size } => {
+                self.discard_flags(&mut a)?;
+                if *size == 8 {
+                    a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                    a.ucomisd(xmm0, xmm1)?;
+                } else {
+                    a.movd(xmm0, dword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.movd(xmm1, dword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                    a.ucomiss(xmm0, xmm1)?;
+                }
+                // x86: PF=unordered, ZF=equal, CF=less/unordered.
+                a.mov(ecx, 0u32)?;
+                a.setp(cl)?;
+                a.lahf()?;
+                a.mov(edx, eax)?;
+                a.shr(edx, 8)?;
+                a.mov(eax, edx)?;
+                a.and(eax, 0x40u32)?;
+                a.shr(eax, 6)?;              // eax = ZF
+                a.mov(r8d, eax)?;
+                a.or(r8d, ecx)?;             // C = ZF | PF
+                a.shl(r8d, 1)?;
+                a.or(r8d, ecx)?;             // V = PF
+                a.mov(r9d, ecx)?;
+                a.not(r9d)?;                 // ~PF
+                a.mov(ecx, edx)?;
+                a.and(ecx, 1u32)?;           // CF
+                a.and(ecx, r9d)?;
+                a.mov(r10d, eax)?;
+                a.not(r10d)?;
+                a.and(ecx, r10d)?;           // N = CF & !PF & !ZF
+                a.shl(ecx, 3)?;
+                a.or(ecx, r8d)?;
+                a.mov(gs(OFF_NZCV), ecx)?;
+                self.flags_from_nzcv(&mut a, false)?;
+            }
+            IrOp::Fcsel { vd, vn, vm, cond, size } => {
+                let saved = self.begin_clobber(&mut a)?;
+                if saved { self.restore_flags(&mut a)?; }
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
+                let x = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let y = (CTX_VREGS + (*vm as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(rax, qword_ptr(r14 + x))?;
+                a.mov(rdx, qword_ptr(r14 + y))?;
+                a.test(ecx, ecx)?;
+                a.cmove(rax, rdx)?;
+                if *size == 8 {
+                    a.mov(qword_ptr(r14 + off), rax)?;
+                } else {
+                    a.mov(dword_ptr(r14 + off), eax)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+                self.end_clobber(&mut a, saved)?;
+            }
+            IrOp::Fneg { vd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.mov(rax, 0x8000_0000_0000_0000u64)?;
+                    a.movq(xmm1, rax)?;
+                    a.movq(xmm0, qword_ptr(r14 + src))?;
+                    a.pxor(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.mov(rax, 0x8000_0000u64)?;
+                    a.movd(xmm1, eax)?;
+                    a.movd(xmm0, dword_ptr(r14 + src))?;
+                    a.pxor(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                }
+            }
+            IrOp::Fsub { vd, vn, vm, size } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.subsd(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.subss(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Fadd { vd, vn, vm, size } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.addsd(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.addss(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Fmul { vd, vn, vm, size } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.mulsd(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.mulss(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Fmadd { vd, vn, vm, va, size, sub, neg } => {
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                a.movq(xmm2, qword_ptr(r14 + (CTX_VREGS + (*va as usize & 31) * 16) as i32))?;
+                if *size == 8 {
+                    if *sub {
+                        a.mulsd(xmm0, xmm1)?;
+                        a.subsd(xmm2, xmm0)?;
+                        a.movq(xmm0, xmm2)?;
+                    } else if self.features.has(CpuFeatures::FMA) {
+                        a.vfmadd132sd(xmm0, xmm2, xmm1)?;
+                    } else {
+                        a.mulsd(xmm0, xmm1)?;
+                        a.addsd(xmm0, xmm2)?;
+                    }
+                    if *neg {
+                        a.mov(rax, 0x8000_0000_0000_0000u64)?;
+                        a.movq(xmm1, rax)?;
+                        a.pxor(xmm0, xmm1)?;
+                    }
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    if *sub {
+                        a.mulss(xmm0, xmm1)?;
+                        a.subss(xmm2, xmm0)?;
+                        a.movaps(xmm0, xmm2)?;
+                    } else if self.features.has(CpuFeatures::FMA) {
+                        a.vfmadd132ss(xmm0, xmm2, xmm1)?;
+                    } else {
+                        a.mulss(xmm0, xmm1)?;
+                        a.addss(xmm0, xmm2)?;
+                    }
+                    if *neg {
+                        a.mov(rax, 0x8000_0000u64)?;
+                        a.movd(xmm1, eax)?;
+                        a.pxor(xmm0, xmm1)?;
+                    }
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Scvtf { vd, rn, wide, dbl } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                if !*wide { a.movsxd(rax, eax)?; }
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *dbl {
+                    a.cvtsi2sd(xmm0, rax)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.cvtsi2ss(xmm0, rax)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::NeonMov { vd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let dst = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.mov(rax, qword_ptr(r14 + src))?;
+                    a.mov(qword_ptr(r14 + dst), rax)?;
+                } else {
+                    a.mov(eax, dword_ptr(r14 + src))?;
+                    a.mov(dword_ptr(r14 + dst), eax)?;
+                    a.mov(qword_ptr(r14 + dst + 8), 0i32)?;
+                }
+            }
+            IrOp::Ucvtf { vd, rn, wide, dbl } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *dbl {
+                    if *wide {
+                        // Unsigned 64-bit: split into two positive halves and
+                        // recombine. cvtsi2sd would treat bit 63 as a sign.
+                        a.mov(rdx, rax)?;
+                        a.shr(rax, 32)?;
+                        a.and(edx, 0xffff_ffffu32)?;
+                        a.cvtsi2sd(xmm1, rax)?;
+                        a.cvtsi2sd(xmm0, rdx)?;
+                        a.mov(rax, 0x41f0_0000_0000_0000u64)?; // 2^32 as double
+                        a.movq(xmm2, rax)?;
+                        a.mulsd(xmm1, xmm2)?;
+                        a.addsd(xmm0, xmm1)?;
+                    } else {
+                        a.mov(eax, eax)?;
+                        a.cvtsi2sd(xmm0, rax)?;
+                    }
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.mov(eax, eax)?;
+                    a.cvtsi2ss(xmm0, rax)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::NeonUxtl { vd, vn, elem_bytes, high } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                match *elem_bytes {
+                    1 => { if *high { a.punpckhbw(xmm0, xmm0)?; } else { a.punpcklbw(xmm0, xmm0)?; } }
+                    2 => { if *high { a.punpckhwd(xmm0, xmm0)?; } else { a.punpcklwd(xmm0, xmm0)?; } }
+                    4 => { if *high { a.punpckhdq(xmm0, xmm0)?; } else { a.punpckldq(xmm0, xmm0)?; } }
+                    _ => return Err(JitError::Unsupported("NeonUxtl elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonCmeq { vd, vn, vm, lanes } => {
                 a.movdqu(xmm0, slot(*vn))?;
                 a.movdqu(xmm1, slot(*vm))?;
@@ -2242,6 +2578,29 @@ impl Emitter {
                 a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rdx)?;
             }
             IrOp::NeonAddpB { vd, vn, vm, lanes } => {
+                if *lanes == 2 {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.pshufd(xmm2, xmm0, 0x01u32)?;
+                    a.paddd(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.pshufd(xmm3, xmm1, 0x01u32)?;
+                    a.paddd(xmm1, xmm3)?;
+                    a.shufps(xmm0, xmm1, 0b10_00_10_00)?;
+                    a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32), 0i32)?;
+                    return Ok(());
+                }
+                if *lanes == 4 {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.pshufd(xmm2, xmm0, 0b1011_0001)?;
+                    a.paddd(xmm0, xmm2)?;
+                    a.movdqu(xmm1, slot(*vm))?;
+                    a.pshufd(xmm3, xmm1, 0b1011_0001)?;
+                    a.paddd(xmm1, xmm3)?;
+                    a.shufps(xmm0, xmm1, 0b10_00_10_00)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                    return Ok(());
+                }
                 if *lanes != 16 {
                     return Err(JitError::Unsupported("NeonAddpB lanes"));
                 }
@@ -2650,7 +3009,7 @@ impl Emitter {
                 a.pxor(xmm0, xmm0)?;
                 a.movdqu(slot(*vd), xmm0)?;
             }
-            IrOp::NeonLd1Multi { vt, count, base, elem_bytes } => {
+            IrOp::NeonLd1Multi { vt, count, base, elem_bytes, post } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
                 for i in 0..(*count as usize) {
@@ -2661,6 +3020,10 @@ impl Emitter {
                         _ => return Err(JitError::Unsupported("NeonLd1Multi elem_bytes")),
                     }
                     a.movdqu(dst, xmm0)?;
+                }
+                if *post {
+                    a.lea(rcx, qword_ptr(rdx + (*count as i32) * (*elem_bytes as i32)))?;
+                    self.store_reg(&mut a, *base, rcx)?;
                 }
             }
             IrOp::NeonLoad { vt, base, disp, size, mode } => {

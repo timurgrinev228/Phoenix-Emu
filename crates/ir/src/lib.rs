@@ -335,6 +335,47 @@ pub enum IrOp {
     NeonAddhn { vd: u8, vn: u8, vm: u8, immh: u8, sub: bool },
     /// Vector compare-equal: Vd = (Vn == Vm) ? 0xff.. : 0.
     NeonCmeq { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// USXT/UXTL: widen integer lanes, zero-extending `elem_bytes` to double width.
+    /// `high` selects the UXTLL2 form (source upper half).
+    NeonUxtl { vd: u8, vn: u8, elem_bytes: u8, high: bool },
+    /// UCVTF: convert an unsigned GPR to a scalar FP register.
+    Ucvtf { vd: u8, rn: RegIndex, wide: bool, dbl: bool },
+    /// FMOV between scalar FP/vector registers (64- or 32-bit).
+    NeonMov { vd: u8, vn: u8, size: u8 },
+    /// SCVTF: signed GPR to scalar FP.
+    Scvtf { vd: u8, rn: RegIndex, wide: bool, dbl: bool },
+    /// Scalar FMADD/FMSUB: Vd = Va +/- Vn * Vm.
+    Fmadd { vd: u8, vn: u8, vm: u8, va: u8, size: u8, sub: bool, neg: bool },
+    /// FMUL: scalar FP multiply (size 4 or 8).
+    Fmul { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// FADD: scalar FP addition (size 4 or 8).
+    Fadd { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// FSUB: scalar FP subtraction (size 4 or 8).
+    Fsub { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// FNEG: scalar FP negate (size 4 or 8).
+    Fneg { vd: u8, vn: u8, size: u8 },
+    /// FCSEL: conditional select between scalar FP/vector registers.
+    Fcsel { vd: u8, vn: u8, vm: u8, cond: Cond, size: u8 },
+    /// FCMP: compare two scalar FP values and write PSTATE.NZCV.
+    Fcmp { vn: u8, vm: u8, size: u8 },
+    /// FDIV: scalar FP division (size 4 or 8).
+    Fdiv { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// FRINTZ: round scalar FP toward zero.
+    Frintz { vd: u8, vn: u8, size: u8 },
+    /// FABD: absolute difference of two scalar FP values.
+    Fabd { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// UMAXV: horizontal unsigned max across a vector, written as a scalar.
+    NeonUmaxv { vd: u8, vn: u8, elem_bytes: u8 },
+    /// CMTST: vector compare (Vn & Vm) != 0.
+    NeonCmtst { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    /// Vector lane move: Vd[dst] = Vn[src].
+    NeonMovLane { vd: u8, vn: u8, dst: u8, src: u8, elem_bytes: u8 },
+    /// UMLAL/UMLAL2/UMLSL/UMLSL2: widening multiply-add into 32/64-bit lanes.
+    NeonUmlal { vd: u8, vn: u8, vm: u8, elem_bytes: u8, high: bool, sub: bool, acc: bool },
+    /// USHR: vector unsigned shift-right immediate.
+    NeonVshrImm { vd: u8, vn: u8, elem_bytes: u8, amount: u32 },
+    /// XTN / XTN2: narrow vector elements to half width.
+    NeonXtn { vd: u8, vn: u8, elem_bytes: u8, high: bool },
     /// Vector integer compare. kind: 2=GT, 3=GE, 4=LT, 5=LE.
     /// `signed` selects CMGT/CMGE vs CMHI/CMHS.
     NeonCmp { vd: u8, vn: u8, vm: u8, lanes: u8, kind: u8, signed: bool },
@@ -393,7 +434,7 @@ pub enum IrOp {
     NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// LD1 {Vt.<T>, ...}, [Xn]: load `count` consecutive vectors.
-    NeonLd1Multi { vt: u8, count: u8, base: RegIndex, elem_bytes: u32 },
+    NeonLd1Multi { vt: u8, count: u8, base: RegIndex, elem_bytes: u32, post: bool },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// Vector load/store with a register offset: [base + (index << lsl)].
     NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool, size: u32 },
@@ -473,6 +514,10 @@ pub mod syscalls {
     pub const CLOSE_RANGE: u64 = 436;
     /// AArch64 `__NR_sched_getaffinity` (asm-generic; x86_64 uses 204).
     pub const SCHED_GETAFFINITY: u64 = 123;
+    /// AArch64 `getrusage` / `msync` / `process_vm_readv`.
+    pub const GETRUSAGE: u64 = 165;
+    pub const MSYNC: u64 = 227;
+    pub const PROCESS_VM_READV: u64 = 270;
     pub const FUTEX: u64 = 98;
     pub const CLONE: u64 = 220;
     pub const CLONE3: u64 = 435;
