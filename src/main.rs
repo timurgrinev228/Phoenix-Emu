@@ -585,6 +585,10 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         if state.pending_signal != 0 {
             let signo = state.pending_signal as i32;
             state.pending_signal = 0;
+            // The handler returns through X30 (the synthetic restorer). Stale
+            // software-RAS entries from the interrupted call chain would send
+            // its `ret` back to the abort site instead.
+            jit.clear_ras();
             unsafe { sys::signal::deliver_pending_signal(state, signo) };
         }
         let end = unsafe { PHOENIX_STACK_END };
