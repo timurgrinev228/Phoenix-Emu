@@ -409,6 +409,10 @@ pub enum IrOp {
     NeonFmulElem { vd: u8, vn: u8, vm: u8, lane: u8, elem_bytes: u8 },
     /// SCVTF from a scalar FP/vector register (source is in Vn, not a GPR).
     FpScvtf { vd: u8, vn: u8, size: u8 },
+    /// UCVTF Dd,Dn: unsigned scalar integer in a vector register to double.
+    FpUcvtf { vd: u8, vn: u8, size: u8 },
+    /// MVN Vd.8B,Vn.8B: bitwise complement of the low 64 bits.
+    NeonMvn8 { vd: u8, vn: u8 },
     /// MVN Vd.<T>, Vn.<T>: bitwise NOT of vector lanes.
     NeonNot { vd: u8, vn: u8, elem_bytes: u8 },
     /// FNEG Vd.<T>, Vn.<T>: negate each floating-point lane.

@@ -1254,6 +1254,20 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- UCVTF Dd,Dn (vector-register source) -----------------------------
+    if (word & 0xFFE0_FC00) == 0x7E60_D800 || (word & 0xFFE0_FC00) == 0x7E20_D800 {
+        return Some(IrOp::FpUcvtf {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFE0_FC00) == 0x7E60_D800 { 8 } else { 4 },
+        });
+    }
+
+    // ---- MVN Vd.8B,Vn.8B ---------------------------------------------------
+    if (word & 0xFFE0_FC00) == 0x2E20_5800 {
+        return Some(IrOp::NeonMvn8 { vd: (word & 0x1F) as u8, vn: field(word, 5, 0x1F) as u8 });
+    }
+
     // ---- UCVTF: unsigned GPR to scalar FP ---------------------------------
     {
         let bits = word & 0xFFE0_FC00;
@@ -2348,6 +2362,8 @@ mod tests {
         assert!(matches!(d(0x2f20a400), IrOp::NeonUxtl { vd: 0, vn: 0, elem_bytes: 4, high: false }));
         assert!(matches!(d(0x6f08a400), IrOp::NeonUxtl { vd: 0, vn: 0, elem_bytes: 1, high: true }));
         assert!(matches!(d(0x9e790133), IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 }));
+        assert!(matches!(d(0x7e61d800), IrOp::FpUcvtf { vd: 0, vn: 0, size: 8 }));
+        assert!(matches!(d(0x2e205800), IrOp::NeonMvn8 { vd: 0, vn: 0 }));
         assert!(matches!(d(0x9e630108), IrOp::Ucvtf { vd: 8, rn: 8, wide: true, dbl: true }));
         assert!(matches!(d(0x1e60400f), IrOp::NeonMov { vd: 15, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e62003b), IrOp::Scvtf { vd: 27, rn: 1, wide: false, dbl: true }));

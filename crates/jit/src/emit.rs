@@ -2314,6 +2314,25 @@ impl Emitter {
                 if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
                 else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
             }
+            IrOp::FpUcvtf { vd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                extern "C" { fn phoenix_ucvtf(x: u64, single: u64) -> f64; }
+                a.mov(rdi, qword_ptr(r14 + src))?;
+                a.mov(rsi, if *size == 4 { 1i64 } else { 0 })?;
+                a.mov(rax, phoenix_ucvtf as usize as i64)?;
+                a.call(rax)?;
+                if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
+                else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
+            }
+            IrOp::NeonMvn8 { vd, vn } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.pcmpeqb(xmm1, xmm1)?;
+                a.pxor(xmm0, xmm1)?;
+                a.pxor(xmm1, xmm1)?;
+                a.punpcklqdq(xmm0, xmm1)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::FpScvtf { vd, vn, size } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
