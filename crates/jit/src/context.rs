@@ -185,6 +185,15 @@ extern "C" fn dispatch(ctx: *mut JitContext, target: u64) -> usize {
                 found = reg.by_pc.get(&untagged);
             }
         }
+        if found.is_none() {
+            // Bun/V8 use 32-bit compressed code pointers with a non-zero
+            // high half (e.g. 0xac30_0000_01ad4b40). The low word is the real
+            // guest PC; accept it as a final fallback.
+            let compressed = target & 0xffff_ffff;
+            if compressed != target {
+                found = reg.by_pc.get(&compressed);
+            }
+        }
         let Some(h) = found else {
             return 0;
         };
