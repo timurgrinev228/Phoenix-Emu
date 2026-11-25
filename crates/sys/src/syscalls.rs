@@ -145,6 +145,8 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::FCNTL => Translate { name: "fcntl" },
         g::CLOSE_RANGE => Forward { host_nr: raw::SYS_CLOSE_RANGE, name: "close_range" },
         g::SCHED_GETAFFINITY => Forward { host_nr: raw::SYS_SCHED_GETAFFINITY, name: "sched_getaffinity" },
+        g::EVENTFD2 => Forward { host_nr: raw::SYS_EVENTFD2, name: "eventfd2" },
+        g::LSEEK => Forward { host_nr: raw::SYS_LSEEK, name: "lseek" },
         g::GETRUSAGE => Forward { host_nr: raw::SYS_GETRUSAGE, name: "getrusage" },
         g::MSYNC => Forward { host_nr: raw::SYS_MSYNC, name: "msync" },
         g::PROCESS_VM_READV => Forward { host_nr: raw::SYS_PROCESS_VM_READV, name: "process_vm_readv" },
@@ -902,7 +904,7 @@ mod tests {
             (g::WRITE, Some(SyscallAction::Forward { host_nr: 1, name: "write" })),
             (g::OPENAT, Some(SyscallAction::Translate { name: "openat" })),
             (g::CLOSE, Some(SyscallAction::Translate { name: "close" })),
-            (g::FSTAT, None), // 62 is lseek on AArch64, not fstat
+            (g::FSTAT, Some(SyscallAction::Forward { host_nr: 8, name: "lseek" })), // 62 is lseek
             (GUEST_FSTAT_AARCH64, Some(SyscallAction::Translate { name: "fstat" })),
             (g::MMAP, Some(SyscallAction::Forward { host_nr: 9, name: "mmap" })),
             (g::CLONE3, Some(SyscallAction::Translate { name: "clone3" })),

@@ -355,3 +355,83 @@ pub extern "C" fn phoenix_xtn(dst: *mut u8, src: *const u8, elem: u64, high: boo
         for i in upper..16 { out[i] = 0; }
     }
 }
+
+#[no_mangle]
+pub extern "C" fn phoenix_ld1r(dst: *mut u8, src: *const u8, elem: u64) {
+    unsafe {
+        let b=core::slice::from_raw_parts(src, elem as usize);
+        let out=core::slice::from_raw_parts_mut(dst,16);
+        for i in 0..(16/elem as usize) { out[i*b.len()..(i+1)*b.len()].copy_from_slice(b); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_fmul_elem(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, lane: u64) {
+    unsafe {
+        let av=core::slice::from_raw_parts(a,16);
+        let bv=core::slice::from_raw_parts(b,16);
+        let out=core::slice::from_raw_parts_mut(dst,16);
+        let n=16/elem as usize;
+        let se=(lane as usize % n)*elem as usize;
+        match elem {
+            4 => { let s=f32::from_le_bytes(bv[se..se+4].try_into().unwrap()); for i in 0..n { let v=f32::from_le_bytes(av[i*4..i*4+4].try_into().unwrap())*s; out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes()); } },
+            8 => { let s=f64::from_le_bytes(bv[se..se+8].try_into().unwrap()); for i in 0..n { let v=f64::from_le_bytes(av[i*8..i*8+8].try_into().unwrap())*s; out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); } },
+            _ => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_frint(x: f64, mode: u64) -> f64 {
+    match mode { 0 => x.floor(), 1 => x.ceil(), 2 => x.trunc(), _ => x.round() }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: u64) {
+    unsafe {
+        let av=core::slice::from_raw_parts(a,16); let bv=core::slice::from_raw_parts(b,16);
+        let out=core::slice::from_raw_parts_mut(dst,16);
+        match elem {
+            8 => for i in 0..2 { let x=f64::from_le_bytes(av[i*8..i*8+8].try_into().unwrap()); let y=f64::from_le_bytes(bv[i*8..i*8+8].try_into().unwrap()); out[i*8..i*8+8].copy_from_slice(&(x/y).to_le_bytes()); },
+            4 => for i in 0..4 { let x=f32::from_le_bytes(av[i*4..i*4+4].try_into().unwrap()); let y=f32::from_le_bytes(bv[i*4..i*4+4].try_into().unwrap()); out[i*4..i*4+4].copy_from_slice(&(x/y).to_le_bytes()); },
+            _ => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_vfrint(dst: *mut u8, src: *const u8, elem: u64) {
+    unsafe {
+        let b=core::slice::from_raw_parts(src,16); let out=core::slice::from_raw_parts_mut(dst,16);
+        match elem {
+            8 => for i in 0..2 { let v=f64::from_le_bytes(b[i*8..i*8+8].try_into().unwrap()).floor(); out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); },
+            4 => for i in 0..4 { let v=f32::from_le_bytes(b[i*4..i*4+4].try_into().unwrap()).floor(); out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes()); },
+            _ => {}
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_movi16(dst: *mut u8, v: u64, q: u64) {
+    unsafe {
+        let out=core::slice::from_raw_parts_mut(dst,16);
+        let b=(v as u16).to_le_bytes();
+        let n=if q!=0 {8} else {4};
+        for i in 0..n { out[i*2..i*2+2].copy_from_slice(&b); }
+        for i in n..8 { out[i*2..i*2+2].copy_from_slice(&[0,0]); }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_vshl(dst: *mut u8, src: *const u8, elem: u64, amount: u64) {
+    unsafe {
+        let b=core::slice::from_raw_parts(src,16); let out=core::slice::from_raw_parts_mut(dst,16);
+        match elem {
+            1 => for i in 0..16 { out[i]=b[i].wrapping_shl(amount.min(7) as u32); },
+            2 => for i in 0..8 { let v=u16::from_le_bytes([b[i*2],b[i*2+1]]).wrapping_shl(amount.min(15) as u32); out[i*2..i*2+2].copy_from_slice(&v.to_le_bytes()); },
+            4 => for i in 0..4 { let v=u32::from_le_bytes(b[i*4..i*4+4].try_into().unwrap()).wrapping_shl(amount.min(31) as u32); out[i*4..i*4+4].copy_from_slice(&v.to_le_bytes()); },
+            8 => for i in 0..2 { let v=u64::from_le_bytes(b[i*8..i*8+8].try_into().unwrap()).wrapping_shl(amount.min(63) as u32); out[i*8..i*8+8].copy_from_slice(&v.to_le_bytes()); },
+            _ => {}
+        }
+    }
+}

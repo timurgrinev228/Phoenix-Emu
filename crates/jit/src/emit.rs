@@ -782,6 +782,20 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 if *sub || *amount != 0 { self.end_clobber(&mut a, saved)?; }
             }
+            IrOp::AddextFlags { rd, rn, rm, signed, narrow, amount, sub, wide } => {
+                let saved = self.begin_clobber(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if *narrow { if *signed { a.movsxd(rdx, edx)?; } else { a.mov(edx, edx)?; } }
+                if *amount != 0 { a.shl(rdx, *amount)?; }
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
+                if *sub { a.sub(rax, rdx)?; } else { a.add(rax, rdx)?; }
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+                self.end_clobber(&mut a, saved)?;
+            }
             IrOp::AddExt { rd, rn, rm, signed, narrow, amount, sub } => {
                 let saved = if *sub || *amount != 0 { self.begin_clobber(&mut a)? } else { false };
                 let x = self.load_reg(&mut a, *rn, rax)?;
@@ -986,13 +1000,18 @@ impl Emitter {
                     *imms - *immr + 1
                 };
                 let mask = if bits >= 64 { u64::MAX } else { (1u64 << bits) - 1 };
-                a.mov(rcx, mask)?;
-                a.and(rax, rcx)?;
                 if *imms < *immr {
+                    // Wrap-around form: mask the low bits *before* the left
+                    // shift. Masking first in the extract form below would
+                    // discard source bits that belong in the result.
+                    a.mov(rcx, mask)?;
+                    a.and(rax, rcx)?;
                     let width = if *wide { 64u32 } else { 32u32 };
                     a.shl(rax, width - *immr)?;
-                } else if *immr != 0 {
-                    a.shr(rax, *immr)?;
+                } else {
+                    if *immr != 0 {
+                        a.shr(rax, *immr)?;
+                    }
                     a.mov(rcx, mask)?;
                     a.and(rax, rcx)?;
                 }
@@ -2088,6 +2107,125 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonMovImm16 { vd, imm16, q } => {
+                extern "C" { fn phoenix_movi16(dst: *mut u8, v: u64, q: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, *imm16 as i64)?;
+                a.mov(rdx, *q as i64)?;
+                a.mov(rax, phoenix_movi16 as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonMovImm32 { vd, imm32, q } => {
+                a.mov(eax, *imm32 as i32)?;
+                a.movd(xmm0, eax)?;
+                if *q { a.pshufd(xmm0, xmm0, 0b00_00_00_00)?; }
+                else {
+                    a.mov(rax, 0x8000_0000_0000_0000u64)?;
+                    a.movq(xmm1, rax)?;
+                    a.por(xmm0, xmm1)?;
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonFmovFpImm { vd, bits, size } => {
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(rax, *bits as i64)?;
+                if *size == 8 {
+                    a.mov(qword_ptr(r14 + off), rax)?;
+                    a.mov(qword_ptr(r14 + off + 8), rax)?;
+                } else {
+                    let v = *bits as u32;
+                    a.mov(eax, v as i32)?;
+                    a.mov(dword_ptr(r14 + off), eax)?;
+                    a.mov(dword_ptr(r14 + off + 4), eax)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::FmovFromLane { vd, vn, lane, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16 + *lane as usize * *size as usize) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.mov(rax, qword_ptr(r14 + src))?;
+                    a.mov(qword_ptr(r14 + off), rax)?;
+                } else {
+                    a.mov(eax, dword_ptr(r14 + src))?;
+                    a.mov(dword_ptr(r14 + off), eax)?;
+                }
+            }
+            IrOp::NeonFrint { vd, vn, size } => {
+                extern "C" { fn phoenix_vfrint(dst: *mut u8, src: *const u8, elem: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, if *size == 8 { 8i64 } else { 4 })?;
+                a.mov(rax, phoenix_vfrint as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonFdiv { vd, vn, vm, size } => {
+                extern "C" { fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                a.mov(rcx, if *size == 8 { 8i64 } else { 4 })?;
+                a.mov(rax, phoenix_vfdiv as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::Fcvtzs { rd, vn, size, wide } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                a.movq(xmm0, qword_ptr(r14 + src))?;
+                if *wide || *size == 8 { a.cvttsd2si(rax, xmm0)?; }
+                else { a.cvttsd2si(eax, xmm0)?; a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::Frint { vd, vn, size, mode } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                extern "C" { fn phoenix_frint(x: f64, mode: u64) -> f64; }
+                a.movq(xmm0, qword_ptr(r14 + src))?;
+                a.mov(rdi, *mode as i64)?;
+                a.mov(rax, phoenix_frint as usize as i64)?;
+                a.call(rax)?;
+                if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
+                else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
+            }
+            IrOp::FpScvtf { vd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.mov(rax, qword_ptr(r14 + src))?;
+                    a.cvtsi2sd(xmm0, rax)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.mov(eax, dword_ptr(r14 + src))?;
+                    a.movsxd(rax, eax)?;
+                    a.cvtsi2sd(xmm0, rax)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::NeonFmulElem { vd, vn, vm, lane, elem_bytes } => {
+                extern "C" { fn phoenix_fmul_elem(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, lane: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                a.mov(rcx, *elem_bytes as i64)?;
+                a.mov(r8, *lane as i64)?;
+                a.mov(rax, phoenix_fmul_elem as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonLd1R { vt, base, disp, elem_bytes, post } => {
+                extern "C" { fn phoenix_ld1r(dst: *mut u8, src: *const u8, elem: u64); }
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                if *post {
+                    a.lea(rcx, qword_ptr(rdx + *elem_bytes as i32))?;
+                    self.store_reg(&mut a, *base, rcx)?;
+                }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vt as usize & 31) * 16) as i32)?;
+                a.mov(rsi, rdx)?;
+                a.add(rsi, *disp as i32)?;
+                a.mov(rdx, *elem_bytes as i64)?;
+                a.mov(rax, phoenix_ld1r as usize as i64)?;
+                a.call(rax)?;
+            }
             IrOp::NeonXtn { vd, vn, elem_bytes, high } => {
                 extern "C" { fn phoenix_xtn(dst: *mut u8, src: *const u8, elem: u64, high: bool); }
                 a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
@@ -2095,6 +2233,15 @@ impl Emitter {
                 a.mov(rdx, *elem_bytes as i64)?;
                 a.mov(rcx, *high as i64)?;
                 a.mov(rax, phoenix_xtn as usize as i64)?;
+                a.call(rax)?;
+            }
+            IrOp::NeonShlImm { vd, vn, elem_bytes, amount } => {
+                extern "C" { fn phoenix_vshl(dst: *mut u8, src: *const u8, elem: u64, amount: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, *elem_bytes as i64)?;
+                a.mov(rcx, *amount as i64)?;
+                a.mov(rax, phoenix_vshl as usize as i64)?;
                 a.call(rax)?;
             }
             IrOp::NeonVshrImm { vd, vn, elem_bytes, amount } => {

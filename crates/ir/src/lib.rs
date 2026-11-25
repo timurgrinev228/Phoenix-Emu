@@ -292,6 +292,8 @@ pub enum IrOp {
     LoadPairPost { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64, size: u32 },
     /// `add/sub xN, xM, <extend>(wR), #amount` used by glibc startup.
     AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool },
+    /// ADDS/SUBS (extended register); result written, flags left to subsequent ops.
+    AddextFlags { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool, wide: bool },
     /// ADD/SUB (extended register) with an 8/16-bit source subregister.
     AddExtNarrow { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, width: u32, amount: u32, sub: bool },
     Adr { rd: RegIndex, target: GuestVaddr },
@@ -362,6 +364,25 @@ pub enum IrOp {
     Fdiv { vd: u8, vn: u8, vm: u8, size: u8 },
     /// FRINTZ: round scalar FP toward zero.
     Frintz { vd: u8, vn: u8, size: u8 },
+    /// FRINTM/FINTRINTA etc: round scalar FP by mode (0=floor,1=ceil,2=trunc).
+    Frint { vd: u8, vn: u8, size: u8, mode: u8 },
+    /// FCVTZS: scalar FP to signed integer GPR.
+    Fcvtzs { rd: RegIndex, vn: u8, size: u8, wide: bool },
+    /// Vector FP divide (4S/2D).
+    NeonFdiv { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// Vector FRINTM (round toward minus infinity).
+    NeonFrint { vd: u8, vn: u8, size: u8 },
+    /// MOV Dd,Vn.d[lane]: extract a vector FP lane to a scalar register.
+    FmovFromLane { vd: u8, vn: u8, lane: u8, size: u8 },
+    /// FMOV Vd.<T>, #fp_imm: replicate an expanded FP immediate.
+    NeonFmovFpImm { vd: u8, bits: u64, size: u8 },
+    /// MOVI Vd.2S/4S, #imm8 shifted left by 0/8/16/24.
+    NeonMovImm32 { vd: u8, imm32: u32, q: bool },
+    /// MOVI Vd.4H/8H, #imm8, LSL #8.
+    NeonMovImm16 { vd: u8, imm16: u16, q: bool },
+    /// Vector logical shift-left immediate.
+    NeonShlImm { vd: u8, vn: u8, elem_bytes: u8, amount: u32 },
+    /// ADD/SUB (extended register): Rn op (extend(Rm) << amount).
     /// FABD: absolute difference of two scalar FP values.
     Fabd { vd: u8, vn: u8, vm: u8, size: u8 },
     /// UMAXV: horizontal unsigned max across a vector, written as a scalar.
@@ -376,6 +397,12 @@ pub enum IrOp {
     NeonVshrImm { vd: u8, vn: u8, elem_bytes: u8, amount: u32 },
     /// XTN / XTN2: narrow vector elements to half width.
     NeonXtn { vd: u8, vn: u8, elem_bytes: u8, high: bool },
+    /// LD1R: load one element and replicate it across the vector.
+    NeonLd1R { vt: u8, base: RegIndex, disp: i64, elem_bytes: u8, post: bool },
+    /// FMUL Vd.<T>, Vn.<T>, Vm.<T>[lane]: multiply by a replicated element.
+    NeonFmulElem { vd: u8, vn: u8, vm: u8, lane: u8, elem_bytes: u8 },
+    /// SCVTF from a scalar FP/vector register (source is in Vn, not a GPR).
+    FpScvtf { vd: u8, vn: u8, size: u8 },
     /// Vector integer compare. kind: 2=GT, 3=GE, 4=LT, 5=LE.
     /// `signed` selects CMGT/CMGE vs CMHI/CMHS.
     NeonCmp { vd: u8, vn: u8, vm: u8, lanes: u8, kind: u8, signed: bool },
@@ -517,6 +544,8 @@ pub mod syscalls {
     /// AArch64 `__NR_readlinkat` (asm-generic; x86_64 uses 267).
     pub const READLINKAT: u64 = 78;
     /// AArch64 `getrusage` / `msync` / `process_vm_readv`.
+    pub const EVENTFD2: u64 = 19;
+    pub const LSEEK: u64 = 62;
     pub const GETRUSAGE: u64 = 165;
     pub const MSYNC: u64 = 227;
     pub const PROCESS_VM_READV: u64 = 270;

@@ -418,6 +418,9 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 }
                 _ => {}
             }
+            if setflags && rd_raw != 31 && imm3 <= 4 && option == 0b010 {
+                return Some(IrOp::AddextFlags { rd, rn, rm, signed: false, narrow: true, amount: imm3, sub, wide: (word & 0x8000_0000) != 0 });
+            }
             if (word & 0x8000_0000) != 0 && !setflags && imm3 <= 4 {
                 let narrow = option == 0b010 || option == 0b110;
                 if narrow || option == 0b011 || option == 0b111 {
@@ -940,6 +943,47 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
 }
 
 fn decode_neon(word: u32) -> Option<IrOp> {
+    // ---- SCVTF Vd.<T>, Vn.<T> (vector-register source) ---------------------
+    if (word & 0xFFFF_FC00) == 0x5E61_D800 || (word & 0xFFFF_FC00) == 0x5E21_D800 {
+        return Some(IrOp::FpScvtf {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFFF_FC00) == 0x5E61_D800 { 8 } else { 4 },
+        });
+    }
+
+    // ---- FMUL by element (vector scalar) ----------------------------------
+    if (word & 0xFFE0_FC00) == 0x0F80_9000 || (word & 0xFFE0_FC00) == 0x4F80_9000
+        || (word & 0xFFE0_FC00) == 0x4FC0_9000
+    {
+        let size = field(word, 22, 0x3);
+        let elem_bytes = 1u8 << size;
+        let imm = field(word, 16, 0x1F);
+        let lane = if size == 3 { ((imm >> 4) & 1) as u8 } else if size == 2 { (((imm >> 4) & 1) | (((imm >> 3) & 1) << 1)) as u8 } else { (imm & 0xF) as u8 };
+        return Some(IrOp::NeonFmulElem {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            lane,
+            elem_bytes,
+        });
+    }
+
+    // ---- LD1R { Vt.<T> }, [Xn], #imm ---------------------------------------
+    if (word & 0xFFDF_C000) == 0x4DDF_C000 || (word & 0xFFDF_C000) == 0x4D40_C000 {
+        let elem_bytes = match field(word, 10, 0x7) {
+            0 => 1, 1 => 2, 2 => 4, 3 => 8, _ => return None,
+        };
+        return Some(IrOp::NeonLd1R {
+            vt: (word & 0x1F) as u8,
+            base: sp_operand(field(word, 5, 0x1F) as RegIndex),
+            disp: 0,
+            elem_bytes,
+            post: field(word, 16, 0x1F) == 31,
+        });
+    }
+
+
     // ---- MOVI Vd.<T>, #0 -------------------------------------------------
     // AArch64 ASIMD modified-immediate group:
     //   0 Q op 0 11111 00000 cmode 01 0 defgh Vd   (zero immediate)
@@ -964,6 +1008,25 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vn: field(word, 5, 0x1F) as u8,
             lanes,
         });
+    }
+
+    // MOVI Vd.2S/4S, #imm8, LSL #shift (cmode 0/2/4/6).
+    if (word & 0x2F18_0000) == 0x0F00_0000 {
+        let cmode = field(word, 12, 0xF);
+        if cmode == 2 || cmode == 4 || cmode == 6 {
+            let imm8 = ((word >> 5) & 7) as u32;
+            let imm32 = imm8 << ((cmode >> 1) * 8);
+            return Some(IrOp::NeonMovImm32 { vd: (word & 0x1F) as u8, imm32, q: (word & 0x4000_0000) != 0 });
+        }
+    }
+
+    // MOVI Vd.4H/8H, #imm8, LSL #8 (cmode 0xA/0xB).
+    if (word & 0x2F18_0000) == 0x0F00_0000 {
+        let cmode = field(word, 12, 0xF);
+        if cmode == 0xA || cmode == 0xB {
+            let imm8 = ((word >> 5) & 7) as u16;
+            return Some(IrOp::NeonMovImm16 { vd: (word & 0x1F) as u8, imm16: imm8 << 8, q: (word & 0x4000_0000) != 0 });
+        }
     }
 
     // ---- MOVI Vd.16B, #imm8 (8-bit replicated immediate) -------------------
@@ -1230,6 +1293,15 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- SHL Vd.<T>, Vn.<T>, #imm -----------------------------------------
+    if (word & 0xFFE0_FC00) == 0x0F00_5400 || (word & 0xFFE0_FC00) == 0x4F00_5400 {
+        let immh = field(word, 19, 0xF);
+        let elem_bytes = if immh & 8 != 0 { 8 } else if immh & 4 != 0 { 4 } else if immh & 2 != 0 { 2 } else { 1 };
+        let immb = field(word, 16, 0x7);
+        let amount = ((immh << 3) | immb) - (elem_bytes as u32 * 8);
+        return Some(IrOp::NeonShlImm { vd: (word & 0x1F) as u8, vn: field(word, 5, 0x1F) as u8, elem_bytes, amount });
+    }
+
     // ---- USHR Vd.<T>, Vn.<T>, #imm -----------------------------------------
     if (word & 0xFFE0_FC00) == 0x6F40_0400 || (word & 0xFFE0_FC00) == 0x6F60_0400 {
         let immh = field(word, 19, 0xF);
@@ -1253,6 +1325,70 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vn: field(word, 5, 0x1F) as u8,
             vm: field(word, 16, 0x1F) as u8,
             lanes: 8u8 >> field(word, 22, 0x3),
+        });
+    }
+
+    // ---- FMOV Vd.<T>, #fp_imm (replicated FP immediate) --------------------
+    if (word & 0xFFE0_FC00) == 0x0F00_F400 || (word & 0xFFE0_FC00) == 0x4F00_F400
+        || (word & 0xFFE0_FC00) == 0x6F00_F400
+    {
+        let a = (word >> 18) & 1;
+        let b = (word >> 17) & 1;
+        let c = (word >> 16) & 1;
+        let d = (word >> 9) & 1;
+        let frac = (word >> 5) & 0xF;
+        let exp = (((1 - b) << 2) | (c << 1) | d) as i32 - 3;
+        let mut val = 2f64.powi(exp) * (1.0 + frac as f64 / 16.0);
+        if a != 0 { val = -val; }
+        let size = if (word & 0xFFE0_FC00) == 0x6F00_F400 { 8 } else { 4 };
+        let bits = if size == 8 { val.to_bits() } else { (val as f32).to_bits() as u64 };
+        return Some(IrOp::NeonFmovFpImm { vd: (word & 0x1F) as u8, bits, size });
+    }
+
+    // ---- MOV Dd,Vn.d[lane] -------------------------------------------------
+    if (word & 0xFFFF_FC00) == 0x5E18_0400 || (word & 0xFFFF_FC00) == 0x5E08_0400 {
+        let imm = field(word, 16, 0x1F);
+        let size = if (word & 0xFFFF_FC00) == 0x5E18_0400 { 8 } else { 4 };
+        let lane = if size == 8 { ((imm >> 4) & 1) as u8 } else { (imm & 0x3) as u8 };
+        return Some(IrOp::FmovFromLane { vd: (word & 0x1F) as u8, vn: field(word, 5, 0x1F) as u8, lane, size });
+    }
+
+    // ---- Vector FRINTM -----------------------------------------------------
+    if (word & 0xFFFF_FC00) == 0x4E61_9800 || (word & 0xFFFF_FC00) == 0x4E21_9800 {
+        return Some(IrOp::NeonFrint {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFFF_FC00) == 0x4E61_9800 { 8 } else { 4 },
+        });
+    }
+
+    // ---- Vector FDIV -------------------------------------------------------
+    if (word & 0xFFE0_FC00) == 0x6E60_FC00 || (word & 0xFFE0_FC00) == 0x6E20_FC00 {
+        return Some(IrOp::NeonFdiv {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            size: if (word & 0xFFE0_FC00) == 0x6E60_FC00 { 8 } else { 4 },
+        });
+    }
+
+    // ---- FCVTZS: FP scalar to signed GPR ----------------------------------
+    if (word & 0xFFFF_FC00) == 0x1E78_0000 || (word & 0xFFFF_FC00) == 0x1E79_0000 {
+        return Some(IrOp::Fcvtzs {
+            rd: (word & 0x1F) as RegIndex,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFFF_FC00) == 0x1E78_0000 { 8 } else { 4 },
+            wide: false,
+        });
+    }
+
+    // ---- FRINTM/FRINTP/FRINTZ etc -----------------------------------------
+    if (word & 0xFFFF_FC00) == 0x1E65_4000 || (word & 0xFFFF_FC00) == 0x1E25_4000 {
+        return Some(IrOp::Frint {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFFF_FC00) == 0x1E65_4000 { 8 } else { 4 },
+            mode: 0,
         });
     }
 
@@ -1419,7 +1555,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- CMLT Vd.<T>, Vn.<T>, #0 ------------------------------------------
-    if (word & 0xFFE0_FC00) == 0x0E20_A800 {
+    if (word & 0xFFE0_FC00) == 0x0E20_A800 || (word & 0xFFE0_FC00) == 0x0E60_A800 || (word & 0xFFE0_FC00) == 0x0EA0_A800 || (word & 0xFFE0_FC00) == 0x4E20_A800 || (word & 0xFFE0_FC00) == 0x4E60_A800 || (word & 0xFFE0_FC00) == 0x4EA0_A800 {
         let size_bits = field(word, 22, 0x3);
         return Some(IrOp::NeonCmltZero {
             vd: (word & 0x1F) as u8,
@@ -2150,6 +2286,21 @@ mod tests {
         assert!(matches!(d(0x4e0c1d40), IrOp::NeonInsGpr { vd: 0, rn: 10, dst: 1, elem_bytes: 4 }));
         assert!(matches!(d(0x6e042413), IrOp::NeonMovLane { vd: 19, vn: 0, dst: 0, src: 1, elem_bytes: 4 }));
         assert!(matches!(d(0x4cdf25f4), IrOp::NeonLd1Multi { vt: 20, count: 4, elem_bytes: 16, post: true, .. }));
+        assert!(matches!(d(0x4ddfc180), IrOp::NeonLd1R { vt: 0, elem_bytes: 1, post: true, .. }));
+        assert!(matches!(d(0x0f809020), IrOp::NeonFmulElem { vd: 0, vn: 1, vm: 0, lane: 0, elem_bytes: 4 }));
+        assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));
+        assert!(matches!(d(0x1e654000), IrOp::Frint { vd: 0, vn: 0, size: 8, mode: 0 }));
+        assert!(matches!(d(0x1e780028), IrOp::Fcvtzs { rd: 8, vn: 1, size: 8, wide: false }));
+        assert!(matches!(d(0x6e64fc42), IrOp::NeonFdiv { vd: 2, vn: 2, vm: 4, size: 8 }));
+        assert!(matches!(d(0x4e619842), IrOp::NeonFrint { vd: 2, vn: 2, size: 8 }));
+        assert!(matches!(d(0x5e180443), IrOp::FmovFromLane { vd: 3, vn: 2, lane: 1, size: 8 }));
+        match d(0x6f03f600) {
+            IrOp::NeonFmovFpImm { vd: 0, bits, size: 8 } => assert_eq!(f64::from_bits(bits), 1.0),
+            other => panic!("unexpected decode: {other:?}"),
+        }
+        assert!(matches!(d(0x0f002420), IrOp::NeonMovImm32 { vd: 0, imm32: 0x100, q: false }));
+        assert!(matches!(d(0x0f00a420), IrOp::NeonMovImm16 { vd: 0, imm16: 0x100, q: false }));
+        assert!(matches!(d(0x0f1f5400), IrOp::NeonShlImm { vd: 0, vn: 0, elem_bytes: 2, amount: 15 }));
         assert!(matches!(d(0x4c40a021), IrOp::NeonLd1Multi { vt: 1, count: 2, elem_bytes: 16, post: false, .. }));
         assert!(matches!(d(0x6e638280), IrOp::NeonUmlal { vd: 0, vn: 20, vm: 3, elem_bytes: 2, high: true, sub: false, acc: true }));
         assert!(matches!(d(0x0ea0bc20), IrOp::NeonAddpB { vd: 0, vn: 1, vm: 0, lanes: 2 }));

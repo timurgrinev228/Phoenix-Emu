@@ -815,3 +815,35 @@ fn new_fp_ops_match_reference() {
         assert_eq!(got, expect, "fp op {op}");
     }
 }
+
+#[test]
+fn madd_mulhigh_ubfm_match_reference() {
+    use ir::IrOp;
+    for (a,b,c) in [(6u64,10000,0u64),(12345,10000,7),(u32::MAX as u64, 100, 99)] {
+        let mut state=CpuState::new(0x1000,0x8000,0);
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        state.x[0]=a; state.x[1]=b; state.x[2]=c;
+        let mut j=Jit::new();
+        j.compile(&block(vec![IrOp::Madd { rd:3, rn:0, rm:1, ra:2, sf:false, sub:false }])).unwrap();
+        j.enter(&mut state);
+        assert_eq!(state.x[3], ((a as u32)*(b as u32)+(c as u32)) as u64, "madd a={a} b={b} c={c}");
+        let mut state=CpuState::new(0x1000,0x8000,0);
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        state.x[0]=a; state.x[1]=b;
+        let mut j=Jit::new();
+        j.compile(&block(vec![IrOp::MulHigh { rd:3, rn:0, rm:1, signed:false, wide:false }])).unwrap();
+        j.enter(&mut state);
+        assert_eq!(state.x[3], ((a as u64 * b as u64)>>32) as u32 as u64, "mulhigh a={a} b={b}");
+        let mut state=CpuState::new(0x1000,0x8000,0);
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        state.x[0]=0xabcd_ef01;
+        let mut j=Jit::new();
+        j.compile(&block(vec![IrOp::Ubfm { rd:3, rn:0, immr:2, imms:15, wide:false }])).unwrap();
+        j.enter(&mut state);
+        let v=0xabcd_ef01u32;
+        let expect=((v>>2)&0x3fff) as u64;
+        assert_eq!(state.x[3], expect, "ubfm got={:#x} expect={:#x}", state.x[3], expect);
+    }
+}
+
+
