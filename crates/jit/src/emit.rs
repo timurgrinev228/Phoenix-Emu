@@ -3042,13 +3042,13 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::NeonCmeq8 { vd, vn, vm } => {
-                // 64-bit form: compare low eight bytes, leave the high half
-                // of the destination vector untouched.
+                // 64-bit (Q=0) SIMD compares zero the upper half of Vd.
+                // Preserving it made memchr-style loops see stale 0xff lanes.
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
                 a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
                 a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
                 a.pcmpeqb(xmm0, xmm1)?;
-                a.movq(xmm2, qword_ptr(r14 + off + 8))?;
+                a.pxor(xmm2, xmm2)?;
                 a.punpcklqdq(xmm0, xmm2)?;
                 a.movdqu(xmmword_ptr(r14 + off), xmm0)?;
             }
