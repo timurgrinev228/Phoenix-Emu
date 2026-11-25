@@ -36,6 +36,7 @@ pub const SYS_READLINKAT: u64 = 267;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_EVENTFD2: u64 = 290;
 pub const SYS_TGKILL: u64 = 234;
+pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETRUSAGE: u64 = 98;
 pub const SYS_MSYNC: u64 = 26;
 pub const SYS_PROCESS_VM_READV: u64 = 310;

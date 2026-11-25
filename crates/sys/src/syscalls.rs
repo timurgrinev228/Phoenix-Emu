@@ -167,6 +167,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::EXIT_GROUP => Forward { host_nr: raw::SYS_EXIT_GROUP, name: "exit_group" },
         g::GETPID => Forward { host_nr: raw::SYS_GETPID, name: "getpid" },
         g::TGKILL => Forward { host_nr: raw::SYS_TGKILL, name: "tgkill" },
+        g::SETSID => Forward { host_nr: raw::SYS_SETSID, name: "setsid" },
         g::GETTID => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
         g::CLOCK_GETTIME => Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" },
         g::GETRANDOM => Forward { host_nr: raw::SYS_GETRANDOM, name: "getrandom" },
