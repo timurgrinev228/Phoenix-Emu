@@ -1016,14 +1016,16 @@ impl Emitter {
                 if n > 0 && n <= 64 {
                     a.mov(rcx, (-1i64) << (*lsb & 63))?;
                     if n < 64 {
-                        a.mov(r15, (1u64 << n) - 1)?;
-                        a.and(rcx, r15)?;
+                        // Never use r15 here: it holds the guest state pointer
+                        // across chained blocks. rsi is free scratch in this op.
+                        a.mov(rsi, (1u64 << n) - 1)?;
+                        a.and(rcx, rsi)?;
                     }
                     a.and(rax, rcx)?;              // keep Rd outside the field
                     a.shr(rdx, *lsb & 63)?;
                     if *width < 64 {
-                        a.mov(r15, (1u64 << *width) - 1)?;
-                        a.and(rdx, r15)?;
+                        a.mov(rsi, (1u64 << *width) - 1)?;
+                        a.and(rdx, rsi)?;
                     }
                     a.or(rax, rdx)?;
                 }
