@@ -1066,3 +1066,32 @@ fn scvtf_w32_signed_match_reference() {
         assert_eq!(vreg64(&j, 27), expect, "v={v:#x}");
     }
 }
+
+#[test]
+fn cmp_80_79_b_ls_not_taken() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    st.x[0] = 80;
+    let mut j = Jit::new();
+    j.compile(&block(vec![
+        IrOp::SubImm { rd: 31, rn: 0, imm: 79, flags: FlagInfo { flags_written: true, carry_inverted: true, ..Default::default() }, wide: true },
+        IrOp::BCond { cond: ir::Cond::Ls, target: 0x2000 },
+        IrOp::Movz { rd: 1, imm: 7, shift: 0, wide: true },
+    ])).unwrap();
+    j.enter(&mut st);
+    assert_eq!(st.x[1], 7, "b.ls must not be taken for 80 > 79");
+}
+
+#[test]
+fn pow_one_mul_80_fcvtzu_is_80() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    let mut j = Jit::new();
+    set_vreg64(&mut j, 0, 1.0); set_vreg64(&mut j, 8, 80.0);
+    j.compile(&block(vec![
+        IrOp::Fmul { vd: 9, vn: 0, vm: 8, size: 8 },
+        IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 },
+    ])).unwrap();
+    j.enter(&mut st);
+    assert_eq!(st.x[19], 80, "got {:#x}", st.x[19]);
+}
