@@ -3436,8 +3436,12 @@ impl Emitter {
                 let i = self.load_reg(&mut a, *index, rdx)?;
                 a.mov(rax, b)?;
                 a.mov(rdx, i)?;
+                // The decoder stores scale = log2(elem_bytes) - 2, so the
+                // actual ARM `lsl #N` is scale + 2. Shifting by `scale` alone
+                // made `ldr d31,[x2,x3,lsl#3]` index by *2 instead of *8,
+                // loading the wrong table entry in libm's pow.
                 if *lsl != 0 {
-                    a.shl(rdx, *lsl)?;
+                    a.shl(rdx, *lsl + 2)?;
                 }
                 a.add(rax, rdx)?;
                 if *store {

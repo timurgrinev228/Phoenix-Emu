@@ -1095,3 +1095,70 @@ fn pow_one_mul_80_fcvtzu_is_80() {
     j.enter(&mut st);
     assert_eq!(st.x[19], 80, "got {:#x}", st.x[19]);
 }
+
+#[test]
+fn pow_bit_reconstruction_chain_matches_reference() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    // x1 = 0x3ff0000000000000 (table base), x0 = 65 (exponent)
+    st.x[1] = 0x3ff0_0000_0000_0000u64;
+    st.x[0] = 65;
+    let mut j = Jit::new();
+    j.compile(&block(vec![
+        IrOp::AddRegShift { rd: 1, rn: 1, rm: 0, amount: 45, asr: false, sub: false, wide: true, shift_kind: 0 },
+        IrOp::FmovFromGpr { vd: 0, rn: 1, wide: true },
+    ])).unwrap();
+    j.enter(&mut st);
+    let want_bits = 0x3ff0_0000_0000_0000u64 + (65u64 << 45);
+    assert_eq!(st.x[1], want_bits, "add lsl#45");
+    assert_eq!(vreg64(&j, 0).to_bits(), want_bits, "fmov d0,x1 bits");
+}
+
+#[test]
+fn fcvtzs_round_mode_large_negative_saturates() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    for (v, expect) in [
+        (-1.922102121943194e54f64, i64::MIN as u64),
+        (1.922102121943194e54f64, i64::MAX as u64),
+        (-2.7f64, (-3i64) as u64),
+        (2.5f64, 3u64),
+    ] {
+        let mut j = Jit::new();
+        set_vreg64(&mut j, 30, v);
+        j.compile(&block(vec![IrOp::Fcvtzs { rd: 5, vn: 30, size: 8, wide: true, mode: 1 }])).unwrap();
+        j.enter(&mut st);
+        assert_eq!(st.x[5], expect, "v={v}");
+    }
+}
+
+#[test]
+fn fmov_from_gpr_then_fmadd_self_match_reference() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    let bits = 0x3ff0_0000_0000_0000u64 + (65u64 << 45);
+    st.x[1] = bits;
+    let mut j = Jit::new();
+    set_vreg64(&mut j, 31, 2.0);
+    j.compile(&block(vec![
+        IrOp::FmovFromGpr { vd: 0, rn: 1, wide: true },
+        IrOp::Fmadd { vd: 0, vn: 31, vm: 0, va: 0, size: 8, sub: false, neg: false },
+    ])).unwrap();
+    j.enter(&mut st);
+    let v = f64::from_bits(bits);
+    assert_eq!(vreg64(&j, 0), 2.0 * v + v, "fmadd v0=v31*v0+v0");
+}
+
+#[test]
+fn neon_register_offset_scaled_load_matches_reference() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    let mut table = vec![0u8; 16 * 8];
+    for i in 0..16 { table[i*8..i*8+8].copy_from_slice(&(100.0 + i as f64).to_bits().to_le_bytes()); }
+    st.x[2] = table.as_ptr() as u64;
+    st.x[3] = 7;
+    let mut j = Jit::new();
+    j.compile(&block(vec![IrOp::NeonStoreReg { vt: 31, base: 2, index: 3, lsl: 1, store: false, size: 8 }])).unwrap();
+    j.enter(&mut st);
+    assert_eq!(vreg64(&j, 31), 107.0, "lsl#3 index must scale by 8");
+}
