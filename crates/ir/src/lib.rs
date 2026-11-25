@@ -229,6 +229,7 @@ pub enum IrOp {
     Bfi { rd: RegIndex, rn: RegIndex, lsb: u32, width: u32, sf: bool },
     /// UBFM: unsigned bitfield move (UBFIZ when imms < immr, UBFX otherwise).
     Ubfm { rd: RegIndex, rn: RegIndex, immr: u32, imms: u32, wide: bool },
+    Bfxil { rd: RegIndex, rn: RegIndex, lsb: u32, width: u32, wide: bool },
     /// SBFM/SBFIZ: sign-extending bitfield move.
     Sbfm { rd: RegIndex, rn: RegIndex, immr: u32, imms: u32, wide: bool },
     /// Register-controlled shift (LSLV/LSRV/ASRV/RORV). `kind` is 0..3.
@@ -370,6 +371,7 @@ pub enum IrOp {
     Fcsel { vd: u8, vn: u8, vm: u8, cond: Cond, size: u8 },
     /// FCMP: compare two scalar FP values and write PSTATE.NZCV.
     Fcmp { vn: u8, vm: u8, size: u8 },
+    FcmpZero { vn: u8, size: u8 },
     /// FDIV: scalar FP division (size 4 or 8).
     Fdiv { vd: u8, vn: u8, vm: u8, size: u8 },
     /// FRINTZ: round scalar FP toward zero.
@@ -395,6 +397,8 @@ pub enum IrOp {
     NeonMovImm16 { vd: u8, imm16: u16, q: bool },
     /// Vector logical shift-left immediate.
     NeonShlImm { vd: u8, vn: u8, elem_bytes: u8, amount: u32 },
+    NeonUshl { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    NeonOrr { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// ADD/SUB (extended register): Rn op (extend(Rm) << amount).
     /// FABD: absolute difference of two scalar FP values.
     Fabd { vd: u8, vn: u8, vm: u8, size: u8 },
@@ -422,6 +426,7 @@ pub enum IrOp {
     FmovScalarImm { vd: u8, bits: u64 },
     /// MVN Vd.8B,Vn.8B: bitwise complement of the low 64 bits.
     NeonMvn8 { vd: u8, vn: u8 },
+    NeonMvn16 { vd: u8, vn: u8 },
     /// MVN Vd.<T>, Vn.<T>: bitwise NOT of vector lanes.
     NeonNot { vd: u8, vn: u8, elem_bytes: u8 },
     /// FNEG Vd.<T>, Vn.<T>: negate each floating-point lane.

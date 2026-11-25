@@ -502,3 +502,33 @@ pub extern "C" fn phoenix_fcvtzs(x: f64, single: u64, mode: u64) -> i64 {
         _ => v.trunc() as i64,
     }
 }
+
+#[no_mangle]
+pub extern "C" fn phoenix_vushl(dst: *mut u8, src: *const u8, shift: *const u8, elem: u64) {
+    unsafe {
+        let a = core::slice::from_raw_parts(src, 16);
+        let b = core::slice::from_raw_parts(shift, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        match elem {
+            8 => for i in 0..2 {
+                let v = u64::from_le_bytes(a[i*8..i*8+8].try_into().unwrap());
+                let s = (b[i*8] & 63) as u32;
+                out[i*8..i*8+8].copy_from_slice(&(v << s).to_le_bytes());
+            },
+            4 => for i in 0..4 {
+                let v = u32::from_le_bytes(a[i*4..i*4+4].try_into().unwrap());
+                let s = (b[i*4] & 31) as u32;
+                out[i*4..i*4+4].copy_from_slice(&(v << s).to_le_bytes());
+            },
+            2 => for i in 0..8 {
+                let v = u16::from_le_bytes(a[i*2..i*2+2].try_into().unwrap());
+                let s = (b[i*2] & 15) as u32;
+                out[i*2..i*2+2].copy_from_slice(&(v << s).to_le_bytes());
+            },
+            _ => for i in 0..16 {
+                let s = (b[i] & 7) as u32;
+                out[i] = a[i] << s;
+            },
+        }
+    }
+}

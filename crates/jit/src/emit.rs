@@ -1008,6 +1008,28 @@ impl Emitter {
                 // it already loaded into rax; for hot regs we must copy first.
                 // Handled by `load_reg` callers above via `mov rax, src`.
             }
+            IrOp::Bfxil { rd, rn, lsb, width, wide } => {
+                let d = self.load_reg(&mut a, *rd, rax)?;
+                let sreg = self.load_reg(&mut a, *rn, rdx)?;
+                a.mov(rax, d)?; a.mov(rdx, sreg)?;
+                let n = *lsb + *width;
+                if n > 0 && n <= 64 {
+                    a.mov(rcx, (-1i64) << (*lsb & 63))?;
+                    if n < 64 {
+                        a.mov(r15, (1u64 << n) - 1)?;
+                        a.and(rcx, r15)?;
+                    }
+                    a.and(rax, rcx)?;              // keep Rd outside the field
+                    a.shr(rdx, *lsb & 63)?;
+                    if *width < 64 {
+                        a.mov(r15, (1u64 << *width) - 1)?;
+                        a.and(rdx, r15)?;
+                    }
+                    a.or(rax, rdx)?;
+                }
+                if !*wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Ubfm { rd, rn, immr, imms, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
@@ -2347,6 +2369,37 @@ impl Emitter {
                 if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
                 else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
             }
+            IrOp::NeonOrr { vd, vn, vm, elem_bytes } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                a.por(xmm0, xmm1)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.movq(qword_ptr(r14 + off), xmm0)?;
+                if *elem_bytes == 16 {
+                    a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32 + 8))?;
+                    a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32 + 8))?;
+                    a.por(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off + 8), xmm0)?;
+                }
+            }
+            IrOp::NeonUshl { vd, vn, vm, elem_bytes } => {
+                extern "C" { fn phoenix_vushl(dst: *mut u8, src: *const u8, shift: *const u8, elem: u64); }
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                a.mov(rcx, *elem_bytes as i64)?;
+                a.sub(rsp, 8i32)?;
+                a.mov(rax, phoenix_vushl as *const () as usize as i64)?;
+                a.call(rax)?;
+                a.add(rsp, 8i32)?;
+            }
+            IrOp::NeonMvn16 { vd, vn } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.pcmpeqb(xmm1, xmm1)?;
+                a.pxor(xmm0, xmm1)?;
+                a.movdqu(slot(*vd), xmm0)?;
+                a.pxor(xmm1, xmm1)?;
+            }
             IrOp::NeonMvn8 { vd, vn } => {
                 a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
                 a.pcmpeqb(xmm1, xmm1)?;
@@ -2519,6 +2572,29 @@ impl Emitter {
                     a.movd(dword_ptr(r14 + off), xmm0)?;
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
+            }
+            IrOp::FcmpZero { vn, size } => {
+                self.discard_flags(&mut a)?;
+                a.pxor(xmm1, xmm1)?;
+                if *size == 8 {
+                    a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.ucomisd(xmm0, xmm1)?;
+                } else {
+                    a.movd(xmm0, dword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.ucomiss(xmm0, xmm1)?;
+                }
+                a.mov(ecx, 0u32)?;
+                a.setp(cl)?;
+                a.lahf()?;
+                a.mov(edx, eax)?; a.shr(edx, 8)?; a.mov(eax, edx)?;
+                a.and(eax, 0x40u32)?; a.shr(eax, 6)?;
+                a.mov(r8d, eax)?; a.or(r8d, ecx)?; a.shl(r8d, 1)?; a.or(r8d, ecx)?;
+                a.mov(r9d, ecx)?; a.not(r9d)?;
+                a.mov(ecx, edx)?; a.and(ecx, 1u32)?; a.and(ecx, r9d)?;
+                a.mov(r10d, eax)?; a.not(r10d)?; a.and(ecx, r10d)?;
+                a.shl(ecx, 3)?; a.or(ecx, r8d)?;
+                a.mov(gs(OFF_NZCV), ecx)?;
+                self.flags_from_nzcv(&mut a, false)?;
             }
             IrOp::Fcmp { vn, vm, size } => {
                 self.discard_flags(&mut a)?;

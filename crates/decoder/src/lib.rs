@@ -697,15 +697,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                         sf,
                     });
                 }
-                // BFXIL: extract the high source bits into low destination
-                // bits, which is UBFM with a field width of `width - immr`.
+                // BFXIL: insert `width` bits from the source at `lsb` into
+                // the LOW bits of Rd, preserving Rd's remaining bits. Mapping
+                // it to UBFM writes only the extracted byte and silently
+                // discards the rest of Rd (Bun's string flags were lost).
                 if immr < width {
-                    return Some(IrOp::Ubfm {
-                        rd,
-                        rn,
-                        immr,
-                        imms: width - immr - 1,
-                        wide: sf,
+                    return Some(IrOp::Bfxil {
+                        rd, rn, lsb: immr, width: width - immr, wide: sf,
                     });
                 }
             }
@@ -1142,6 +1140,16 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- FCMP Vn,#0.0 -----------------------------------------------------
+    // `fcmp d0,#0.0` is 0x1E602008; it must not be decoded as a register
+    // compare against Vn=0, whose slot may hold an unrelated value.
+    if (word & 0xFFE0_FC1F) == 0x1E60_2008 || (word & 0xFFE0_FC1F) == 0x1E20_2008 {
+        return Some(IrOp::FcmpZero {
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFE0_FC1F) == 0x1E60_2008 { 8 } else { 4 },
+        });
+    }
+
     // ---- FCMP Vn,Vm --------------------------------------------------------
     if (word & 0xFFE0_FC00) == 0x1E60_2000 || (word & 0xFFE0_FC00) == 0x1E20_2000 {
         return Some(IrOp::Fcmp {
@@ -1274,6 +1282,30 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vn: field(word, 5, 0x1F) as u8,
             size: if (word & 0xFFE0_FC00) == 0x7E60_D800 { 8 } else { 4 },
         });
+    }
+
+    // ---- ORR Vd,Vn,Vm (bitwise vector OR) ---------------------------------
+    if (word & 0xFFE0_FC00) == 0x0EA0_1C00 || (word & 0xFFE0_FC00) == 0x4EA0_1C00 {
+        return Some(IrOp::NeonOrr {
+            vd: (word & 0x1F) as u8, vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            elem_bytes: if (word & 0xFFE0_FC00) == 0x4EA0_1C00 { 16 } else { 8 },
+        });
+    }
+
+    // ---- USHL Vd,Vn,Vm (unsigned shift left by vector) ---------------------
+    if (word & 0xFFE0_FC00) == 0x2EA0_4400 || (word & 0xFFE0_FC00) == 0x6EA0_4400 {
+        return Some(IrOp::NeonUshl {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            elem_bytes: if (word & 0xFFE0_FC00) == 0x6EA0_4400 { 8 } else { 4 },
+        });
+    }
+
+    // ---- MVN Vd.16B,Vn.16B -------------------------------------------------
+    if (word & 0xFFE0_FC00) == 0x6E20_5800 {
+        return Some(IrOp::NeonMvn16 { vd: (word & 0x1F) as u8, vn: field(word, 5, 0x1F) as u8 });
     }
 
     // ---- MVN Vd.8B,Vn.8B ---------------------------------------------------
@@ -2495,6 +2527,7 @@ mod tests {
         assert!(matches!(d(0x1e61401f), IrOp::Fneg { vd: 31, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e601fe0), IrOp::Fcsel { vd: 0, vn: 31, vm: 0, cond: Cond::Ne, size: 8 }));
         assert!(matches!(d(0x1e602000), IrOp::Fcmp { vn: 0, vm: 0, size: 8 }));
+        assert!(matches!(d(0x1e602008), IrOp::FcmpZero { vn: 0, size: 8 }));
         assert!(matches!(d(0x1e601800), IrOp::Fdiv { vd: 0, vn: 0, vm: 0, size: 8 }));
         assert!(matches!(d(0x1e65c001), IrOp::Frintz { vd: 1, vn: 0, size: 8 }));
         assert!(matches!(d(0x7ee1d401), IrOp::Fabd { vd: 1, vn: 0, vm: 1, size: 8 }));
