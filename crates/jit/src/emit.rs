@@ -908,7 +908,15 @@ impl Emitter {
                 let _ = self.begin_clobber(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 if *wide {
-                    a.and(rax, *imm as i32)?;
+                    // Full 64-bit logical immediate (e.g. tst x8,#0xfffe000000000003).
+                    // Truncating to i32 silently dropped the high half and made
+                    // `b.eq` take the wrong branch in Bun's string-tag check.
+                    if let Ok(v) = i32::try_from(*imm as i64) {
+                        a.and(rax, v)?;
+                    } else {
+                        a.mov(rcx, *imm as i64)?;
+                        a.and(rax, rcx)?;
+                    }
                 } else {
                     a.and(eax, *imm as i32)?;
                 }
