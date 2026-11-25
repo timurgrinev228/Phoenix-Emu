@@ -1039,7 +1039,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // MOVI Vd.2S/4S, #imm8, LSL #shift (cmode 0/2/4/6).
-    if (word & 0x2F18_0000) == 0x0F00_0000 {
+    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000 {
         let cmode = field(word, 12, 0xF);
         if cmode == 2 || cmode == 4 || cmode == 6 {
             let imm8 = ((word >> 5) & 7) as u32;
@@ -1049,7 +1049,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // MOVI Vd.4H/8H, #imm8, LSL #8 (cmode 0xA/0xB).
-    if (word & 0x2F18_0000) == 0x0F00_0000 {
+    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000 {
         let cmode = field(word, 12, 0xF);
         if cmode == 0xA || cmode == 0xB {
             let imm8 = ((word >> 5) & 7) as u16;
@@ -1061,7 +1061,10 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     // MOVI/MVNI carry imm8 high bits in bits 18..16; bits 20..19 are zero.
     // SHRN uses bits 20..16 as a 5-bit Rn/Rm field, so this mask keeps the
     // two instruction classes apart (a bare cmode match is not enough).
-    if (word & 0x2F18_0000) == 0x0F00_0000 {
+    // Bit 28 separates MOVI/MVNI (0) from FMADD/FMSUB/FNMADD (1). The old
+    // 0x2F18 mask ignored it and turned `fmadd d0,d31,d0,d0` in libm's pow
+    // into `movi v0.2s,#31`, replacing the result with a denormal pattern.
+    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000 {
         let cmode = field(word, 12, 0xF);
         let elem_bytes = match cmode { 0xE => 1, 0x8 => 2, 0x0 => 4, _ => 0 };
         if elem_bytes != 0 {
@@ -1077,7 +1080,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
     // MOVI Vd.2D, #imm8: each imm8 bit is replicated into a byte lane.
-    if (word & 0x2F18_0000) == 0x2F00_0000 && field(word, 12, 0xF) == 0xE {
+    if (word & 0xBF18_0000) == 0x2F00_0000 && field(word, 12, 0xF) == 0xE {
         let imm8 = (((word >> 16) & 7) as u8) << 5
             | (((word >> 8) & 3) as u8) << 3
             | ((word >> 5) & 7) as u8;
@@ -2395,7 +2398,7 @@ mod tests {
         assert!(matches!(d(0x6e208c23), IrOp::NeonCmeq { vd: 3, vn: 1, vm: 0, lanes: 16 }));
         assert!(matches!(d(0x2f20a400), IrOp::NeonUxtl { vd: 0, vn: 0, elem_bytes: 4, high: false }));
         assert!(matches!(d(0x6f08a400), IrOp::NeonUxtl { vd: 0, vn: 0, elem_bytes: 1, high: true }));
-        assert!(matches!(d(0x9e790133), IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 }));
+        assert!(matches!(d(0x9e790133), IrOp::Fcvtzu { rd: 19, vn: 9, size: 8, .. }));
         assert!(matches!(d(0x7e61d800), IrOp::FpUcvtf { vd: 0, vn: 0, size: 8 }));
         assert!(matches!(d(0x2e205800), IrOp::NeonMvn8 { vd: 0, vn: 0 }));
         for (w, expect) in [(0x1e6e1000u32, 1.0f64), (0x1e649000, 10.0), (0x1e6c1000, 0.5), (0x1e601000, 2.0)] {
@@ -2437,6 +2440,8 @@ mod tests {
             other => panic!("unexpected decode: {other:?}"),
         }
         assert!(matches!(d(0x0f002420), IrOp::NeonMovImm32 { vd: 0, imm32: 0x100, q: false }));
+        assert!(matches!(d(0x1f4003e0), IrOp::Fmadd { vd: 0, vn: 31, vm: 0, va: 0, .. }),
+            "FMADD must not be decoded as MOVI");
         assert!(matches!(d(0x0f00a420), IrOp::NeonMovImm16 { vd: 0, imm16: 0x100, q: false }));
         assert!(matches!(d(0x0f1f5400), IrOp::NeonShlImm { vd: 0, vn: 0, elem_bytes: 2, amount: 15 }));
         assert!(matches!(d(0x4c40a021), IrOp::NeonLd1Multi { vt: 1, count: 2, elem_bytes: 16, post: false, .. }));
