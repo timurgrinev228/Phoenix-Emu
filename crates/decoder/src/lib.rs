@@ -359,6 +359,13 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                     shift_kind: shift as u8, amount: imm6, negate: !sub,
                 });
             }
+            if setflags && rd != 31 && imm6 < 64 {
+                return Some(IrOp::AddsRegShift {
+                    rd, rn, rm, amount: imm6, asr: shift == 2, sub,
+                    wide: (word & 0x8000_0000) != 0,
+                    shift_kind: shift as u8,
+                });
+            }
             // Shift by an immediate amount: `add x2, x19, x2, lsl #3` or
             // `add x10, x0, x10, asr #29` (seen in Bionic's startup).
             if !setflags && imm6 < 64 {
@@ -1432,6 +1439,58 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- MVN (vector bitwise NOT) -----------------------------------------
+    if (word & 0xFFE0_FC00) == 0x2E20_1C00 || (word & 0xFFE0_FC00) == 0x0E20_1C00 {
+        return Some(IrOp::NeonNot {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: 1u8 << field(word, 22, 0x3),
+        });
+    }
+    // ---- FNEG (vector float negate) ----------------------------------------
+    if (word & 0xFFE0_FC00) == 0x6EE0_F800 || (word & 0xFFE0_FC00) == 0x2EE0_F800 {
+        return Some(IrOp::NeonFneg {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if field(word, 22, 0x3) == 3 { 8 } else { 4 },
+        });
+    }
+    // ---- SCVTF / FCVTZS (vector int <-> float) ----------------------------
+    if (word & 0xFFE0_FC00) == 0x4E60_D800 || (word & 0xFFE0_FC00) == 0x0E60_D800 {
+        return Some(IrOp::NeonScvtf {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if field(word, 22, 0x3) == 3 { 8 } else { 4 },
+        });
+    }
+    if (word & 0xFFE0_FC00) == 0x4EE0_B800 || (word & 0xFFE0_FC00) == 0x0EE0_B800 {
+        return Some(IrOp::NeonFcvtzs {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if field(word, 22, 0x3) == 3 { 8 } else { 4 },
+        });
+    }
+    // ---- UZP1 (deinterleave even lanes) -----------------------------------
+    if (word & 0xFFE0_FC00) == 0x4E80_1800 || (word & 0xFFE0_FC00) == 0x0E80_1800 {
+        let size = field(word, 22, 0x3);
+        return Some(IrOp::NeonUzp1 {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            elem_bytes: 1u8 << size,
+        });
+    }
+    // ---- SMAX (signed lane-wise maximum) ----------------------------------
+    if (word & 0xFFE0_FC00) == 0x4EA0_6400 || (word & 0xFFE0_FC00) == 0x0EA0_6400 {
+        let size = field(word, 22, 0x3);
+        return Some(IrOp::NeonSmax {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            elem_bytes: 1u8 << size,
+        });
+    }
+
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
     // 64-bit three-source SIMD forms (Q=0) use 0x0E20_0000.
@@ -1477,6 +1536,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (u, 0x0d) => IrOp::NeonCmp { vd, vn, vm, lanes: int_lanes, kind: 2, signed: !u }, // CMGT/CMHI
             (u, 0x0f) => IrOp::NeonCmp { vd, vn, vm, lanes: int_lanes, kind: 3, signed: !u }, // CMGE/CMHS
             // Vector bitwise AND/ORR/EOR/BSL (three-source misc).
+            (false, 0x07) if size == 1 => IrOp::NeonBitwise { vd, vn, vm, op: 6 }, // BIC (3-source)
             (false, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 0 }, // AND
             (false, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 1 }, // ORR
             (true, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 2 },  // EOR

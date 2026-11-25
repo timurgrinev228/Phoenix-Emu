@@ -194,6 +194,8 @@ pub enum IrOp {
     MulWide { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool },
     /// `add/sub xD, xN, xM, lsl #amount` (flags dead).
     AddRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool, shift_kind: u8 },
+    /// ADDS/SUBS with a shifted register operand and a live result.
+    AddsRegShift { rd: RegIndex, rn: RegIndex, rm: RegIndex, amount: u32, asr: bool, sub: bool, wide: bool, shift_kind: u8 },
     SubReg { rd: RegIndex, rn: RegIndex, rm: RegIndex, flags: FlagInfo, wide: bool },
     /// ADC / SBC with the incoming ARM carry bit.
     AdcSbc { rd: RegIndex, rn: RegIndex, rm: RegIndex, sbc: bool, wide: bool },
@@ -407,6 +409,18 @@ pub enum IrOp {
     NeonFmulElem { vd: u8, vn: u8, vm: u8, lane: u8, elem_bytes: u8 },
     /// SCVTF from a scalar FP/vector register (source is in Vn, not a GPR).
     FpScvtf { vd: u8, vn: u8, size: u8 },
+    /// MVN Vd.<T>, Vn.<T>: bitwise NOT of vector lanes.
+    NeonNot { vd: u8, vn: u8, elem_bytes: u8 },
+    /// FNEG Vd.<T>, Vn.<T>: negate each floating-point lane.
+    NeonFneg { vd: u8, vn: u8, elem_bytes: u8 },
+    /// Vector signed integer -> floating point conversion.
+    NeonScvtf { vd: u8, vn: u8, elem_bytes: u8 },
+    /// Vector floating point -> signed integer conversion (truncating).
+    NeonFcvtzs { vd: u8, vn: u8, elem_bytes: u8 },
+    /// UZP1: deinterleave even elements from two vectors.
+    NeonUzp1 { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    /// SMAX: lane-wise signed maximum of two vectors.
+    NeonSmax { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// Vector integer compare. kind: 2=GT, 3=GE, 4=LT, 5=LE.
     /// `signed` selects CMGT/CMGE vs CMHI/CMHS.
     NeonCmp { vd: u8, vn: u8, vm: u8, lanes: u8, kind: u8, signed: bool },

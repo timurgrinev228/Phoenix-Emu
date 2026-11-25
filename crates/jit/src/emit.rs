@@ -725,6 +725,26 @@ impl Emitter {
                 self.carry_inverted = false;
                 let _ = saved;
             }
+            IrOp::AddsRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
+                let _ = asr;
+                self.spill_all(&mut a)?;
+                let x = self.load_reg(&mut a, *rn, rax)?;
+                let y = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, x)?;
+                a.mov(rdx, y)?;
+                if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
+                match *shift_kind {
+                    1 => a.shr(rdx, *amount)?,
+                    2 => a.sar(rdx, *amount)?,
+                    3 => a.ror(rdx, *amount)?,
+                    _ => if *amount != 0 { a.shl(rdx, *amount)?; },
+                }
+                if *sub { a.sub(rax, rdx)?; } else { a.add(rax, rdx)?; }
+                if !*wide { a.mov(eax, eax)?; }
+                self.carry_inverted = *sub;
+                self.flags_live = true;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::AddRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
                 // Spill the lazy flags before loading operands: `spill_flags`
                 // clobbers rax/eax, which would destroy the left operand.
@@ -2066,6 +2086,93 @@ impl Emitter {
                     return Err(JitError::Unsupported("NeonUminp lanes"));
                 }
             }
+            IrOp::NeonNot { vd, vn, elem_bytes } => {
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(rax, u64::MAX)?;
+                if *elem_bytes == 16 {
+                    a.movq(xmm0, rax)?;
+                    a.punpcklqdq(xmm0, xmm0)?;
+                    a.movdqu(xmm1, slot(*vn))?;
+                    a.pxor(xmm1, xmm0)?;
+                    a.movdqu(slot(*vd), xmm1)?;
+                } else {
+                    a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.movq(xmm1, rax)?;
+                    a.pxor(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                    let hi = (CTX_VREGS + (*vn as usize & 31) * 16 + 8) as i32;
+                    a.movq(xmm0, qword_ptr(r14 + hi))?;
+                    a.pxor(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off + 8), xmm0)?;
+                }
+            }
+            IrOp::NeonFneg { vd, vn, elem_bytes } => {
+                let mask = if *elem_bytes == 8 { 0x8000_0000_0000_0000u64 } else { 0x8000_0000_8000_0000u64 };
+                a.mov(rax, mask)?;
+                a.movq(xmm1, rax)?;
+                if *elem_bytes == 4 { a.punpcklqdq(xmm1, xmm1)?; }
+                a.movdqu(xmm0, slot(*vn))?;
+                a.pxor(xmm0, xmm1)?;
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonScvtf { vd, vn, elem_bytes } => {
+                if *elem_bytes == 8 {
+                    let off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                    a.mov(rax, qword_ptr(r14 + off))?;
+                    a.cvtsi2sd(xmm0, rax)?;
+                    a.mov(rax, qword_ptr(r14 + off + 8))?;
+                    a.cvtsi2sd(xmm1, rax)?;
+                    a.punpcklqdq(xmm0, xmm1)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                } else {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.cvtdq2ps(xmm0, xmm0)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                }
+            }
+            IrOp::NeonFcvtzs { vd, vn, elem_bytes } => {
+                if *elem_bytes == 8 {
+                    let off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                    a.movq(xmm0, qword_ptr(r14 + off))?;
+                    a.cvttsd2si(rax, xmm0)?;
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rax)?;
+                    a.movq(xmm0, qword_ptr(r14 + off + 8))?;
+                    a.cvttsd2si(rax, xmm0)?;
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32 + 8), rax)?;
+                } else {
+                    a.movdqu(xmm0, slot(*vn))?;
+                    a.cvttps2dq(xmm0, xmm0)?;
+                    a.movdqu(slot(*vd), xmm0)?;
+                }
+            }
+            IrOp::NeonUzp1 { vd, vn, vm, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *elem_bytes {
+                    4 => a.shufps(xmm0, xmm1, 0x88u32)?,
+                    8 => a.shufpd(xmm0, xmm1, 0u32)?,
+                    2 => a.shufps(xmm0, xmm1, 0x88u32)?,
+                    _ => return Err(JitError::Unsupported("NeonUzp1 elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonSmax { vd, vn, vm, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *elem_bytes {
+                    1 => a.pmaxsb(xmm0, xmm1)?,
+                    2 => a.pmaxsw(xmm0, xmm1)?,
+                    4 => a.pmaxsd(xmm0, xmm1)?,
+                    8 => {
+                        // pmaxsq is AVX512 only; compare with signed subtract.
+                        a.movdqa(xmm2, xmm0)?;
+                        a.psubq(xmm2, xmm1)?;
+                        a.pcmpgtq(xmm2, xmm2)?;
+                    }
+                    _ => return Err(JitError::Unsupported("NeonSmax elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonCmp { vd, vn, vm, lanes, kind, signed } => {
                 // SSE only has signed `pcmpgt*`. For unsigned compares flip
                 // each element's sign bit first. LT/LE are GT/GE with the
@@ -2691,6 +2798,12 @@ impl Emitter {
                     0 => a.pand(xmm0, xmm1)?,   // AND
                     1 => a.por(xmm0, xmm1)?,    // ORR
                     2 => a.pxor(xmm0, xmm1)?,   // EOR
+                    6 => {
+                        // BIC (3-source): Vd = Vn & ~Vm.
+                        a.movdqa(xmm2, xmm1)?;
+                        a.pandn(xmm2, xmm0)?;
+                        a.movdqu(xmm0, xmm2)?;
+                    }
                     3 => {
                         // BSL: Vd = (Vn & Vd) | (Vm & ~Vd)
                         a.movdqu(xmm2, slot(*vd))?;
