@@ -451,6 +451,29 @@ impl Words {
             checked_memory,
             restricted_system,
         } = *self;
+        // BTI is a hint in EL0 as well: it retires as NOP in every profile.
+        // The vendored copy previously handled it only for full-system
+        // blocks, which made ordinary user-mode fallbacks fail on Bun's
+        // landing pads.
+        if matches!(
+            crate::aarch64::system::synchronization::decode(word),
+            Some(crate::aarch64::system::synchronization::Operation::BranchTarget { .. })
+        ) {
+            return Ok(Decoded::Push(Instruction {
+                pc,
+                operation: Operation::Nop,
+            }));
+        }
+        // EL0 feature-probe/unsupported-hint space that qemu retires without
+        // changing guest state. Ordinary blocks treat these as NOPs too.
+        if !full_system
+            && matches!(word, 0xd503_251f | 0xd52b_777f | 0xd52b_773f)
+        {
+            return Ok(Decoded::Push(Instruction {
+                pc,
+                operation: Operation::Nop,
+            }));
+        }
         if full_system {
             // PAuth hints share the hint space, so they are matched first.
             if let Some(decoded) =
