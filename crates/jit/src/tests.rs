@@ -1162,3 +1162,31 @@ fn neon_register_offset_scaled_load_matches_reference() {
     j.enter(&mut st);
     assert_eq!(vreg64(&j, 31), 107.0, "lsl#3 index must scale by 8");
 }
+
+#[test]
+fn movz_movk_tls_offsets_and_tpidr_store_match_reference() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    let tls = vec![0u8; 0x3000];
+    st.tpidr_el0 = tls.as_ptr() as u64;
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    let mut j = Jit::new();
+    j.compile(&block(vec![
+        IrOp::Movz { rd: 19, imm: 0, shift: 16, wide: true },
+        IrOp::Movk { rd: 19, imm: 9568, shift: 0, wide: true },
+        IrOp::Mrs { rt: 20, sysreg: ir::SysReg::TpidrEl0 },
+        IrOp::Movz { rd: 21, imm: 0, shift: 16, wide: true },
+        IrOp::Movk { rd: 21, imm: 9560, shift: 0, wide: true },
+        IrOp::Movz { rd: 10, imm: 0x1234, shift: 0, wide: true },
+        IrOp::StoreRegOff { rt: 10, base: 20, index: 19, size: 8, extend: 0, amount: 0 },
+        IrOp::StoreRegOff { rt: 10, base: 20, index: 21, size: 8, extend: 0, amount: 0 },
+    ])).unwrap();
+    j.enter(&mut st);
+    assert_eq!(st.x[19], 0x2560, "movz/movk x19");
+    assert_eq!(st.x[21], 0x2558, "movz/movk x21");
+    assert_eq!(st.x[20], tls.as_ptr() as u64, "mrs tpidr");
+    let tp = tls.as_ptr();
+    unsafe {
+        assert_eq!(std::ptr::read_unaligned(tp.add(0x2560) as *const u64), 0x1234);
+        assert_eq!(std::ptr::read_unaligned(tp.add(0x2558) as *const u64), 0x1234);
+    }
+}
