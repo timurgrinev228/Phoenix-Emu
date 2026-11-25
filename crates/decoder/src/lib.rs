@@ -984,6 +984,16 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
 
+    // ---- CMLT Vd.<T>, Vn.<T>, #0 ------------------------------------------
+    if (word & 0xFFE0_FC00) == 0x0E20_A800 || (word & 0xFFE0_FC00) == 0x0E60_A800 || (word & 0xFFE0_FC00) == 0x0EA0_A800 || (word & 0xFFE0_FC00) == 0x4E20_A800 || (word & 0xFFE0_FC00) == 0x4E20_A800 || (word & 0xFFE0_FC00) == 0x4E60_A800 || (word & 0xFFE0_FC00) == 0x4EA0_A800 {
+        let size_bits = field(word, 22, 0x3);
+        return Some(IrOp::NeonCmltZero {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: 1u32 << size_bits,
+        });
+    }
+
     // ---- MOVI Vd.<T>, #0 -------------------------------------------------
     // AArch64 ASIMD modified-immediate group:
     //   0 Q op 0 11111 00000 cmode 01 0 defgh Vd   (zero immediate)
@@ -1303,7 +1313,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- USHR Vd.<T>, Vn.<T>, #imm -----------------------------------------
-    if (word & 0xFFE0_FC00) == 0x6F40_0400 || (word & 0xFFE0_FC00) == 0x6F60_0400 {
+    if (word & 0xFFE0_FC00) == 0x6F00_0400 || (word & 0xFFE0_FC00) == 0x6F40_0400 || (word & 0xFFE0_FC00) == 0x6F60_0400 {
         let immh = field(word, 19, 0xF);
         let elem_bytes = if immh & 8 != 0 { 8 } else if immh & 4 != 0 { 4 } else if immh & 2 != 0 { 2 } else { 1 };
         let immb = field(word, 16, 0x7);
@@ -1552,16 +1562,6 @@ fn decode_neon(word: u32) -> Option<IrOp> {
                 elem_bytes: base as u8,
             });
         }
-    }
-
-    // ---- CMLT Vd.<T>, Vn.<T>, #0 ------------------------------------------
-    if (word & 0xFFE0_FC00) == 0x0E20_A800 || (word & 0xFFE0_FC00) == 0x0E60_A800 || (word & 0xFFE0_FC00) == 0x0EA0_A800 || (word & 0xFFE0_FC00) == 0x4E20_A800 || (word & 0xFFE0_FC00) == 0x4E60_A800 || (word & 0xFFE0_FC00) == 0x4EA0_A800 {
-        let size_bits = field(word, 22, 0x3);
-        return Some(IrOp::NeonCmltZero {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            elem_bytes: 1u32 << size_bits,
-        });
     }
 
     // ---- FMOV scalar float immediate -------------------------------------

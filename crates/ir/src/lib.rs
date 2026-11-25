@@ -544,7 +544,6 @@ pub mod syscalls {
     /// AArch64 `__NR_readlinkat` (asm-generic; x86_64 uses 267).
     pub const READLINKAT: u64 = 78;
     /// AArch64 `getrusage` / `msync` / `process_vm_readv`.
-    pub const EVENTFD2: u64 = 19;
     pub const LSEEK: u64 = 62;
     pub const GETRUSAGE: u64 = 165;
     pub const MSYNC: u64 = 227;

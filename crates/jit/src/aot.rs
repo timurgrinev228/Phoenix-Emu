@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Bump whenever the serialized layout, the cache key or the emitter changes.
-pub(crate) const FORMAT_VERSION: u32 = 151;
+pub(crate) const FORMAT_VERSION: u32 = 153;
 
 /// Length of the blake3 digest prepended to each cache file.
 const CHECKSUM_LEN: usize = 32;
@@ -110,17 +110,15 @@ pub(crate) fn store(block: &CachedBlock) -> Result<(), JitError> {
     {
         let mut f = fs::File::create(&tmp).map_err(|e| JitError::CacheIo(e.to_string()))?;
         f.write_all(&file_bytes).map_err(|e| JitError::CacheIo(e.to_string()))?;
-        f.sync_all().map_err(|e| JitError::CacheIo(e.to_string()))?;
     }
     fs::rename(
         &tmp,
         cache_path(&block.key, block.features, block.version),
     )
     .map_err(|e| JitError::CacheIo(e.to_string()))?;
-    // Durably record the directory entry itself; failure is non-fatal.
-    if let Ok(d) = fs::File::open(&dir) {
-        let _ = d.sync_all();
-    }
+    // The cache is disposable: a torn file fails the checksum on load and is
+    // simply recompiled. fsyncing twice per compiled block made cold startup
+    // pay tens of milliseconds per block on overlay filesystems.
     Ok(())
 }
 
