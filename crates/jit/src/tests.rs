@@ -862,3 +862,24 @@ fn mulhigh_signed_wide_matches_reference() {
         assert_eq!(state.x[2], expect, "a={a:#x} b={b:#x}");
     }
 }
+
+#[test]
+fn arraylist_capacity_sequence_matches_reference() {
+    use ir::{IrOp, Cond, FlagInfo};
+    for raw in [2u64, 0x100000002, 0x7fffffff, 0x1000000f] {
+        let mut st=CpuState::new(0x1000,0x8000,0);
+        unsafe { sys::set_gs_base(&st).unwrap() };
+        st.x[0]=raw; st.x[1]=0; st.x[2]=0;
+        let mut j=Jit::new();
+        j.compile(&block(vec![
+            IrOp::Ubfm { rd:8, rn:0, immr:1, imms:30, wide:true },
+            IrOp::SubImm { rd:31, rn:8, imm:1, flags:FlagInfo{flags_read:false,flags_written:true,carry_inverted:true}, wide:true },
+            IrOp::CsInc { rd:8, rn:8, rm:31, cond:Cond::Hi, kind:0 },
+        ])).unwrap();
+        j.enter(&mut st);
+        let v=raw; let ubfm=(v>>1)&0x3fff_ffff;
+        let hi = ubfm>1; // unsigned > after cmp with 1
+        let expect = if hi { ubfm } else { 1 };
+        assert_eq!(st.x[8], expect, "raw={raw:#x} got={:#x}", st.x[8]);
+    }
+}
