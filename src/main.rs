@@ -423,6 +423,20 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
     for (index, op) in block.ops.iter().enumerate() {
         trace!("  {index:02} {pc:#x} {op:?}");
     }
+    // Our decoder emits `Raw` when it cannot lower an instruction. Hand the
+    // whole guest window to the vendored translator instead of trapping.
+    if block.ops.iter().any(|op| matches!(op, ir::IrOp::Raw(_))) {
+        match jit.compile_translator(&bytes, pc) {
+            Ok(()) => {
+                if let Some((entry, len)) = jit.translator_block_info(pc) {
+                    record_block(entry as u64, len, pc);
+                }
+                trace!("translator fallback {pc:#x}: {len} host bytes", len = jit.translator_block_info(pc).map(|x| x.1).unwrap_or(0));
+                return Ok(());
+            }
+            Err(e) => return Err(format!("translator failed at {pc:#x}: {e:?}")),
+        }
+    }
     let compiled = jit.compile(&block).map_err(|e| format!("emit failed: {e:?}"))?;
     let key = compiled.key.iter().map(|b| format!("{b:02x}")).collect::<String>();
     trace!("emit   {pc:#x}: {} host bytes at {:#x}, key {key}", compiled.code.len(), compiled.entry_addr());
@@ -577,7 +591,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             continue;
         }
         let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
-        if jit.lookup(at).is_none() {
+        if jit.lookup(at).is_none() && !jit.has_translator(at) {
             if let Err(e) = compile_at(jit, image, at) {
                 eprintln!("phoenix-emu: {e}");
                 break;

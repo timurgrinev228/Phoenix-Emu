@@ -1,0 +1,21 @@
+[package]
+name = "phoenix-emu-translator"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "AArch64 to x86-64 translation core vendored into Phoenix-Emu"
+repository = "https://github.com/timurgrinev228/Phoenix-Emu"
+rust-version = "1.99"
+publish = false
+
+[features]
+default = ["std"]
+std = ["serde/std"]
+test-support = ["std"]
+
+[dependencies]
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+rustc_apfloat = "=0.2.3"
+
+[build-dependencies]
+phoenix-emu-translator-fingerprint = { path = "../translator-fingerprint" }

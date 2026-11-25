@@ -1,11 +1,10 @@
-//! Stage 1 of the Phoenix translation backend: a thin, test-covered bridge.
+//! Vendored-translator bridge: Phoenix state <-> `phoenix_emu_translator`.
 //!
-//! `translator-compiler` emits native code with the ABI
-//! `BlockExit function(GuestState *state)`, translating guest registers in a
-//! frame that is *not* our `CpuState`. This module owns the address translation,
-//! the state conversion and the exit mapping. `Jit::compile` still uses our
-//! original emitter: the bridge is deliberately dormant until later stages,
-//! so a regression here cannot take down the working translator.
+//! `phoenix-emu-translator` emits native code with the ABI
+//! `BlockExit function(GuestState *state)`. This module owns the state
+//! conversion, the NEON register file bridge, the W^X page and the exit
+//! mapping. `Jit::compile` keeps our original emitter as the primary path and
+//! uses this bridge only for blocks our decoder cannot lower.
 //!
 //! `BlockProfile::ORDINARY` is the right profile for a user-mode emulator:
 //! guest memory addresses are plain host pointers (our guest mapping is a set
@@ -13,17 +12,18 @@
 //! and every control transfer returns to the dispatcher as a `BlockExit`.
 
 use crate::cache::CodeBuffer;
+use crate::context::JitContext;
 use crate::{ExitReason, JitError};
 use ir::CpuState;
-use translator_compiler::{
+use phoenix_emu_translator::{
     block::{BlockExit, BlockProfile, CompiledBlock, ExitKind},
     GuestAddress, GuestState, Options, TargetCpu,
 };
 
-// Phoenix's ordinary (direct-RAM) blocks return with `ret` after reloading RSP
-// from `GuestState::exit_rsp`. Calling the emitted code directly from Rust
-// would therefore fault with RSP=0: the return address must sit at rsp-8
-// when the block is entered. This is Phoenix's own reference entry stub.
+// Ordinary (direct-RAM) blocks return with `ret` after reloading RSP from
+// `GuestState::exit_rsp`. Calling the emitted code directly from Rust would
+// therefore fault with RSP=0: the return address must sit at rsp-8 when the
+// block is entered. This is the translator's own reference entry stub.
 std::arch::global_asm!(
     r#"
 .global phoenix_emu_translator_enter
@@ -34,8 +34,6 @@ phoenix_emu_translator_enter:
     push r13
     push r14
     push r15
-    // Every Phoenix exit reloads RSP from GuestState::exit_rsp before `ret`.
-    // `call rax` below places the return address exactly at rsp - 8.
     mov rax, rsi
     lea r11, [rsp - 8]
     mov [rdi + {exit_rsp}], r11
@@ -55,19 +53,17 @@ unsafe extern "sysv64" {
     fn phoenix_emu_translator_enter(state: *mut GuestState, code: usize) -> BlockExit;
 }
 
-/// Translate one guest block with Phoenix's direct-RAM profile.
-pub fn compile(source: &[u8], pc: u64) -> Result<CompiledBlock, translator_compiler::CompileError> {
+/// Translate one guest block with the direct-RAM profile.
+pub fn compile(source: &[u8], pc: u64) -> Result<CompiledBlock, phoenix_emu_translator::CompileError> {
     let options = Options::new(BlockProfile::ORDINARY, TargetCpu::detect());
-    translator_compiler::compile(source, GuestAddress(pc), &options)
+    phoenix_emu_translator::compile(source, GuestAddress(pc), &options)
 }
 
-/// Copy the architectural guest state into the frame Phoenix's code expects.
+/// Copy the architectural guest state into the frame the translator expects.
 ///
-/// `CpuState` keeps X0..X30 at offset 0 and SP at 248, which matches
-/// `GuestState` for those fields, but the two layouts diverge immediately
-/// after SP (`CpuState.pc` vs `GuestState.nzcv`), so this is an explicit copy
-/// rather than a pointer cast. NEON, FPCR and FPSR are not carried yet: they
-/// live in our `JitContext`, not in `CpuState`, and stage 1 covers GPR blocks.
+/// `CpuState` keeps X0..X30 at offset 0 and SP at 248, matching `GuestState`
+/// for those fields, but the layouts diverge immediately after SP
+/// (`CpuState.pc` vs `GuestState.nzcv`), so this is an explicit copy.
 pub fn to_translator_state(src: &CpuState) -> GuestState {
     let mut dst = GuestState::default();
     dst.x = src.x;
@@ -80,7 +76,7 @@ pub fn to_translator_state(src: &CpuState) -> GuestState {
     dst
 }
 
-/// Apply the register frame Phoenix left back to our `CpuState`.
+/// Apply the register frame the translator left back to our `CpuState`.
 pub fn apply_state(dst: &mut CpuState, src: &GuestState) {
     dst.x = src.x;
     dst.sp = src.sp;
@@ -91,49 +87,119 @@ pub fn apply_state(dst: &mut CpuState, src: &GuestState) {
     dst.excl_val = src.exclusive_value;
 }
 
-/// Map Phoenix's exit tag onto our dispatcher's exit reason.
-///
-/// The five control-flow exits are all ordinary `BlockEnd(pc)` for us: our
-/// dispatcher decides from the guest PC whether to follow a chain or re-enter.
-/// Traps are split by the compiler into `Trap`, which our signal/svc layer
-/// still needs to classify; stage 1 reports them as `Brk` with the raw tag
-/// encoded so no guest state is silently discarded.
-pub fn exit_reason(exit: BlockExit) -> ExitReason {
-    match ExitKind::try_from(exit.kind) {
-        Ok(ExitKind::Fallthrough | ExitKind::Direct | ExitKind::Indirect | ExitKind::Call | ExitKind::Return) => {
-            ExitReason::BlockEnd(exit.next_pc)
-        }
-        Ok(ExitKind::Trap) => ExitReason::Brk(exit.next_pc as u16),
-        Ok(ExitKind::System) => ExitReason::Miss(exit.next_pc),
-        Ok(ExitKind::Clock) => ExitReason::BlockEnd(exit.next_pc),
-        Ok(_) => ExitReason::Unsupported(exit.next_pc as u32),
-        Err(_) => ExitReason::Stop,
+/// Our NEON register file is a byte array of 32 x 16 bytes; the translator's
+/// is 32 pairs of 64-bit halves. Both are little-endian, so copy explicitly
+/// instead of casting (alignment and layout are otherwise different).
+fn load_vregs(from: &[u8; 512], to: &mut GuestState) {
+    for (i, lane) in to.v.iter_mut().enumerate() {
+        let off = i * 16;
+        lane[0] = u64::from_le_bytes(from[off..off + 8].try_into().unwrap());
+        lane[1] = u64::from_le_bytes(from[off + 8..off + 16].try_into().unwrap());
     }
 }
 
-/// A compiled Phoenix block sealed into an RX page, ready to call.
+fn store_vregs(from: &GuestState, to: &mut [u8; 512]) {
+    for (i, lane) in from.v.iter().enumerate() {
+        let off = i * 16;
+        to[off..off + 8].copy_from_slice(&lane[0].to_le_bytes());
+        to[off + 8..off + 16].copy_from_slice(&lane[1].to_le_bytes());
+    }
+}
+
+/// A compiled translator block sealed into an RX page, ready to call.
 pub struct NativeBlock {
     code: CodeBuffer,
     pub native: CompiledBlock,
+    /// Guest PC -> encoded instruction, used to classify System/Trap exits.
+    words: Vec<(u64, u32)>,
 }
 
 impl NativeBlock {
-    pub fn new(native: CompiledBlock) -> Result<Self, JitError> {
+    pub fn new(native: CompiledBlock, source: &[u8]) -> Result<Self, JitError> {
+        let words = native
+            .native
+            .source_map
+            .iter()
+            .filter_map(|(pc, off)| {
+                let off = *off;
+                source.get(off..off.checked_add(4)?)?
+                    .try_into()
+                    .ok()
+                    .map(|word| (pc.0, u32::from_le_bytes(word)))
+            })
+            .collect();
         let code = CodeBuffer::new(&native.native.x86_64_code)?;
-        Ok(Self { code, native })
+        Ok(Self { code, native, words })
     }
 
-    /// Enter the block with a converted `CpuState` and return its exit.
+    pub fn entry_addr(&self) -> usize {
+        self.code.addr()
+    }
+
+    pub fn code_len(&self) -> usize {
+        self.native.native.x86_64_code.len()
+    }
+
+    fn word_at(&self, pc: u64) -> Option<u32> {
+        self.words
+            .iter()
+            .find(|(at, _)| *at == pc)
+            .map(|(_, word)| *word)
+    }
+
+    /// Classify a translator exit, decoding SVC/BRK from the source word when
+    /// the translator reported it as a System or Trap boundary.
+    fn reason(&self, exit: BlockExit, state: &mut CpuState) -> ExitReason {
+        match ExitKind::try_from(exit.kind) {
+            Ok(ExitKind::Fallthrough | ExitKind::Direct | ExitKind::Indirect | ExitKind::Call | ExitKind::Return) => {
+                ExitReason::BlockEnd(exit.next_pc)
+            }
+            Ok(ExitKind::Clock) => ExitReason::BlockEnd(exit.next_pc),
+            Ok(ExitKind::Trap | ExitKind::System) => {
+                let word = self.word_at(exit.next_pc)
+                    .or_else(|| exit.next_pc.checked_sub(4).and_then(|pc| self.word_at(pc)));
+                if let Some(word) = word {
+                    let immediate = ((word >> 5) & 0xffff) as u16;
+                    if word & 0xffe0_001f == 0xd400_0001 {
+                        // Architectural return is the instruction after SVC.
+                        state.pc = exit.next_pc + 4;
+                        return ExitReason::Svc { imm: immediate, ret: state.x[0] as i64 };
+                    }
+                    if word & 0xffe0_001f == 0xd420_0000 {
+                        return ExitReason::Brk(immediate);
+                    }
+                }
+                if std::env::var_os("PHOENIX_TRANSLATOR_DEBUG").is_some() {
+                    eprintln!(
+                        "phoenix-emu-translator: system exit at {:#x} kind={} word={:?}",
+                        exit.next_pc, exit.kind, word
+                    );
+                }
+                ExitReason::Miss(exit.next_pc)
+            }
+            Ok(_) => ExitReason::Unsupported(exit.next_pc as u32),
+            Err(_) => ExitReason::Stop,
+        }
+    }
+
+    /// Enter the block with converted guest state, including NEON registers.
     ///
     /// # Safety
     /// The compiled code must be trusted: a wrong profile could make it write
-    /// outside the guest address space. This bridge pins the ORDINARY profile,
-    /// whose memory accesses are plain guest pointers, as our own emitter does.
-    pub unsafe fn enter(&self, state: &mut CpuState) -> (ExitReason, BlockExit) {
+    /// outside the guest address space. This bridge pins the direct-RAM
+    /// profile, whose memory accesses are plain guest pointers.
+    pub unsafe fn enter(
+        &self,
+        state: &mut CpuState,
+        ctx: &mut JitContext,
+    ) -> (ExitReason, BlockExit) {
         let mut guest = to_translator_state(state);
+        load_vregs(&ctx.vregs, &mut guest);
         let exit = unsafe { phoenix_emu_translator_enter(&mut guest, self.code.addr()) };
         apply_state(state, &guest);
-        (exit_reason(exit), exit)
+        store_vregs(&guest, &mut ctx.vregs);
+        let reason = self.reason(exit, state);
+        (reason, exit)
     }
 }
 
@@ -157,12 +223,29 @@ mod tests {
         // add x0, x0, #1; the ordinary profile exits with next_pc = pc + 4.
         let source = 0x9100_0400u32.to_le_bytes();
         let block = compile(&source, 0x4000).expect("translator must compile ADD imm");
-        let native = NativeBlock::new(block).expect("RX mapping");
+        let native = NativeBlock::new(block, &source).expect("RX mapping");
         let mut state = CpuState::new(0x4000, 0x8000, 0);
+        let mut ctx = JitContext::new(std::ptr::null_mut());
         state.x[0] = 41;
-        let (reason, exit) = unsafe { native.enter(&mut state) };
+        let (reason, exit) = unsafe { native.enter(&mut state, &mut ctx) };
         assert_eq!(state.x[0], 42);
         assert_eq!(exit.next_pc, 0x4004);
         assert!(matches!(reason, ExitReason::BlockEnd(0x4004)));
+    }
+
+    #[test]
+    fn neon_registers_survive_a_translated_block() {
+        let source = 0x9100_0400u32.to_le_bytes();
+        let block = compile(&source, 0x4000).expect("translator must compile ADD imm");
+        let native = NativeBlock::new(block, &source).expect("RX mapping");
+        let mut state = CpuState::new(0x4000, 0x8000, 0);
+        let mut ctx = JitContext::new(std::ptr::null_mut());
+        for i in 0..16 {
+            ctx.vregs[i * 16 + 7] = 0x5a;
+        }
+        let _ = unsafe { native.enter(&mut state, &mut ctx) };
+        for i in 0..16 {
+            assert_eq!(ctx.vregs[i * 16 + 7], 0x5a);
+        }
     }
 }

@@ -119,6 +119,8 @@ pub enum JitError {
     UnknownBlock(GuestVaddr),
     InvalidRegister(u8),
     Unsupported(&'static str),
+    /// The vendored AArch64 translator refused a fallback block.
+    Translator(String),
 }
 
 impl From<iced_x86::IcedError> for JitError {
@@ -239,6 +241,8 @@ pub struct Jit {
     /// Trampolines that unwind the callee-saved frame before entering a
     /// chained block. Kept alive as long as any branch slot points at them.
     trampolines: Vec<Arc<cache::CodeBuffer>>,
+    /// Blocks our decoder could not lower, compiled by phoenix-emu-translator.
+    translator_blocks: HashMap<GuestVaddr, Arc<translator::NativeBlock>>,
     features: CpuFeatures,
     cache_enabled: bool,
 }
@@ -258,6 +262,7 @@ impl Jit {
             blocks: HashMap::new(),
             chained: HashSet::new(),
             trampolines: Vec::new(),
+            translator_blocks: HashMap::new(),
             features: CpuFeatures::detect(),
             cache_enabled: true,
         }
@@ -403,9 +408,39 @@ impl Jit {
         Ok(patched)
     }
 
+    /// Compile a block our decoder cannot lower with the vendored translator.
+    ///
+    /// The block is registered under its guest PC and takes precedence in
+    /// `enter`. It is never chained or AOT-cached: its exit contract is the
+    /// same `BlockEnd(pc)` as an ordinary block, so the existing dispatcher
+    /// keeps owning control flow, syscalls and signals.
+    pub fn compile_translator(&mut self, source: &[u8], pc: GuestVaddr) -> Result<(), JitError> {
+        let compiled = translator::compile(source, pc)
+            .map_err(|e| JitError::Translator(format!("{e:?}")))?;
+        let len = compiled.native.x86_64_code.len();
+        let block = Arc::new(translator::NativeBlock::new(compiled, source)?);
+        self.translator_blocks.insert(pc, block);
+        let _ = len;
+        Ok(())
+    }
+
+    /// Whether the vendored translator already owns this PC.
+    pub fn has_translator(&self, pc: GuestVaddr) -> bool {
+        self.translator_blocks.contains_key(&pc)
+    }
+
+    /// Entry address and byte length of a translated block, for signal lookup.
+    pub fn translator_block_info(&self, pc: GuestVaddr) -> Option<(usize, usize)> {
+        self.translator_blocks.get(&pc).map(|b| (b.entry_addr(), b.code_len()))
+    }
+
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
+        if let Some(block) = self.translator_blocks.get(&pc).cloned() {
+            let (reason, _) = unsafe { block.enter(state, &mut *self.context) };
+            return reason;
+        }
         let Some(h) = self.registry.by_pc.get(&pc) else {
             return ExitReason::Miss(pc);
         };
