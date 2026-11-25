@@ -411,6 +411,8 @@ pub enum IrOp {
     FpScvtf { vd: u8, vn: u8, size: u8 },
     /// UCVTF Dd,Dn: unsigned scalar integer in a vector register to double.
     FpUcvtf { vd: u8, vn: u8, size: u8 },
+    /// FMOV Dd,#imm: expanded scalar FP immediate.
+    FmovScalarImm { vd: u8, bits: u64 },
     /// MVN Vd.8B,Vn.8B: bitwise complement of the low 64 bits.
     NeonMvn8 { vd: u8, vn: u8 },
     /// MVN Vd.<T>, Vn.<T>: bitwise NOT of vector lanes.

@@ -2314,6 +2314,10 @@ impl Emitter {
                 if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
                 else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
             }
+            IrOp::FmovScalarImm { vd, bits } => {
+                a.mov(rax, *bits as i64)?;
+                a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rax)?;
+            }
             IrOp::FpUcvtf { vd, vn, size } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;

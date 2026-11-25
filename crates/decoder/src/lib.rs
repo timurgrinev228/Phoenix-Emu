@@ -1268,6 +1268,17 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         return Some(IrOp::NeonMvn8 { vd: (word & 0x1F) as u8, vn: field(word, 5, 0x1F) as u8 });
     }
 
+    // ---- FMOV Dd,#imm (modified FP immediate) ------------------------------
+    if (word & 0xFFE0_8000) == 0x1E60_8000 {
+        let imm8 = field(word, 13, 0xFF);
+        let a=(imm8>>7)&1; let b=(imm8>>6)&1; let c=(imm8>>5)&1; let d=(imm8>>4)&1;
+        let frac=imm8&0xF;
+        let exp=(((1-b)<<2)|(c<<1)|d) as i32 - 3;
+        let mut val=2f64.powi(exp)*(1.0+frac as f64/16.0);
+        if a!=0 { val=-val; }
+        return Some(IrOp::FmovScalarImm { vd:(word&0x1F) as u8, bits:val.to_bits() });
+    }
+
     // ---- UCVTF: unsigned GPR to scalar FP ---------------------------------
     {
         let bits = word & 0xFFE0_FC00;
@@ -1336,7 +1347,9 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- SHL Vd.<T>, Vn.<T>, #imm -----------------------------------------
-    if (word & 0xFFE0_FC00) == 0x0F00_5400 || (word & 0xFFE0_FC00) == 0x4F00_5400 {
+    if (word & 0xFFE0_FC00) == 0x0F00_5400 || (word & 0xFFE0_FC00) == 0x0F20_5400
+        || (word & 0xFFE0_FC00) == 0x4F00_5400 || (word & 0xFFE0_FC00) == 0x4F20_5400
+        || (word & 0xFFE0_FC00) == 0x6F00_5400 || (word & 0xFFE0_FC00) == 0x6F20_5400 {
         let immh = field(word, 19, 0xF);
         let elem_bytes = if immh & 8 != 0 { 8 } else if immh & 4 != 0 { 4 } else if immh & 2 != 0 { 2 } else { 1 };
         let immb = field(word, 16, 0x7);
@@ -2364,6 +2377,7 @@ mod tests {
         assert!(matches!(d(0x9e790133), IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 }));
         assert!(matches!(d(0x7e61d800), IrOp::FpUcvtf { vd: 0, vn: 0, size: 8 }));
         assert!(matches!(d(0x2e205800), IrOp::NeonMvn8 { vd: 0, vn: 0 }));
+        match d(0x1e649000) { IrOp::FmovScalarImm { vd:0, bits } => assert_eq!(f64::from_bits(bits),10.0), o => panic!("{o:?}") };
         assert!(matches!(d(0x9e630108), IrOp::Ucvtf { vd: 8, rn: 8, wide: true, dbl: true }));
         assert!(matches!(d(0x1e60400f), IrOp::NeonMov { vd: 15, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e62003b), IrOp::Scvtf { vd: 27, rn: 1, wide: false, dbl: true }));
