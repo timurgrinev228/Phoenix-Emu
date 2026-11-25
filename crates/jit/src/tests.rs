@@ -1021,3 +1021,48 @@ fn neon_load_pair_scalar_fp_match_reference() {
     assert_eq!(vreg64(&j, 30), 11.5);
     assert_eq!(vreg64(&j, 28), 22.25);
 }
+
+#[test]
+fn movz_movk_ubfm_exponent_extraction_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut j = Jit::new();
+    state.x[4] = 0x3ff6_6666_6666_6666u64;
+    j.compile(&block(vec![
+        IrOp::Movz { rd: 2, imm: 27307, shift: 32, wide: true },
+        IrOp::Movk { rd: 2, imm: 49177, shift: 48, wide: true },
+        IrOp::AddReg { rd: 2, rn: 4, rm: 2, flags: FlagInfo::default(), wide: true },
+        IrOp::AsrImm { rd: 1, rn: 2, amount: 52, wide: true },
+        IrOp::Ubfm { rd: 3, rn: 2, immr: 45, imms: 51, wide: true },
+    ])).unwrap();
+    j.enter(&mut state);
+    let x2 = state.x[4].wrapping_add((49177u64 << 48) | (27307u64 << 32));
+    assert_eq!(state.x[2], x2, "x2 got={:#x}", state.x[2]);
+    assert_eq!(state.x[1], (x2 as i64 >> 52) as u64, "x1");
+    let ubfm = ((x2 >> (45 & 63)) & ((1u64 << (51 - 45 + 1)) - 1));
+    assert_eq!(state.x[3], ubfm, "ubfm got={:#x} want={:#x}", state.x[3], ubfm);
+}
+
+#[test]
+fn fmov_scalar_imm_negative_one_matches_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut j = Jit::new();
+    j.compile(&block(vec![IrOp::FmovScalarImm { vd: 31, bits: (-1.0f64).to_bits() }])).unwrap();
+    j.enter(&mut state);
+    assert_eq!(vreg64(&j, 31), -1.0);
+}
+
+#[test]
+fn scvtf_w32_signed_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    for v in [0u64, 1, 65, 0x7fffffff, 0xffffffff] {
+        let mut j = Jit::new();
+        state.x[1] = v;
+        j.compile(&block(vec![IrOp::Scvtf { vd: 27, rn: 1, wide: false, dbl: true }])).unwrap();
+        j.enter(&mut state);
+        let expect = (v as u32 as i32) as f64;
+        assert_eq!(vreg64(&j, 27), expect, "v={v:#x}");
+    }
+}
