@@ -166,7 +166,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::EXIT => Forward { host_nr: raw::SYS_EXIT, name: "exit" },
         g::EXIT_GROUP => Forward { host_nr: raw::SYS_EXIT_GROUP, name: "exit_group" },
         g::GETPID => Forward { host_nr: raw::SYS_GETPID, name: "getpid" },
-        g::TGKILL => Forward { host_nr: raw::SYS_TGKILL, name: "tgkill" },
+        g::TGKILL => Translate { name: "tgkill" },
         g::SETSID => Forward { host_nr: raw::SYS_SETSID, name: "setsid" },
         g::GETTID => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
         g::CLOCK_GETTIME => Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" },
@@ -230,7 +230,13 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "sysinfo" => raw::syscall1(raw::SYS_SYSINFO, a[0]),
             "madvise" => 0,
             "setsid" => raw::syscall0(raw::SYS_SETSID),
-            "tgkill" => raw::syscall3(raw::SYS_TGKILL, a[0], a[1], a[2]),
+            "tgkill" => {
+                // The signal is delivered synchronously while we are still in
+                // host code (after svc), so the host RIP is outside JIT code.
+                // Mark it as guest-raised before forwarding.
+                state::set_guest_raised_signal(a[2] as i32);
+                raw::syscall3(raw::SYS_TGKILL, a[0], a[1], a[2])
+            },
             "uname" => handle_uname(a),
             "readlinkat" => handle_readlinkat(a),
             "brk" => handle_brk(a[0]),

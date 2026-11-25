@@ -132,6 +132,7 @@ fn print_help() {
 // main loop is suspended, which must not create a data race.
 static JIT_PTR: AtomicPtr<Jit> = AtomicPtr::new(ptr::null_mut());
 static CTX_PTR: AtomicPtr<CpuState> = AtomicPtr::new(ptr::null_mut());
+static IMAGE_PTR: AtomicPtr<LoadedImage> = AtomicPtr::new(ptr::null_mut());
 
 /// One published code range. All fields are atomic so a signal handler can
 /// read them without a data race while the writer replaces a slot.
@@ -296,6 +297,14 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
     loop {
         let jit = &mut *JIT_PTR.load(Ordering::Acquire);
         let ctx = &mut *CTX_PTR.load(Ordering::Acquire);
+        if jit.lookup(ctx.pc).is_none() {
+            // A guest signal handler may start at a PC that was never reached
+            // by normal dispatch; compile it before entering generated code.
+            if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, ctx.pc) {
+                eprintln!("phoenix-emu: signal resume: compile at {:#x}: {e}", ctx.pc);
+                std::process::exit(1);
+            }
+        }
         match jit.enter(ctx) {
             ExitReason::Stop | ExitReason::Hlt(_) | ExitReason::Brk(_) => break,
             // The JIT publishes the post-SVC PC in CpuState.pc.
@@ -465,6 +474,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     // Own the JIT through a raw pointer: signal callbacks also hold this
     // address, so keeping a second Rust reference in scope would be aliasing
     // undefined behaviour. Publish the pointers only after initialization.
+    IMAGE_PTR.store(image as *const LoadedImage as *mut LoadedImage, Ordering::Release);
     let jit_ptr = Box::into_raw(Box::new(Jit::new()));
     unsafe {
         (*jit_ptr).set_syscall_handler(syscall_shim);

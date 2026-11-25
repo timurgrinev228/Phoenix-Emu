@@ -201,10 +201,10 @@ pub extern "C" fn fault_handler(
         state::log_u64(if ctx.is_null() { 0 } else { unsafe { (*ctx).sp } });
         state::log_str("\n");
     }
-    if lookup != 0 {
-        // Only a fault whose host RIP is inside a registered generated-code
-        // range can be a guest signal. Everything else is a host bug and must
-        // crash honestly instead of reaching a guest handler.
+    let raised = state::take_guest_raised_signal();    if lookup != 0 && raised != signo {
+        // Only a fault whose host RIP is inside JIT code, or a signal raised
+        // by a guest syscall, can be delivered to a guest handler. Everything
+        // else is a host bug and must crash honestly.
         state::log_str("phoenix-emu-sys: host fault outside JIT code\n");
         restore_default_and_reraise(signo);
         return;

@@ -9,7 +9,7 @@ use crate::layout::{GuestUContext, KernelUContext};
 use crate::raw;
 use ir::CpuState;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 /// Result of a host-PC → guest-PC lookup performed by the JIT owner.
 #[repr(C)]
@@ -86,6 +86,21 @@ pub fn set_sigreturn_context(ctx: *mut CpuState) {
 #[inline]
 pub fn sigreturn_context() -> *mut CpuState {
     CURRENT_SIGRETURN_CTX.with(|c| c.get()) as *mut CpuState
+}
+
+/// Signal raised by a guest `tgkill`/`kill`/`raise` while a host syscall is
+/// executing. A host signal arriving with this marker belongs to the guest;
+/// everything else with a host RIP outside JIT code is a real host fault.
+static GUEST_RAISED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+#[inline]
+pub fn set_guest_raised_signal(sig: i32) {
+    GUEST_RAISED_SIGNAL.store(sig, Ordering::Release);
+}
+
+#[inline]
+pub fn take_guest_raised_signal() -> i32 {
+    GUEST_RAISED_SIGNAL.swap(0, Ordering::AcqRel)
 }
 
 // Guest signal dispositions installed through `rt_sigaction`.
