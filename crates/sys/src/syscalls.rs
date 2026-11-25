@@ -425,6 +425,17 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
             return owned.into_raw_fd() as i64;
         }
     }
+    if is_fdcwd(a[0]) && cstr.to_bytes() == b"/proc/self/maps" {
+        if let Some(data) = virtual_content("/proc/self/maps") {
+            let fd = raw::syscall3(raw::SYS_MEMFD_CREATE, b"phoenix-maps\0".as_ptr() as u64, 0, 0);
+            if fd >= 0 {
+                let n = raw::syscall3(raw::SYS_WRITE, fd as u64, data.as_ptr() as u64, data.len() as u64);
+                raw::syscall3(raw::SYS_LSEEK, fd as u64, 0, 0);
+                if n == data.len() as i64 { return fd; }
+                raw::syscall1(raw::SYS_CLOSE, fd as u64);
+            }
+        }
+    }
     if is_fdcwd(a[0]) {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
             let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
