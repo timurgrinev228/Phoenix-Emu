@@ -777,3 +777,41 @@ fn memcmpeq_tail_returns_zero_for_equal_buffers() {
 
 
 
+
+#[test]
+fn new_fp_ops_match_reference() {
+    use ir::{IrOp, Cond};
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    // u64 -> double
+    for v in [0u64, 6, 1000, u64::MAX] {
+        state.x[0] = v;
+        let mut j = Jit::new();
+        j.compile(&block(vec![IrOp::Ucvtf { vd: 1, rn: 0, wide: true, dbl: true }])).unwrap();
+        j.enter(&mut state);
+        let got = f64::from_bits(u64::from_le_bytes(j.context.vregs[16..24].try_into().unwrap()));
+        assert_eq!(got, v as f64, "ucvtf v={v}");
+    }
+    // i64 -> double
+    for v in [-1000i64, 0, 6, 7] {
+        state.x[0] = v as u64;
+        let mut j = Jit::new();
+        j.compile(&block(vec![IrOp::Scvtf { vd: 1, rn: 0, wide: true, dbl: true }])).unwrap();
+        j.enter(&mut state);
+        let got = f64::from_bits(u64::from_le_bytes(j.context.vregs[16..24].try_into().unwrap()));
+        assert_eq!(got, v as f64, "scvtf v={v}");
+    }
+    // fmul/fadd/fsub/fdiv/fneg
+    for (op, a, b, expect) in [
+        (0u8, 6.0f64, 3.0f64, 18.0f64), (1, 6.0, 3.0, 9.0), (2, 6.0, 3.0, 3.0), (3, 6.0, 3.0, 2.0),
+    ] {
+        let mut j = Jit::new();
+        j.context.vregs[16..24].copy_from_slice(&a.to_bits().to_le_bytes());
+        j.context.vregs[32..40].copy_from_slice(&b.to_bits().to_le_bytes());
+        let i = match op { 0 => IrOp::Fmul { vd: 1, vn: 1, vm: 2, size: 8 }, 1 => IrOp::Fadd { vd: 1, vn: 1, vm: 2, size: 8 }, 2 => IrOp::Fsub { vd: 1, vn: 1, vm: 2, size: 8 }, _ => IrOp::Fdiv { vd: 1, vn: 1, vm: 2, size: 8 } };
+        j.compile(&block(vec![i])).unwrap(); j.enter(&mut state);
+        let got = f64::from_bits(u64::from_le_bytes(j.context.vregs[16..24].try_into().unwrap()));
+        assert_eq!(got, expect, "fp op {op}");
+    }
+}
