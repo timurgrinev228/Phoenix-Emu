@@ -33,6 +33,7 @@ pub const SYS_CLOSE_RANGE: u64 = 436;
 pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_SYSINFO: u64 = 99;
 pub const SYS_READLINKAT: u64 = 267;
+pub const SYS_MADVISE: u64 = 28;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_EVENTFD2: u64 = 290;
 pub const SYS_TGKILL: u64 = 234;

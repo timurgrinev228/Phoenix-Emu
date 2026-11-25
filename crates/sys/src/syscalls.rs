@@ -228,7 +228,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "rseq" => -(ENOSYS as i64),
             "prlimit64" => -(ENOSYS as i64),
             "sysinfo" => raw::syscall1(raw::SYS_SYSINFO, a[0]),
-            "madvise" => 0,
+            "madvise" => raw::syscall3(raw::SYS_MADVISE, a[0], a[1], a[2]),
             "setsid" => raw::syscall0(raw::SYS_SETSID),
             "tgkill" => {
                 // The signal is delivered synchronously while we are still in
