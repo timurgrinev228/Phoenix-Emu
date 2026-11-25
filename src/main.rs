@@ -297,6 +297,10 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
     loop {
         let jit = &mut *JIT_PTR.load(Ordering::Acquire);
         let ctx = &mut *CTX_PTR.load(Ordering::Acquire);
+        // A signal handler returns via X30 (the synthetic restorer). Stale
+        // software-RAS entries from the interrupted call chain would send its
+        // `ret` back to the abort call site instead.
+        jit.clear_ras();
         if jit.lookup(ctx.pc).is_none() {
             // A guest signal handler may start at a PC that was never reached
             // by normal dispatch; compile it before entering generated code.

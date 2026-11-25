@@ -246,7 +246,6 @@ pub extern "C" fn fault_handler(
         // AArch64 kernels put the sigreturn restorer in LR so that the
         // handler's `ret` enters rt_sigreturn. Without this the guest returns
         // to whatever LR the faulting code happened to hold.
-        let restorer = state::guest_restorer();
         if restorer != 0 {
             c.x[30] = restorer;
         }
@@ -298,8 +297,16 @@ fn restore_default_and_reraise(signo: i32) {
 /// Returns 0 on success or a negative errno.
 pub unsafe fn handle_rt_sigreturn(ctx: *mut CpuState) -> i64 {
     state::set_sigreturn_context(ctx);
-    let frame_sp = (*ctx).sp;
-    let uc_addr = frame_sp + GUEST_SIGINFO_SIZE as u64;
+    // The handler normally adjusts SP in its prologue, so deriving the frame
+    // from the current SP lands 0x40 bytes too low. Use the address recorded
+    // when the frame was synthesized; fall back to the SP-relative form only
+    // for frames installed by the guest itself.
+    let saved = state::last_guest_ucontext();
+    let uc_addr = if saved != 0 {
+        saved
+    } else {
+        (*ctx).sp + GUEST_SIGINFO_SIZE as u64
+    };
     let mut uc = core::mem::zeroed::<GuestUContext>();
     if memory::read_guest(
         uc_addr,

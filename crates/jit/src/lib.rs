@@ -363,6 +363,7 @@ impl Jit {
     }
 
     pub fn pop_ras(&mut self) -> Option<u64> { self.context.pop_ras() }
+    pub fn clear_ras(&mut self) { self.context.clear_ras(); }
 
     pub fn lookup(&self, guest_pc: GuestVaddr) -> Option<&CompiledBlock> {
         self.blocks.get(&guest_pc)

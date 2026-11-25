@@ -1811,6 +1811,12 @@ impl Emitter {
             }
             IrOp::Svc { imm } => {
                 self.spill_all(&mut a)?;
+                // Publish the instruction after the SVC *before* the helper
+                // call. A guest signal raised from inside a syscall builds its
+                // frame from CpuState.pc; publishing afterwards resumed at the
+                // SVC itself and re-executed abort forever.
+                a.mov(rax, self.cur_pc.wrapping_add(4))?;
+                a.mov(gs(OFF_PC), rax)?;
                 a.mov(rdi, r15)?;
                 // AArch64 Linux takes the syscall number from X8, not from the
                 // SVC immediate (which is zero for the normal syscall path).
@@ -1818,11 +1824,6 @@ impl Emitter {
                 self.call_helper(&mut a, CTX_SYSCALL_FN)?;
                 a.mov(gs(CpuState::reg_offset(0)), rax)?; // X0 = return value
                 self.reload_all(&mut a)?; // rbx is reloaded with guest X0
-                // Publish the instruction after the SVC. The old dispatcher
-                // blindly did pc += 4 from the block start, which skipped the
-                // wrong number of instructions when the SVC was not first.
-                a.mov(rax, self.cur_pc.wrapping_add(4))?;
-                a.mov(gs(OFF_PC), rax)?;
                 let reason = exit::SVC | ((*imm as u64) << 32);
                 // ExitInfo.rdx must carry the syscall result as well: the
                 // constant 0 here used to make ExitReason::Svc.ret always 0.
