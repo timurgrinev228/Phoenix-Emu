@@ -1033,6 +1033,7 @@ fn main() {
                 (s.guest_base, s.guest_base + s.len as u64);
         }
     }
+    sys::set_guest_stack_range(image.stack_top - 8 * 1024 * 1024, image.stack_top);
     let state = Box::new(image.cpu_state());
     let code = run_image(state, &image);
     std::process::exit(code);
