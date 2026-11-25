@@ -63,6 +63,15 @@ fn virtual_files() -> &'static Mutex<HashMap<u64, VirtualFile>> {
     VIRTUAL_FILES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 static GUEST_CMDLINE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+static GUEST_STACK_RANGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static STACK_TOP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Publish the guest stack mapping so /proc/self/maps can describe the
+/// `[stack]` row that glibc scans in pthread_attr_getstack().
+pub fn set_guest_stack_range(base: u64, top: u64) {
+    GUEST_STACK_RANGE.store(base, std::sync::atomic::Ordering::Relaxed);
+    STACK_TOP.store(top, std::sync::atomic::Ordering::Relaxed);
+}
 static GUEST_EXE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 /// Tell the syscall layer which executable and argv the *guest* believes it
@@ -92,10 +101,16 @@ fn virtual_content(path: &str) -> Option<Vec<u8>> {
         "/proc/self/exe" => {
             return Some(GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner()).clone())
         }
-        "/proc/self/maps" => format!(
-            "00400000-00439000 r-xp 00000000 00:00 0 {}\n",
-            String::from_utf8_lossy(&GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner())).to_string()
-        ),
+        "/proc/self/maps" => {
+            let exe = String::from_utf8_lossy(&GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner())).to_string();
+            let mut out = format!("00400000-00439000 r-xp 00000000 00:00 0 {exe}\n");
+            let base = GUEST_STACK_RANGE.load(std::sync::atomic::Ordering::Relaxed);
+            let top = STACK_TOP.load(std::sync::atomic::Ordering::Relaxed);
+            if base != 0 && top > base {
+                out.push_str(&format!("{base:x}-{top:x} rw-p 00000000 00:00 0 [stack]\n"));
+            }
+            out
+        }
         "/proc/self/auxv" => String::new(),
         "/proc/cpuinfo" => "Processor\t: ARMv8-A\nHardware\t: ARMv8\nFlags\t: fp asimd crc32 atomics\n".to_string(),
         "/proc/version" => "Linux version 6.6.0-aarch64\n".to_string(),
@@ -492,6 +507,25 @@ fn host_stat_to_guest(h: &rustix::fs::Stat) -> GuestStat {
 }
 
 unsafe fn handle_fstat(fd: i32, out: u64) -> i64 {
+    let vfd = fd as u64;
+    if vfd >= VIRTUAL_FD_BASE && vfd < VIRTUAL_FD_BASE + 0x1000 {
+        let files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+        let Some(v) = files.get(&vfd) else { return -(9i64) };
+        let len = v.data.len() as i64;
+        let g = GuestStat {
+            st_dev: 0, st_ino: vfd, st_mode: 0o100644, st_nlink: 1,
+            st_uid: 0, st_gid: 0, st_rdev: 0, _pad1: 0,
+            st_size: len, st_blksize: 4096, _pad2: 0,
+            st_blocks: (len + 511) / 512,
+            st_atime: 0, st_atime_nsec: 0, st_mtime: 0, st_mtime_nsec: 0,
+            st_ctime: 0, st_ctime_nsec: 0, _unused4: 0, _unused5: 0,
+        };
+        if memory::write_guest(out, &g as *const GuestStat as *const u8, core::mem::size_of::<GuestStat>()) != 0 {
+            return -(14i64);
+        }
+        return 0;
+    }
+    if vfd >= VIRTUAL_FD_BASE { return -(9i64); }
     let h = match rustix::fs::fstat(BorrowedFd::borrow_raw(fd)) {
         Ok(s) => s,
         Err(e) => return -(e.raw_os_error() as i64),
