@@ -454,3 +454,21 @@ pub extern "C" fn phoenix_fcvtzu(x: f64, single: u64) -> u64 {
 pub extern "C" fn phoenix_ucvtf(x: u64, single: u64) -> f64 {
     if single != 0 { (x as u32) as f32 as f64 } else { x as f64 }
 }
+
+#[no_mangle]
+pub extern "C" fn phoenix_ccmp_reg(
+    x: u64, y: u64, fallback: u32, flags: u32,
+) -> u32 {
+    let taken = flags & 1;
+    let wide = (flags & 2) != 0;
+    if taken == 0 { return fallback; }
+    let (a, b) = if wide { (x, y) } else { (x as u32 as u64, y as u32 as u64) };
+    let (res, carry) = if wide {
+        (a.wrapping_sub(b), a >= b)
+    } else {
+        ((a as u32).wrapping_sub(b as u32) as u64, (a as u32) >= (b as u32))
+    };
+    let n = ((res >> 63) & 1) as u32;
+    let z = if res == 0 { 1 } else { 0 };
+    (n << 3) | (z << 2) | ((carry as u32) << 1)
+}

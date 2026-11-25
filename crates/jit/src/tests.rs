@@ -883,3 +883,55 @@ fn arraylist_capacity_sequence_matches_reference() {
         assert_eq!(st.x[8], expect, "raw={raw:#x} got={:#x}", st.x[8]);
     }
 }
+
+#[test]
+fn fmov_from_gpr_80_fmul_and_fcvtzu_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut j = Jit::new();
+    j.context.vregs[0..8].copy_from_slice(&1.4f64.to_bits().to_le_bytes());
+    j.compile(&block(vec![
+        IrOp::Movz { rd: 8, imm: 16468, shift: 48, wide: true },
+        IrOp::FmovFromGpr { vd: 8, rn: 8, wide: true },
+        IrOp::Fmul { vd: 9, vn: 0, vm: 8, size: 8 },
+        IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 },
+    ])).unwrap();
+    j.enter(&mut state);
+    assert_eq!(state.x[19], 112, "80.0*1.4 -> 112");
+}
+
+#[test]
+fn cmp_hi_then_csel_matches_reference() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    st.x[0]=0x50; st.x[1]=0x7de0; st.x[4]=1;
+    let mut j=Jit::new();
+    j.compile(&block(vec![
+        IrOp::Cmp { rn: 0, rm: 1, wide: true, shift_kind: 0, amount: 0, negate: false },
+        IrOp::Csel { rd: 3, rn: 4, rm: 0, cond: ir::Cond::Hi },
+    ])).unwrap();
+    j.enter(&mut st);
+    assert_eq!(st.x[3], 0x50);
+}
+
+#[test]
+fn ccmp_reg_ls_then_b_hi_matches_reference() {
+    use ir::Cond;
+    for (a, b, c, expect) in [
+        (0x50u64, 0x7de0u64, 0x100000186a0u64, 0x50u64),
+        (0x100000186a0u64, 0x7de0, 0x50, 1),
+        (0x7de0, 0x50, 0x100000186a0, 1),
+    ] {
+        let mut st = CpuState::new(0x1000, 0x8000, 0);
+        unsafe { sys::set_gs_base(&st).unwrap() };
+        st.x[0]=a; st.x[1]=b; st.x[2]=c; st.x[4]=1;
+        let mut j=Jit::new();
+        j.compile(&block(vec![
+            IrOp::Cmp { rn: 0, rm: 1, wide: true, shift_kind: 0, amount: 0, negate: false },
+            IrOp::CcmpReg { rn: 0, rm: 2, nzcv: 2, cond: Cond::Ls, wide: true, negate: false },
+            IrOp::Csel { rd: 3, rn: 4, rm: 0, cond: Cond::Hi },
+        ])).unwrap();
+        j.enter(&mut st);
+        assert_eq!(st.x[3], expect, "a={a:#x} b={b:#x} c={c:#x}");
+    }
+}

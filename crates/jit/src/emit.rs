@@ -1411,35 +1411,30 @@ impl Emitter {
                 self.carry_inverted = true;
             }
             IrOp::CcmpReg { rn, rm, nzcv, cond, wide, negate } => {
-                // Same semantics as CCMP (immediate), but the second operand
-                // is a register. glibc's ELF-header check uses this form to
-                // accept both SYSV and GNU OSABI values; treating Rm as an
-                // immediate compared against #1 rejected every AArch64 DSO.
+                // Evaluate the condition from the live host flags (CMP/CCMP
+                // leave an inverted carry), then compute the new guest NZCV in
+                // a helper. Keep the helper's arguments in caller-saved regs
+                // that are not hot guest-register caches: R8/R9 hold X3/X4.
                 let saved = self.begin_clobber(&mut a)?;
                 if saved { self.restore_flags(&mut a)?; }
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(ecx, al)?;
-                let mut compare = a.create_label();
-                let mut done = a.create_label();
+                if *wide { a.or(ecx, 2i32)?; }
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
                 a.mov(rdx, y)?;
                 if *negate { a.neg(rdx)?; }
-                a.test(ecx, ecx)?;
-                a.jnz(compare)?;
-                a.mov(eax, *nzcv as u32)?;
+                a.mov(rdi, rax)?;
+                a.mov(rsi, rdx)?;
+                a.mov(edx, *nzcv as i32)?;
+                extern "C" { fn phoenix_ccmp_reg(x: u64, y: u64, fallback: u32, flags: u32) -> u32; }
+                a.sub(rsp, 8i32)?;
+                a.mov(rax, phoenix_ccmp_reg as *const () as usize as i64)?;
+                a.call(rax)?;
+                a.add(rsp, 8i32)?;
                 a.mov(gs32(OFF_NZCV), eax)?;
                 self.flags_from_nzcv(&mut a, true)?;
-                a.jmp(done)?;
-                a.set_label(&mut compare)?;
-                if *wide {
-                    a.cmp(rax, rdx)?;
-                } else {
-                    a.cmp(eax, edx)?;
-                }
-                a.set_label(&mut done)?;
-                a.nop()?;
                 self.flags_live = true;
                 self.carry_inverted = true;
             }

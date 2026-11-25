@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Bump whenever the serialized layout, the cache key or the emitter changes.
-pub(crate) const FORMAT_VERSION: u32 = 165;
+pub(crate) const FORMAT_VERSION: u32 = 166;
 
 /// Length of the blake3 digest prepended to each cache file.
 const CHECKSUM_LEN: usize = 32;
