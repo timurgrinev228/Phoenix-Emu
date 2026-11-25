@@ -134,7 +134,7 @@ pub enum SyscallAction {
 pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
     use SyscallAction::*;
     Some(match nr {
-        g::READ => Forward { host_nr: raw::SYS_READ, name: "read" },
+        g::READ => Translate { name: "read" },
         g::WRITE => Forward { host_nr: raw::SYS_WRITE, name: "write" },
         g::READV => Forward { host_nr: raw::SYS_READV, name: "readv" },
         g::WRITEV => Forward { host_nr: raw::SYS_WRITEV, name: "writev" },
@@ -948,7 +948,7 @@ mod tests {
     fn mapping_table_covers_ir_constants() {
         use ir::syscalls as g;
         let pairs = [
-            (g::READ, Some(SyscallAction::Forward { host_nr: 0, name: "read" })),
+            (g::READ, Some(SyscallAction::Translate { name: "read" })),
             (g::WRITE, Some(SyscallAction::Forward { host_nr: 1, name: "write" })),
             (g::OPENAT, Some(SyscallAction::Translate { name: "openat" })),
             (g::CLOSE, Some(SyscallAction::Translate { name: "close" })),
