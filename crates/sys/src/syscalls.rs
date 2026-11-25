@@ -318,7 +318,7 @@ unsafe fn handle_uname(a: &[u64; 6]) -> i64 {
     for (off, text) in [
         (0usize, b"Linux".as_slice()),
         (65, b"phoenix-emu".as_slice()),
-        (130, b"6.6.0-aarch64".as_slice()),
+        (130, b"6.6.0".as_slice()),
         (195, b"#1 SMP PREEMPT".as_slice()),
         (260, b"aarch64".as_slice()),
     ] {
