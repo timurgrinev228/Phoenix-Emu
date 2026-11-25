@@ -2304,6 +2304,23 @@ impl Emitter {
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
+            IrOp::Fabs { vd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.movq(xmm0, qword_ptr(r14 + src))?;
+                if *size == 8 {
+                    a.mov(rax, 0x7fff_ffff_ffff_ffffu64)?;
+                    a.movq(xmm1, rax)?;
+                    a.pand(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.mov(eax, 0x7fff_ffffu32)?;
+                    a.movd(xmm1, eax)?;
+                    a.pand(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
             IrOp::Frint { vd, vn, size, mode } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;

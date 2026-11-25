@@ -370,6 +370,7 @@ pub enum IrOp {
     Frintz { vd: u8, vn: u8, size: u8 },
     /// FRINTM/FINTRINTA etc: round scalar FP by mode (0=floor,1=ceil,2=trunc).
     Frint { vd: u8, vn: u8, size: u8, mode: u8 },
+    Fabs { vd: u8, vn: u8, size: u8 },
     /// FCVTZS: scalar FP to signed integer GPR.
     Fcvtzs { rd: RegIndex, vn: u8, size: u8, wide: bool, mode: u8 },
     /// FCVTZU: scalar FP to unsigned integer GPR.

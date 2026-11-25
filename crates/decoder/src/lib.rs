@@ -1439,6 +1439,15 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- FABS: scalar FP absolute value -----------------------------------
+    if (word & 0xFFFF_FC00) == 0x1E60_C000 || (word & 0xFFFF_FC00) == 0x1E20_C000 {
+        return Some(IrOp::Fabs {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFFF_FC00) == 0x1E60_C000 { 8 } else { 4 },
+        });
+    }
+
     // ---- FCVT*S: FP scalar to signed GPR ----------------------------------
     // 9E6x/9E7x (x dest) and 1E2x/1E3x (w dest) cover all rounding modes.
     if let Some(mode) = match word & 0xFFFF_FC00 {
@@ -2427,6 +2436,7 @@ mod tests {
         assert!(matches!(d(0x4ddfc180), IrOp::NeonLd1R { vt: 0, elem_bytes: 1, post: true, .. }));
         assert!(matches!(d(0x0f809020), IrOp::NeonFmulElem { vd: 0, vn: 1, vm: 0, lane: 0, elem_bytes: 4 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));
+        assert!(matches!(d(0x1e60c01e), IrOp::Fabs { vd: 30, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e6643dd), IrOp::Frint { vd: 29, vn: 30, size: 8, mode: 3 }));
         assert!(matches!(d(0x1e644020), IrOp::Frint { vd: 0, vn: 1, size: 8, mode: 4 }));
         assert!(matches!(d(0x1e654000), IrOp::Frint { vd: 0, vn: 0, size: 8, mode: 0 }));

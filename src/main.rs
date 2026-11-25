@@ -968,8 +968,16 @@ fn main() {
     trace!("guest: {} {:?}", target.display(), opts.args);
     // AArch64 dynamic loaders need to find guest libraries, not host x86-64
     // ones. The cross sysroot installed on this machine is a useful fallback.
-    if Path::new("/usr/aarch64-linux-gnu/lib").is_dir() {
-        let extra = "/usr/aarch64-linux-gnu/lib";
+    // Prefer the sysroot next to the AArch64 loader the caller selected. The
+    // loader is the authoritative source for which sysroot the guest uses.
+    let extra = std::env::var_os("PHOENIX_EMU_LOADER")
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .filter(|d| d.is_dir())
+        .map(|d| d.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/usr/aarch64-linux-gnu/lib".to_string());
+    if Path::new(&extra).is_dir() {
+        let extra = extra.as_str();
         let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
         let merged = if current.is_empty() || current.split(':').any(|p| p == extra) {
             extra.to_string()
