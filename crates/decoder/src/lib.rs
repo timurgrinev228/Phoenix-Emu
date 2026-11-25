@@ -1269,7 +1269,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- FMOV Dd,#imm (modified FP immediate) ------------------------------
-    if (word & 0xFFE0_8000) == 0x1E60_8000 {
+    if (word & 0xFFE0_1FE0) == 0x1E60_1000 {
         let imm8 = field(word, 13, 0xFF);
         let a=(imm8>>7)&1; let b=(imm8>>6)&1; let c=(imm8>>5)&1; let d=(imm8>>4)&1;
         let frac=imm8&0xF;
@@ -1436,23 +1436,44 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
-    // ---- FCVTZS: FP scalar to signed GPR ----------------------------------
-    if (word & 0xFFFF_FC00) == 0x1E78_0000 || (word & 0xFFFF_FC00) == 0x1E79_0000 {
+    // ---- FCVT*S: FP scalar to signed GPR ----------------------------------
+    // 9E6x/9E7x (x dest) and 1E2x/1E3x (w dest) cover all rounding modes.
+    if let Some(mode) = match word & 0xFFFF_FC00 {
+        0x1E60_0000 | 0x9E60_0000 => Some(1u8), // FCVTNS: nearest ties-even -> use round
+        0x1E64_0000 | 0x9E64_0000 => Some(1),   // FCVTAS: nearest ties-away
+        0x1E68_0000 | 0x9E68_0000 => Some(2),   // FCVTPS: ceiling
+        0x1E70_0000 | 0x9E70_0000 => Some(3),   // FCVTMS: floor
+        0x1E78_0000 | 0x9E78_0000 => Some(0),   // FCVTZS: truncate
+        _ => None,
+    } {
         return Some(IrOp::Fcvtzs {
             rd: (word & 0x1F) as RegIndex,
             vn: field(word, 5, 0x1F) as u8,
-            size: if (word & 0xFFFF_FC00) == 0x1E78_0000 { 8 } else { 4 },
-            wide: false,
+            size: if (word >> 22) & 1 != 0 { 8 } else { 4 },
+            wide: (word & 0x8000_0000) != 0,
+            mode,
         });
     }
 
-    // ---- FRINTM/FRINTP/FRINTZ etc -----------------------------------------
-    if (word & 0xFFFF_FC00) == 0x1E65_4000 || (word & 0xFFFF_FC00) == 0x1E25_4000 {
+    // ---- FRINT* (scalar) ---------------------------------------------------
+    // Each rounding mode has its own fixed 0xFFFFFC00 base; the low Rd/Rn
+    // bits are the only variable part. FRINTN is ties-to-even, FRINTA is
+    // ties-away; the helper maps the mode numbers used below.
+    if let Some(mode) = match word & 0xFFFF_FC00 {
+        0x1E64_4000 | 0x1E24_4000 => Some(4u8), // FRINTN
+        0x1E64_C000 | 0x1E24_C000 => Some(1),   // FRINTP
+        0x1E65_4000 | 0x1E25_4000 => Some(0),   // FRINTM
+        0x1E65_C000 | 0x1E25_C000 => Some(2),   // FRINTZ
+        0x1E66_4000 | 0x1E26_4000 => Some(3),   // FRINTA
+        0x1E67_4000 | 0x1E27_4000 => Some(5),   // FRINTX
+        0x1E67_C000 | 0x1E27_C000 => Some(4),   // FRINTI
+        _ => None,
+    } {
         return Some(IrOp::Frint {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
-            size: if (word & 0xFFFF_FC00) == 0x1E65_4000 { 8 } else { 4 },
-            mode: 0,
+            size: if (word >> 22) & 1 != 0 { 8 } else { 4 },
+            mode,
         });
     }
 
@@ -2377,7 +2398,10 @@ mod tests {
         assert!(matches!(d(0x9e790133), IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 }));
         assert!(matches!(d(0x7e61d800), IrOp::FpUcvtf { vd: 0, vn: 0, size: 8 }));
         assert!(matches!(d(0x2e205800), IrOp::NeonMvn8 { vd: 0, vn: 0 }));
-        match d(0x1e649000) { IrOp::FmovScalarImm { vd:0, bits } => assert_eq!(f64::from_bits(bits),10.0), o => panic!("{o:?}") };
+        for (w, expect) in [(0x1e6e1000u32, 1.0f64), (0x1e649000, 10.0), (0x1e6c1000, 0.5), (0x1e601000, 2.0)] {
+            match d(w) { IrOp::FmovScalarImm { vd:0, bits } => assert_eq!(f64::from_bits(bits), expect, "w={w:#x}"), o => panic!("w={w:#x}: {o:?}") };
+        }
+        assert!(!matches!(d(0x1e662820), IrOp::FmovScalarImm { .. }), "FADD must not decode as FMOV imm");
         assert!(matches!(d(0x9e630108), IrOp::Ucvtf { vd: 8, rn: 8, wide: true, dbl: true }));
         assert!(matches!(d(0x1e60400f), IrOp::NeonMov { vd: 15, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e62003b), IrOp::Scvtf { vd: 27, rn: 1, wide: false, dbl: true }));
@@ -2400,8 +2424,11 @@ mod tests {
         assert!(matches!(d(0x4ddfc180), IrOp::NeonLd1R { vt: 0, elem_bytes: 1, post: true, .. }));
         assert!(matches!(d(0x0f809020), IrOp::NeonFmulElem { vd: 0, vn: 1, vm: 0, lane: 0, elem_bytes: 4 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));
+        assert!(matches!(d(0x1e6643dd), IrOp::Frint { vd: 29, vn: 30, size: 8, mode: 3 }));
+        assert!(matches!(d(0x1e644020), IrOp::Frint { vd: 0, vn: 1, size: 8, mode: 4 }));
         assert!(matches!(d(0x1e654000), IrOp::Frint { vd: 0, vn: 0, size: 8, mode: 0 }));
-        assert!(matches!(d(0x1e780028), IrOp::Fcvtzs { rd: 8, vn: 1, size: 8, wide: false }));
+        assert!(matches!(d(0x1e780028), IrOp::Fcvtzs { rd: 8, vn: 1, size: 8, wide: false, mode: 0 }));
+        assert!(matches!(d(0x9e6403c5), IrOp::Fcvtzs { rd: 5, vn: 30, wide: true, mode: 1, .. }));
         assert!(matches!(d(0x6e64fc42), IrOp::NeonFdiv { vd: 2, vn: 2, vm: 4, size: 8 }));
         assert!(matches!(d(0x4e619842), IrOp::NeonFrint { vd: 2, vn: 2, size: 8 }));
         assert!(matches!(d(0x5e180443), IrOp::FmovFromLane { vd: 3, vn: 2, lane: 1, size: 8 }));

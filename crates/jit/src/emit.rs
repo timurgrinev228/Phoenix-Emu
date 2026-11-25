@@ -2291,11 +2291,17 @@ impl Emitter {
                 a.call(rax)?;
                 self.store_reg(&mut a, *rd, rax)?;
             }
-            IrOp::Fcvtzs { rd, vn, size, wide } => {
+            IrOp::Fcvtzs { rd, vn, size, wide, mode } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                extern "C" { fn phoenix_fcvtzs(x: f64, single: u64, mode: u64) -> i64; }
                 a.movq(xmm0, qword_ptr(r14 + src))?;
-                if *wide || *size == 8 { a.cvttsd2si(rax, xmm0)?; }
-                else { a.cvttsd2si(eax, xmm0)?; a.mov(eax, eax)?; }
+                a.mov(rdi, if *size == 4 { 1i64 } else { 0 })?;
+                a.mov(rsi, *mode as i64)?;
+                a.sub(rsp, 8i32)?;
+                a.mov(rax, phoenix_fcvtzs as *const () as usize as i64)?;
+                a.call(rax)?;
+                a.add(rsp, 8i32)?;
+                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Frint { vd, vn, size, mode } => {

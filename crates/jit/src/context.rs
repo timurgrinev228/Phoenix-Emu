@@ -392,7 +392,10 @@ pub extern "C" fn phoenix_fmul_elem(dst: *mut u8, a: *const u8, b: *const u8, el
 
 #[no_mangle]
 pub extern "C" fn phoenix_frint(x: f64, mode: u64) -> f64 {
-    match mode { 0 => x.floor(), 1 => x.ceil(), 2 => x.trunc(), _ => x.round() }
+    match mode {
+        0 => x.floor(), 1 => x.ceil(), 2 => x.trunc(),
+        3 => x.round(), 4 => x.round_ties_even(), _ => x,
+    }
 }
 
 #[no_mangle]
@@ -471,4 +474,15 @@ pub extern "C" fn phoenix_ccmp_reg(
     let n = ((res >> 63) & 1) as u32;
     let z = if res == 0 { 1 } else { 0 };
     (n << 3) | (z << 2) | ((carry as u32) << 1)
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_fcvtzs(x: f64, single: u64, mode: u64) -> i64 {
+    let v = if single != 0 { (x as f32) as f64 } else { x };
+    match mode {
+        1 => v.round() as i64,
+        2 => v.ceil() as i64,
+        3 => v.floor() as i64,
+        _ => v.trunc() as i64,
+    }
 }
