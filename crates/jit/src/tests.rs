@@ -1190,3 +1190,25 @@ fn movz_movk_tls_offsets_and_tpidr_store_match_reference() {
         assert_eq!(std::ptr::read_unaligned(tp.add(0x2558) as *const u64), 0x1234);
     }
 }
+
+#[test]
+fn cneg_ne_negates_only_when_nonzero() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[15] = 0;
+    state.x[0] = 0x400000;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    // `cneg x0, x0, ne` is encoded as CSNEG with cond=Eq.  With Z=1 the
+    // negated operand must NOT be selected; strtoul depends on this.
+    let ops = vec![
+        IrOp::SubImm {
+            rd: 31, rn: 15, imm: 0,
+            flags: ir::FlagInfo { flags_read: false, flags_written: true, carry_inverted: true },
+            wide: false,
+        },
+        IrOp::CsInc { rd: 0, rn: 0, rm: 0, cond: ir::Cond::Eq, kind: 2 },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0x400000, "cneg must not negate when Z is set");
+}

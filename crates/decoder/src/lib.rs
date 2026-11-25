@@ -765,11 +765,11 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 (true, false) => 1, // CSINV: ~rm
                 _ => 2,             // CSNEG: -rm
             };
-            // `cneg Wd, Wm, cond` is the preferred disassembly of
-            // `csneg Wd, Wm, Wm, invert(cond)`. Without inverting here the
-            // memcmp tail in glibc returns 0 for equal buffers, and the
-            // loader rejects every shared object it opens.
-            let cond = if kind == 2 && rn == rm { invert_cond(cond) } else { cond };
+            // `cneg Wd, Wm, cond` negates when *cond* is true (verified
+            // against qemu).  The emitter already selects the transformed
+            // operand when its IR condition is false, which matches the
+            // encoded CSNEG condition directly; inverting here made
+            // `cneg x0, x0, ne` negate on Z=1 instead of Z=0.
             return Some(IrOp::CsInc { rd, rn, rm, cond, kind });
         }
         return Some(IrOp::Raw(word));
@@ -1191,6 +1191,16 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- FNMUL Vd,Vn,Vm ----------------------------------------------------
+    if (word & 0xFFE0_FC00) == 0x1E60_8800 || (word & 0xFFE0_FC00) == 0x1E20_8800 {
+        return Some(IrOp::Fnmul {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            size: if (word & 0xFFE0_FC00) == 0x1E60_8800 { 8 } else { 4 },
+        });
+    }
+
     // ---- FMUL Vd,Vn,Vm -----------------------------------------------------
     if (word & 0xFFE0_FC00) == 0x1E60_0800 || (word & 0xFFE0_FC00) == 0x1E20_0800 {
         return Some(IrOp::Fmul {
@@ -1280,6 +1290,31 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         let mut val=2f64.powi(exp)*(1.0+frac as f64/16.0);
         if a!=0 { val=-val; }
         return Some(IrOp::FmovScalarImm { vd:(word&0x1F) as u8, bits:val.to_bits() });
+    }
+
+    // ---- UCVTF fixed-point: unsigned/signed GPR to scalar FP ---------------
+    // `ucvtf Dd, Xn, #fbits` encodes imm8 = (64 - fbits) << 2 in bits[15:8].
+    {
+        let key = word & 0xFFE1_0000;
+        let (dbl, unsigned) = match key {
+            0x9E41_0000 => (true, true),
+            0x9E40_0000 => (true, false),
+            0x1E01_0000 => (false, true),
+            0x1E00_0000 => (false, false),
+            _ => (false, false),
+        };
+        if key == 0x9E41_0000 || key == 0x9E40_0000 || key == 0x1E01_0000 || key == 0x1E00_0000 {
+            let imm8 = field(word, 8, 0xFF);
+            let fbits = 64u32.wrapping_sub(imm8 >> 2);
+            return Some(IrOp::UcvtfFixed {
+                vd: (word & 0x1F) as u8,
+                rn: field(word, 5, 0x1F) as RegIndex,
+                wide: (word & 0x8000_0000) != 0,
+                dbl,
+                fbits,
+                signed: !unsigned,
+            });
+        }
     }
 
     // ---- UCVTF: unsigned GPR to scalar FP ---------------------------------
@@ -1487,6 +1522,32 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             size: if (word >> 22) & 1 != 0 { 8 } else { 4 },
             mode,
         });
+    }
+
+    // ---- FMIN/FMAX (including the NM variants) ----------------------------
+    {
+        let key = word & 0xFFE0_F000;
+        let minmax = match key {
+            0x1E60_5000 => Some((8u8, true, false)),
+            0x1E60_4000 => Some((8, false, false)),
+            0x1E60_7000 => Some((8, true, true)),
+            0x1E60_6000 => Some((8, false, true)),
+            0x1E20_5000 => Some((4, true, false)),
+            0x1E20_4000 => Some((4, false, false)),
+            0x1E20_7000 => Some((4, true, true)),
+            0x1E20_6000 => Some((4, false, true)),
+            _ => None,
+        };
+        if let Some((size, min, propagate_nan)) = minmax {
+            return Some(IrOp::FminMax {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                vm: field(word, 16, 0x1F) as u8,
+                size,
+                min,
+                propagate_nan,
+            });
+        }
     }
 
     // ---- XTN / XTN2 --------------------------------------------------------
@@ -2263,10 +2324,10 @@ mod tests {
         assert!(matches!(d(0x1ac00840), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: false, wide: false }));
         assert!(matches!(d(0x9ac00c40), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: true, wide: true }));
         assert!(matches!(d(0x9a9f07e0), IrOp::Cset { rd: 0, cond: Cond::Ne }));
-        // `cneg w0, w0, cc` is csneg with the encoded condition inverted.
+        // `cneg w0, w0, cc` selects the negated operand when Cc holds.
         assert!(matches!(
             d(0x5a802400),
-            IrOp::CsInc { rd: 0, rn: 0, rm: 0, cond: Cond::Cc, kind: 2 }
+            IrOp::CsInc { rd: 0, rn: 0, rm: 0, cond: Cond::Cs, kind: 2 }
         ));
         assert!(matches!(d(0x9a9f17e0), IrOp::Cset { rd: 0, cond: Cond::Eq }));
         assert!(matches!(
@@ -2415,10 +2476,19 @@ mod tests {
         }
         assert!(!matches!(d(0x1e662820), IrOp::FmovScalarImm { .. }), "FADD must not decode as FMOV imm");
         assert!(matches!(d(0x9e630108), IrOp::Ucvtf { vd: 8, rn: 8, wide: true, dbl: true }));
+        assert!(matches!(
+            d(0x9e43b020),
+            IrOp::UcvtfFixed { vd: 0, rn: 1, wide: true, dbl: true, fbits: 20, signed: false }
+        ));
         assert!(matches!(d(0x1e60400f), IrOp::NeonMov { vd: 15, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e62003b), IrOp::Scvtf { vd: 27, rn: 1, wide: false, dbl: true }));
         assert!(matches!(d(0x1f5e7fbf), IrOp::Fmadd { vd: 31, vn: 29, vm: 30, va: 31, size: 8, sub: false, neg: false }));
         assert!(matches!(d(0x1e7a0bfa), IrOp::Fmul { vd: 26, vn: 31, vm: 26, size: 8 }));
+        assert!(matches!(d(0x1e608820), IrOp::Fnmul { vd: 0, vn: 1, vm: 0, size: 8 }));
+        assert!(matches!(
+            d(0x1e687900),
+            IrOp::FminMax { vd: 0, vn: 8, vm: 8, size: 8, min: true, propagate_nan: true }
+        ));
         assert!(matches!(d(0x1f7ae7fa), IrOp::Fmadd { vd: 26, vn: 31, vm: 26, va: 25, size: 8, sub: true, neg: true }));
         assert!(matches!(d(0x1e7d2bfc), IrOp::Fadd { vd: 28, vn: 31, vm: 29, size: 8 }));
         assert!(matches!(d(0x1e7c3bbd), IrOp::Fsub { vd: 29, vn: 29, vm: 28, size: 8 }));

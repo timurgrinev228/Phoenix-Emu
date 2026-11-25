@@ -2633,6 +2633,58 @@ impl Emitter {
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
             }
+            IrOp::FminMax { vd, vn, vm, size, min, propagate_nan } => {
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                let x = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let y = (CTX_VREGS + (*vm as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.movq(xmm0, qword_ptr(r14 + x))?;
+                    a.movq(xmm1, qword_ptr(r14 + y))?;
+                    extern "C" { fn phoenix_fminmax_f64(a: f64, b: f64, min: u64, propagate_nan: u64) -> f64; }
+                    a.mov(edx, *min as i32)?;
+                    a.mov(ecx, *propagate_nan as i32)?;
+                    a.sub(rsp, 8i32)?;
+                    a.mov(rax, phoenix_fminmax_f64 as *const () as usize as i64)?;
+                    a.call(rax)?;
+                    a.add(rsp, 8i32)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.mov(eax, dword_ptr(r14 + x))?;
+                    a.movd(xmm0, eax)?;
+                    a.mov(eax, dword_ptr(r14 + y))?;
+                    a.movd(xmm1, eax)?;
+                    extern "C" { fn phoenix_fminmax_f32(a: f32, b: f32, min: u64, propagate_nan: u64) -> f32; }
+                    a.mov(edx, *min as i32)?;
+                    a.mov(ecx, *propagate_nan as i32)?;
+                    a.sub(rsp, 8i32)?;
+                    a.mov(rax, phoenix_fminmax_f32 as *const () as usize as i64)?;
+                    a.call(rax)?;
+                    a.add(rsp, 8i32)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Fnmul { vd, vn, vm, size } => {
+                a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                a.movq(xmm1, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.mulsd(xmm0, xmm1)?;
+                    a.mov(rax, 0x8000_0000_0000_0000u64)?;
+                    a.movq(xmm1, rax)?;
+                    a.pxor(xmm0, xmm1)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.movd(xmm0, dword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.movd(xmm1, dword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                    a.mulss(xmm0, xmm1)?;
+                    a.mov(eax, 0x8000_0000u32)?;
+                    a.movd(xmm1, eax)?;
+                    a.pxor(xmm0, xmm1)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
             IrOp::Fmadd { vd, vn, vm, va, size, sub, neg } => {
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
                 a.movq(xmm0, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
@@ -2726,6 +2778,50 @@ impl Emitter {
                 } else {
                     a.mov(eax, eax)?;
                     a.cvtsi2ss(xmm0, rax)?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::UcvtfFixed { vd, rn, wide, dbl, fbits, signed } => {
+                let v = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, v)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *dbl {
+                    if *wide {
+                        if *signed {
+                            a.cvtsi2sd(xmm0, rax)?;
+                        } else {
+                            // Split the unsigned 64-bit value into two
+                            // positive halves before converting.
+                            a.mov(rdx, rax)?;
+                            a.shr(rax, 32)?;
+                            a.and(edx, 0xffff_ffffu32)?;
+                            a.cvtsi2sd(xmm1, rax)?;
+                            a.cvtsi2sd(xmm0, rdx)?;
+                            a.mov(rax, 0x41f0_0000_0000_0000u64)?; // 2^32
+                            a.movq(xmm2, rax)?;
+                            a.mulsd(xmm1, xmm2)?;
+                            a.addsd(xmm0, xmm1)?;
+                        }
+                    } else if *signed {
+                        a.movsxd(rax, eax)?;
+                        a.cvtsi2sd(xmm0, rax)?;
+                    } else {
+                        a.mov(eax, eax)?;
+                        a.cvtsi2sd(xmm0, rax)?;
+                    }
+                    let scale = 2f64.powi(-(*fbits as i32)).to_bits();
+                    a.mov(rax, scale as i64)?;
+                    a.movq(xmm2, rax)?;
+                    a.mulsd(xmm0, xmm2)?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    if *signed { a.movsxd(rax, eax)?; } else { a.mov(eax, eax)?; }
+                    a.cvtsi2ss(xmm0, rax)?;
+                    let scale = 2f32.powi(-(*fbits as i32)).to_bits();
+                    a.mov(eax, scale as i32)?;
+                    a.movd(xmm2, eax)?;
+                    a.mulss(xmm0, xmm2)?;
                     a.movd(dword_ptr(r14 + off), xmm0)?;
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }

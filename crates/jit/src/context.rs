@@ -449,6 +449,22 @@ pub extern "C" fn phoenix_vshl(dst: *mut u8, src: *const u8, elem: u64, amount: 
 }
 
 #[no_mangle]
+pub extern "C" fn phoenix_fminmax_f64(a: f64, b: f64, min: u64, propagate_nan: u64) -> f64 {
+    if propagate_nan != 0 && (a.is_nan() || b.is_nan()) {
+        return f64::NAN;
+    }
+    if min != 0 { a.min(b) } else { a.max(b) }
+}
+
+#[no_mangle]
+pub extern "C" fn phoenix_fminmax_f32(a: f32, b: f32, min: u64, propagate_nan: u64) -> f32 {
+    if propagate_nan != 0 && (a.is_nan() || b.is_nan()) {
+        return f32::NAN;
+    }
+    if min != 0 { a.min(b) } else { a.max(b) }
+}
+
+#[no_mangle]
 pub extern "C" fn phoenix_fcvtzu(x: f64, single: u64) -> u64 {
     if single != 0 { (x as f32) as u32 as u64 } else { x as u64 }
 }

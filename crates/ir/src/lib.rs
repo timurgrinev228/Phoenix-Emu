@@ -346,6 +346,8 @@ pub enum IrOp {
     NeonUxtl { vd: u8, vn: u8, elem_bytes: u8, high: bool },
     /// UCVTF: convert an unsigned GPR to a scalar FP register.
     Ucvtf { vd: u8, rn: RegIndex, wide: bool, dbl: bool },
+    /// UCVTF with fixed-point scale: value = unsigned(GPR) / 2^fbits.
+    UcvtfFixed { vd: u8, rn: RegIndex, wide: bool, dbl: bool, fbits: u32, signed: bool },
     /// FMOV between scalar FP/vector registers (64- or 32-bit).
     NeonMov { vd: u8, vn: u8, size: u8 },
     /// SCVTF: signed GPR to scalar FP.
@@ -354,6 +356,10 @@ pub enum IrOp {
     Fmadd { vd: u8, vn: u8, vm: u8, va: u8, size: u8, sub: bool, neg: bool },
     /// FMUL: scalar FP multiply (size 4 or 8).
     Fmul { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// Scalar FMIN/FMAX/FMINNM/FMAXNM: size is 4 or 8.
+    FminMax { vd: u8, vn: u8, vm: u8, size: u8, min: bool, propagate_nan: bool },
+    /// FNMUL: Vd = -(Vn * Vm).
+    Fnmul { vd: u8, vn: u8, vm: u8, size: u8 },
     /// FADD: scalar FP addition (size 4 or 8).
     Fadd { vd: u8, vn: u8, vm: u8, size: u8 },
     /// FSUB: scalar FP subtraction (size 4 or 8).
