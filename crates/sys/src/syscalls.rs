@@ -371,7 +371,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     // loader asks for a bare SONAME, resolving it through that cache yields
     // host stubs ("file too short"). Prefer the guest's AArch64 sysroot.
     let name = cstr.to_string_lossy();
-    if is_fdcwd(a[0]) && !name.contains('/') && state::guest_arch() == GuestArch::AArch64 {
+    // Only shared-object SONAMEs need redirection into the aarch64 sysroot;
+    // bare config/data files must stay relative to the guest's CWD.
+    if is_fdcwd(a[0]) && !name.contains('/') && name.contains(".so")
+        && state::guest_arch() == GuestArch::AArch64 {
         let mut dirs = vec!["/usr/aarch64-linux-gnu/lib".to_string()];
         if let Some(lp) = std::env::var_os("LD_LIBRARY_PATH") {
             for d in std::env::split_paths(&lp) {
