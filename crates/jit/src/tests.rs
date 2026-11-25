@@ -26,6 +26,21 @@ fn and_imm_64_zero_extends_the_mask() {
 }
 
 #[test]
+fn bfxil_keeps_destination_high_bits() {
+    // bfxil x0, x12, #56, #8: take the top byte of X12 into the low byte
+    // of X0 while preserving X0's tag bits above bit 7.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 0x0000_00ff_0000_00ff;
+    state.x[12] = 0x4500_0000_0000_0000;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::Bfxil { rd: 0, rn: 12, lsb: 56, width: 8, wide: true }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0x0000_00ff_0000_0045,
+               "BFXIL must insert into the low bits and preserve the rest of Rd");
+}
+
+#[test]
 fn neon_store_pair_offset_includes_displacement() {
     // `stp q31, q31, [sp, #144]` is decoded as mode 0 (signed offset). The
     // emitter must add 0x90 to the base before the two 16-byte stores;

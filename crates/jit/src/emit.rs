@@ -1017,26 +1017,29 @@ impl Emitter {
                 // Handled by `load_reg` callers above via `mov rax, src`.
             }
             IrOp::Bfxil { rd, rn, lsb, width, wide } => {
+                // BFXIL takes `width` bits starting at *lsb of Rn and writes
+                // them into the LOW `width` bits of Rd. The destination field
+                // is therefore always [width-1:0], never [lsb+width-1:lsb].
+                // Bun's `bfxil x0, x12, #56, #8` rebuilds a tagged value and
+                // must keep the tag bits that live above bit 7.
                 let d = self.load_reg(&mut a, *rd, rax)?;
                 let sreg = self.load_reg(&mut a, *rn, rdx)?;
                 a.mov(rax, d)?; a.mov(rdx, sreg)?;
-                let n = *lsb + *width;
-                if n > 0 && n <= 64 {
-                    a.mov(rcx, (-1i64) << (*lsb & 63))?;
-                    if n < 64 {
-                        // Never use r15 here: it holds the guest state pointer
-                        // across chained blocks. rsi is free scratch in this op.
-                        a.mov(rsi, (1u64 << n) - 1)?;
-                        a.and(rcx, rsi)?;
-                    }
-                    a.and(rax, rcx)?;              // keep Rd outside the field
-                    a.shr(rdx, *lsb & 63)?;
-                    if *width < 64 {
-                        a.mov(rsi, (1u64 << *width) - 1)?;
-                        a.and(rdx, rsi)?;
-                    }
-                    a.or(rax, rdx)?;
+                let field_mask = if *width >= 64 { u64::MAX } else { (1u64 << *width) - 1 };
+                if field_mask != u64::MAX {
+                    // Never use r15 here: it holds the guest state pointer
+                    // across chained blocks. rcx/rsi are free scratch.
+                    a.mov(rcx, !(field_mask as i64))?;
+                    a.and(rax, rcx)?;              // keep Rd outside [width-1:0]
                 }
+                if *lsb != 0 {
+                    a.shr(rdx, *lsb & 63)?;
+                }
+                if field_mask != u64::MAX {
+                    a.mov(rsi, field_mask as i64)?;
+                    a.and(rdx, rsi)?;
+                }
+                a.or(rax, rdx)?;
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
