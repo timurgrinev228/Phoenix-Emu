@@ -37,6 +37,7 @@ pub const SYS_MADVISE: u64 = 28;
 pub const SYS_LSEEK: u64 = 8;
 pub const SYS_MREMAP: u64 = 25;
 pub const SYS_EVENTFD2: u64 = 290;
+pub const SYS_PRLIMIT64: u64 = 302;
 pub const SYS_TGKILL: u64 = 234;
 pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETRUSAGE: u64 = 98;
