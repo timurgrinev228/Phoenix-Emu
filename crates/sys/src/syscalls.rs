@@ -134,7 +134,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         99 => Translate { name: "set_robust_list" },
         293 => Translate { name: "rseq" },
         261 => Translate { name: "prlimit64" },
-        179 => Translate { name: "sysinfo" },
+        179 => Forward { host_nr: raw::SYS_SYSINFO, name: "sysinfo" },
         233 => Translate { name: "madvise" },
         // 62 is AArch64 lseek; g::FSTAT is wrong. Leave it unmapped -> -ENOSYS.
         48 => Translate { name: "faccessat" },
@@ -173,6 +173,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::ARCH_PRCTL => Unsupported { name: "arch_prctl (x86-only; 122 = sched_setaffinity)" },
         g::PRCTL => Forward { host_nr: raw::SYS_PRCTL, name: "prctl" },
         g::UNAME => Translate { name: "uname" },
+        g::READLINKAT => Translate { name: "readlinkat" },
         // AArch64 79 is newfstatat; forwarding it to host 79 (getcwd) made
         // ld.so think the main executable did not exist.
         79 => Translate { name: "newfstatat" },
@@ -222,9 +223,10 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "set_robust_list" => 0,
             "rseq" => -(ENOSYS as i64),
             "prlimit64" => -(ENOSYS as i64),
-            "sysinfo" => 0,
+            "sysinfo" => raw::syscall1(raw::SYS_SYSINFO, a[0]),
             "madvise" => 0,
             "uname" => handle_uname(a),
+            "readlinkat" => handle_readlinkat(a),
             "brk" => handle_brk(a[0]),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "faccessat" => handle_faccessat(a),
@@ -317,6 +319,22 @@ unsafe fn handle_uname(a: &[u64; 6]) -> i64 {
     ret
 }
 
+unsafe fn handle_readlinkat(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    if path == b"/proc/self/exe" || path == b"/proc/self/exe\0" {
+        let exe = GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = exe.len().min(a[3] as usize);
+        if n != 0 && memory::write_guest(a[2], exe.as_ptr(), n) != 0 {
+            return -(EFAULT as i64);
+        }
+        return n as i64;
+    }
+    raw::syscall4(raw::SYS_READLINKAT, a[0], a[1], a[2], a[3])
+}
+
 unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     let path = match memory::read_cstring(a[1], 8192) {
         Ok(p) => p,
@@ -351,6 +369,19 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     if cstr.to_bytes() == b"/dev/kvm" && state::guest_arch() == GuestArch::AArch64 {
         state::log_str("phoenix-emu-sys: guest /dev/kvm is emulated in user space\n");
         return kvm::KVM_DEV_FD as i64;
+    }
+    // /proc/self/exe must describe the *guest* executable, not a virtual
+    // file containing its path string. Bun resolves itself through this
+    // symlink and fails with Option::unwrap() if the stat size is bogus.
+    if is_fdcwd(a[0]) && cstr.to_bytes() == b"/proc/self/exe" {
+        let exe = GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(owned) = rustix::fs::open(
+            exe.as_slice(),
+            rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+            rustix::fs::Mode::from_bits_retain(a[3] as u32),
+        ) {
+            return owned.into_raw_fd() as i64;
+        }
     }
     if is_fdcwd(a[0]) {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
@@ -456,6 +487,17 @@ unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
         Ok(s) => s,
         Err(_) => return -(EINVAL as i64),
     };
+    if is_fdcwd(a[0]) && cstr.to_bytes() == b"/proc/self/exe" {
+        let exe = GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(d) = rustix::fs::stat(exe.as_slice()) {
+            let g = host_stat_to_guest(&d);
+            if memory::write_guest(a[2], &g as *const GuestStat as *const u8,
+                                   core::mem::size_of::<GuestStat>()) != 0 {
+                return -(EFAULT as i64);
+            }
+            return 0;
+        }
+    }
     let dirfd = if is_fdcwd(a[0]) {
         rustix::fs::CWD
     } else {

@@ -514,6 +514,8 @@ pub mod syscalls {
     pub const CLOSE_RANGE: u64 = 436;
     /// AArch64 `__NR_sched_getaffinity` (asm-generic; x86_64 uses 204).
     pub const SCHED_GETAFFINITY: u64 = 123;
+    /// AArch64 `__NR_readlinkat` (asm-generic; x86_64 uses 267).
+    pub const READLINKAT: u64 = 78;
     /// AArch64 `getrusage` / `msync` / `process_vm_readv`.
     pub const GETRUSAGE: u64 = 165;
     pub const MSYNC: u64 = 227;
