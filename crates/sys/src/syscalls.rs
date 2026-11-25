@@ -151,6 +151,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::MSYNC => Forward { host_nr: raw::SYS_MSYNC, name: "msync" },
         g::PROCESS_VM_READV => Forward { host_nr: raw::SYS_PROCESS_VM_READV, name: "process_vm_readv" },
         g::MMAP => Forward { host_nr: raw::SYS_MMAP, name: "mmap" },
+        g::MREMAP => Forward { host_nr: raw::SYS_MREMAP, name: "mremap" },
         g::MPROTECT => Forward { host_nr: raw::SYS_MPROTECT, name: "mprotect" },
         g::MUNMAP => Forward { host_nr: raw::SYS_MUNMAP, name: "munmap" },
         g::BRK => Translate { name: "brk" },

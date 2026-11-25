@@ -569,6 +569,7 @@ pub mod syscalls {
     pub const EVENTFD2: u64 = 19;
     pub const TGKILL: u64 = 131;
     pub const SETSID: u64 = 157;
+    pub const MREMAP: u64 = 216;
     pub const LSEEK: u64 = 62;
     pub const GETRUSAGE: u64 = 165;
     pub const MSYNC: u64 = 227;
