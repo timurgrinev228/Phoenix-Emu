@@ -309,11 +309,22 @@ unsafe fn handle_uname(a: &[u64; 6]) -> i64 {
     if ret < 0 {
         return ret;
     }
-    // struct utsname: sysname[65], nodename[65], release[65], version[65],
-    // machine[65] -> byte offset 2*65*2 + 65 = 130.
-    const MACHINE_OFFSET: u64 = 130;
-    const MACHINE: &[u8] = b"aarch64\0";
-    if memory::write_guest(a[0] + MACHINE_OFFSET, MACHINE.as_ptr(), MACHINE.len()) != 0 {
+    // Build the guest-visible utsname explicitly. Forwarding the host
+    // syscall leaves x86-64 strings and the host kernel release in the guest
+    // buffer; writing "aarch64" at 130 clobbers `release`, which made guest
+    // see "Kernel v0.0.0". All five fields are 65 bytes in both ABIs, machine
+    // is at offset 4 * 65 = 260.
+    let mut buf = [0u8; 5 * 65];
+    for (off, text) in [
+        (0usize, b"Linux".as_slice()),
+        (65, b"phoenix-emu".as_slice()),
+        (130, b"6.6.0-aarch64".as_slice()),
+        (195, b"#1 SMP PREEMPT".as_slice()),
+        (260, b"aarch64".as_slice()),
+    ] {
+        buf[off..off + text.len()].copy_from_slice(text);
+    }
+    if memory::write_guest(a[0], buf.as_ptr(), buf.len()) != 0 {
         return -(EFAULT as i64);
     }
     ret
