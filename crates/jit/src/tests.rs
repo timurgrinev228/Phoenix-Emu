@@ -935,3 +935,89 @@ fn ccmp_reg_ls_then_b_hi_matches_reference() {
         assert_eq!(st.x[3], expect, "a={a:#x} b={b:#x} c={c:#x}");
     }
 }
+
+fn vreg64(j: &Jit, i: usize) -> f64 {
+    let o = i * 16;
+    f64::from_bits(u64::from_le_bytes(j.context.vregs[o..o + 8].try_into().unwrap()))
+}
+
+fn set_vreg64(j: &mut Jit, i: usize, v: f64) {
+    let o = i * 16;
+    j.context.vregs[o..o + 8].copy_from_slice(&v.to_bits().to_le_bytes());
+}
+
+#[test]
+fn scalar_fma_variants_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    // (vn, vm, va, sub, neg) -> expected vn*vm + va with sign handling
+    for (vn, vm, va, sub, neg, expect) in [
+        (2.0f64, 3.0f64, 4.0f64, false, false, 10.0f64),
+        (2.0, 3.0, 4.0, true, false, -2.0),
+        (2.0, 3.0, 4.0, false, true, -10.0),
+        (2.0, 3.0, 4.0, true, true, 2.0),
+        (1.4, 0.0, 1.0, false, false, 1.0),
+    ] {
+        let mut j = Jit::new();
+        set_vreg64(&mut j, 1, vn); set_vreg64(&mut j, 2, vm); set_vreg64(&mut j, 3, va);
+        j.compile(&block(vec![IrOp::Fmadd { vd: 0, vn: 1, vm: 2, va: 3, size: 8, sub, neg }])).unwrap();
+        j.enter(&mut state);
+        assert_eq!(vreg64(&j, 0), expect, "vn={vn} vm={vm} va={va} sub={sub} neg={neg}");
+    }
+}
+
+#[test]
+fn scalar_frint_modes_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    for (mode, v, expect) in [
+        (0u8, 2.7f64, 2.0f64), (0, -2.7, -3.0),
+        (1, 2.1, 3.0), (1, -2.1, -2.0),
+        (2, 2.7, 2.0), (2, -2.7, -2.0),
+        (3, 2.5, 3.0), (3, -2.5, -3.0),
+        (4, 2.5, 2.0), (4, 3.5, 4.0), (4, -2.5, -2.0),
+    ] {
+        let mut j = Jit::new();
+        set_vreg64(&mut j, 1, v);
+        j.compile(&block(vec![IrOp::Frint { vd: 0, vn: 1, size: 8, mode }])).unwrap();
+        j.enter(&mut state);
+        assert_eq!(vreg64(&j, 0), expect, "mode={mode} v={v}");
+    }
+}
+
+#[test]
+fn scalar_fcvtas_fcvtzu_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    for (mode, v, expect) in [
+        (1u8, 2.7f64, 3i64), (1, -2.7, -3), (1, 2.5, 3), (1, -2.5, -3),
+        (0, 2.7, 2), (0, -2.7, -2),
+        (2, 2.1, 3), (3, 2.9, 2),
+    ] {
+        let mut j = Jit::new();
+        set_vreg64(&mut j, 1, v);
+        j.compile(&block(vec![IrOp::Fcvtzs { rd: 5, vn: 1, size: 8, wide: true, mode }])).unwrap();
+        j.enter(&mut state);
+        assert_eq!(state.x[5], expect as u64, "fcvtzs mode={mode} v={v}");
+    }
+    let mut j = Jit::new();
+    set_vreg64(&mut j, 1, 80.0);
+    j.compile(&block(vec![IrOp::Fcvtzu { rd: 5, vn: 1, size: 8 }])).unwrap();
+    j.enter(&mut state);
+    assert_eq!(state.x[5], 80);
+}
+
+#[test]
+fn neon_load_pair_scalar_fp_match_reference() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut mem = vec![0u8; 32];
+    mem[0..8].copy_from_slice(&11.5f64.to_bits().to_le_bytes());
+    mem[8..16].copy_from_slice(&22.25f64.to_bits().to_le_bytes());
+    state.x[2] = mem.as_ptr() as u64;
+    let mut j = Jit::new();
+    j.compile(&block(vec![IrOp::NeonLoadPair { vt: 30, vt2: 28, base: 2, disp: 0, mode: 0, elem_bytes: 8 }])).unwrap();
+    j.enter(&mut state);
+    assert_eq!(vreg64(&j, 30), 11.5);
+    assert_eq!(vreg64(&j, 28), 22.25);
+}
