@@ -15,7 +15,7 @@ use std::io::Write;
 use std::path::PathBuf;
 
 /// Bump whenever the serialized layout, the cache key or the emitter changes.
-pub(crate) const FORMAT_VERSION: u32 = 181;
+pub(crate) const FORMAT_VERSION: u32 = 182;
 
 /// Length of the blake3 digest prepended to each cache file.
 const CHECKSUM_LEN: usize = 32;
@@ -55,7 +55,16 @@ fn hex_key(key: &[u8; 32]) -> String {
 /// an older emitter is a miss instead of causing repeated overwrite/recompile
 /// churn at the same path.
 fn cache_path(key: &[u8; 32], features: u32, version: u32) -> PathBuf {
-    cache_dir().join(format!("{}-{:08x}-v{}.rkyv", hex_key(key), features, version))
+    // Emitted blocks embed absolute addresses of host helpers (CCMP, NEON,
+    // syscalls). Those addresses move with this process's PIE load bias, so a
+    // blob compiled by an earlier process faults outside JIT code when reused
+    // after a restart. Salting the path with a static's address keeps cache
+    // hits inside one process and makes cross-process reuse an ordinary miss.
+    let salt = (&FORMAT_VERSION as *const u32) as usize as u64;
+    cache_dir().join(format!(
+        "{}-{:08x}-v{}-{:016x}.rkyv",
+        hex_key(key), features, version, salt
+    ))
 }
 
 /// Try to load a cached block. Returns `None` on miss, version/feature
