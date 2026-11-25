@@ -860,6 +860,17 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         });
     }
 
+    // ---- LDPSW Rt,Rt2,[Rn,#imm] ---------------------------------------------
+    if (word & 0x7FC0_0000) == 0x6940_0000 {
+        let disp = (field(word, 15, 0x7F) as i64 * 4) as i64;
+        return Some(IrOp::LoadPairSw {
+            rt: (word & 0x1F) as RegIndex,
+            rt2: field(word, 10, 0x1F) as RegIndex,
+            base: sp_operand(field(word, 5, 0x1F) as RegIndex),
+            disp,
+        });
+    }
+
     // ---- vector LDP / STP (128-bit pairs, with writeback) ------------------
     // Offset/pre-index live under 0x2D..., post-index under 0x2C... .
     let top = word & 0x3F00_0000;
@@ -1369,6 +1380,15 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
             size: if (word & 0xFFFF_FC00) == 0x4E61_9800 { 8 } else { 4 },
+        });
+    }
+
+    // ---- FCVTZU: FP scalar to unsigned GPR ---------------------------------
+    if (word & 0xFFFF_FC00) == 0x9E79_0000 || (word & 0xFFFF_FC00) == 0x1E79_0000 {
+        return Some(IrOp::Fcvtzu {
+            rd: (word & 0x1F) as RegIndex,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word & 0xFFFF_FC00) == 0x9E79_0000 { 8 } else { 4 },
         });
     }
 
@@ -2267,6 +2287,7 @@ mod tests {
         assert!(matches!(d(0x6e208c23), IrOp::NeonCmeq { vd: 3, vn: 1, vm: 0, lanes: 16 }));
         assert!(matches!(d(0x2f20a400), IrOp::NeonUxtl { vd: 0, vn: 0, elem_bytes: 4, high: false }));
         assert!(matches!(d(0x6f08a400), IrOp::NeonUxtl { vd: 0, vn: 0, elem_bytes: 1, high: true }));
+        assert!(matches!(d(0x9e790133), IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 }));
         assert!(matches!(d(0x9e630108), IrOp::Ucvtf { vd: 8, rn: 8, wide: true, dbl: true }));
         assert!(matches!(d(0x1e60400f), IrOp::NeonMov { vd: 15, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e62003b), IrOp::Scvtf { vd: 27, rn: 1, wide: false, dbl: true }));

@@ -145,6 +145,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::FCNTL => Translate { name: "fcntl" },
         g::CLOSE_RANGE => Forward { host_nr: raw::SYS_CLOSE_RANGE, name: "close_range" },
         g::SCHED_GETAFFINITY => Forward { host_nr: raw::SYS_SCHED_GETAFFINITY, name: "sched_getaffinity" },
+        g::EVENTFD2 => Forward { host_nr: raw::SYS_EVENTFD2, name: "eventfd2" },
         g::LSEEK => Forward { host_nr: raw::SYS_LSEEK, name: "lseek" },
         g::GETRUSAGE => Forward { host_nr: raw::SYS_GETRUSAGE, name: "getrusage" },
         g::MSYNC => Forward { host_nr: raw::SYS_MSYNC, name: "msync" },

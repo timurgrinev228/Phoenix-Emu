@@ -1104,13 +1104,16 @@ impl Emitter {
                 a.mov(rax, x)?;
                 a.mov(rcx, y)?;
                 if *wide {
-                    if *signed { a.imul_2(rax, rcx)?; a.mov(rax, rdx)?; }
-                    else { a.mul(rcx)?; a.mov(rax, rdx)?; }
+                    // One-operand imul/mul produce the 128-bit product in
+                    // RDX:RAX. The two-operand imul only returns the low half,
+                    // so high-half extraction returned zero for signed values.
+                    if *signed { a.imul(rcx)?; } else { a.mul(rcx)?; }
+                    a.mov(rax, rdx)?;
                 } else {
                     a.mov(eax, eax)?;
                     a.mov(ecx, ecx)?;
-                    if *signed { a.imul_2(eax, ecx)?; a.mov(eax, edx)?; }
-                    else { a.mul(ecx)?; a.mov(eax, edx)?; }
+                    if *signed { a.imul(ecx)?; } else { a.mul(ecx)?; }
+                    a.mov(eax, edx)?;
                 }
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
@@ -1625,6 +1628,14 @@ impl Emitter {
                 a.mov(rdx, b)?;
                 a.mov(rax, v)?;
                 store_mem(&mut a, rdx, *disp, rax, *size)?;
+            }
+            IrOp::LoadPairSw { rt, rt2, base, disp } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                a.movsxd(rax, dword_ptr(rdx + *disp))?;
+                self.store_reg(&mut a, *rt, rax)?;
+                a.movsxd(rax, dword_ptr(rdx + *disp + 4i64))?;
+                self.store_reg(&mut a, *rt2, rax)?;
             }
             IrOp::LoadPair { rt, rt2, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
@@ -2167,6 +2178,15 @@ impl Emitter {
                 a.mov(rcx, if *size == 8 { 8i64 } else { 4 })?;
                 a.mov(rax, phoenix_vfdiv as usize as i64)?;
                 a.call(rax)?;
+            }
+            IrOp::Fcvtzu { rd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                extern "C" { fn phoenix_fcvtzu(x: f64, single: u64) -> u64; }
+                a.movq(xmm0, qword_ptr(r14 + src))?;
+                a.mov(rdi, if *size == 4 { 1i64 } else { 0 })?;
+                a.mov(rax, phoenix_fcvtzu as usize as i64)?;
+                a.call(rax)?;
+                self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Fcvtzs { rd, vn, size, wide } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;

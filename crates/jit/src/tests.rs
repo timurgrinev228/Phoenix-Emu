@@ -847,3 +847,18 @@ fn madd_mulhigh_ubfm_match_reference() {
 }
 
 
+
+#[test]
+fn mulhigh_signed_wide_matches_reference() {
+    use ir::IrOp;
+    for (a,b) in [(-1i64, 3i64), (5, -7), (i64::MIN, 2), (0x1234_5678_9abc_def0u64 as i64, -3)] {
+        let mut state=CpuState::new(0x1000,0x8000,0);
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        state.x[0]=a as u64; state.x[1]=b as u64;
+        let mut jit=Jit::new();
+        jit.compile(&block(vec![IrOp::MulHigh { rd:2, rn:0, rm:1, signed:true, wide:true }])).unwrap();
+        jit.enter(&mut state);
+        let expect=(((a as i128)*(b as i128))>>64) as u64;
+        assert_eq!(state.x[2], expect, "a={a:#x} b={b:#x}");
+    }
+}

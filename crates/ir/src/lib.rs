@@ -294,6 +294,8 @@ pub enum IrOp {
     AddExt { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool },
     /// ADDS/SUBS (extended register); result written, flags left to subsequent ops.
     AddextFlags { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, narrow: bool, amount: u32, sub: bool, wide: bool },
+    /// LDPSW: load a pair of sign-extended 32-bit words.
+    LoadPairSw { rt: RegIndex, rt2: RegIndex, base: RegIndex, disp: i64 },
     /// ADD/SUB (extended register) with an 8/16-bit source subregister.
     AddExtNarrow { rd: RegIndex, rn: RegIndex, rm: RegIndex, signed: bool, width: u32, amount: u32, sub: bool },
     Adr { rd: RegIndex, target: GuestVaddr },
@@ -368,6 +370,8 @@ pub enum IrOp {
     Frint { vd: u8, vn: u8, size: u8, mode: u8 },
     /// FCVTZS: scalar FP to signed integer GPR.
     Fcvtzs { rd: RegIndex, vn: u8, size: u8, wide: bool },
+    /// FCVTZU: scalar FP to unsigned integer GPR.
+    Fcvtzu { rd: RegIndex, vn: u8, size: u8 },
     /// Vector FP divide (4S/2D).
     NeonFdiv { vd: u8, vn: u8, vm: u8, size: u8 },
     /// Vector FRINTM (round toward minus infinity).
@@ -544,6 +548,8 @@ pub mod syscalls {
     /// AArch64 `__NR_readlinkat` (asm-generic; x86_64 uses 267).
     pub const READLINKAT: u64 = 78;
     /// AArch64 `getrusage` / `msync` / `process_vm_readv`.
+    pub const EVENTFD2: u64 = 19;
+    pub const TGKILL: u64 = 131;
     pub const LSEEK: u64 = 62;
     pub const GETRUSAGE: u64 = 165;
     pub const MSYNC: u64 = 227;

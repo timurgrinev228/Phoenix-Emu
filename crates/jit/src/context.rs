@@ -435,3 +435,8 @@ pub extern "C" fn phoenix_vshl(dst: *mut u8, src: *const u8, elem: u64, amount: 
         }
     }
 }
+
+#[no_mangle]
+pub extern "C" fn phoenix_fcvtzu(x: f64, single: u64) -> u64 {
+    if single != 0 { (x as f32) as u32 as u64 } else { x as u64 }
+}
