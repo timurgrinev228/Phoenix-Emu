@@ -236,6 +236,7 @@ pub extern "C" fn fault_handler(
         }
     };
 
+    let restorer = state::guest_restorer();
     unsafe {
         let c = &mut *ctx;
         c.x[0] = signo as u64;
