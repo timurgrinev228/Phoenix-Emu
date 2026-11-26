@@ -1505,3 +1505,26 @@ fn ld1_lane_loads_the_indexed_vector_half() {
     assert_eq!(u64::from_le_bytes(jit.context.vregs[off..off + 8].try_into().unwrap()), data);
     assert_eq!(u64::from_le_bytes(jit.context.vregs[4 * 16..4 * 16 + 8].try_into().unwrap()), 0);
 }
+
+#[test]
+fn fmadd_matches_fused_multiply_add() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    let a = 2.0f64;
+    let b = 1.4f64;
+    let c = -0.3f64;
+    jit.context.vregs[29 * 16..29 * 16 + 8].copy_from_slice(&a.to_le_bytes());
+    jit.context.vregs[30 * 16..30 * 16 + 8].copy_from_slice(&b.to_le_bytes());
+    jit.context.vregs[28 * 16..28 * 16 + 8].copy_from_slice(&c.to_le_bytes());
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::Fmadd { vd: 27, vn: 29, vm: 30, va: 28, size: 8, sub: false, neg: false }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    let got = f64::from_le_bytes(jit.context.vregs[27 * 16..27 * 16 + 8].try_into().unwrap());
+    assert_eq!(got, a.mul_add(b, c));
+}
