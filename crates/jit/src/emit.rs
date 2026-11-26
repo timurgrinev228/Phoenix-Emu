@@ -411,7 +411,7 @@ impl Emitter {
         // rsp%16==8 (the caller's CALL pushed a return address).
         a.sub(rsp, 8i32)?;
         a.mov(rax, ctx(ctx_off))?;
-        a.call(rax)?;
+        self.call_safe(a)?;
         a.add(rsp, 8i32)?;
         Ok(())
     }
@@ -621,8 +621,26 @@ impl Emitter {
 
     fn call_helper_at(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
         a.sub(rsp, 8i32)?;
-        a.call(rax)?;
+        self.call_safe(a)?;
         a.add(rsp, 8i32)?;
+        Ok(())
+    }
+
+    /// Call a host helper without losing guest X3-X6.
+    ///
+    /// Those registers live in the SysV caller-saved r8-r11, so any helper we
+    /// call is free to destroy them. Saving them around the call keeps the
+    /// guest register file intact; the 32-byte push keeps stack alignment.
+    fn call_safe(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        a.push(r8)?;
+        a.push(r9)?;
+        a.push(r10)?;
+        a.push(r11)?;
+        a.call(rax)?;
+        a.pop(r11)?;
+        a.pop(r10)?;
+        a.pop(r9)?;
+        a.pop(r8)?;
         Ok(())
     }
 
@@ -1473,7 +1491,7 @@ impl Emitter {
                 extern "C" { fn phoenix_ccmp_reg(x: u64, y: u64, fallback: u32, flags: u32) -> u32; }
                 a.sub(rsp, 8i32)?;
                 a.mov(rax, phoenix_ccmp_reg as *const () as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 a.add(rsp, 8i32)?;
                 a.mov(gs32(OFF_NZCV), eax)?;
                 self.flags_from_nzcv(&mut a, true)?;
@@ -2269,7 +2287,7 @@ impl Emitter {
                 a.mov(rsi, *imm16 as i64)?;
                 a.mov(rdx, *q as i64)?;
                 a.mov(rax, phoenix_movi16 as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonMovImm32 { vd, imm32, q } => {
                 a.mov(eax, *imm32 as i32)?;
@@ -2313,7 +2331,7 @@ impl Emitter {
                 a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
                 a.mov(rdx, if *size == 8 { 8i64 } else { 4 })?;
                 a.mov(rax, phoenix_vfrint as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonFdiv { vd, vn, vm, size } => {
                 extern "C" { fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: u64); }
@@ -2322,7 +2340,7 @@ impl Emitter {
                 a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
                 a.mov(rcx, if *size == 8 { 8i64 } else { 4 })?;
                 a.mov(rax, phoenix_vfdiv as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::Fcvtzu { rd, vn, size } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
@@ -2330,7 +2348,7 @@ impl Emitter {
                 a.movq(xmm0, qword_ptr(r14 + src))?;
                 a.mov(rdi, if *size == 4 { 1i64 } else { 0 })?;
                 a.mov(rax, phoenix_fcvtzu as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Fcvtzs { rd, vn, size, wide, mode } => {
@@ -2341,7 +2359,7 @@ impl Emitter {
                 a.mov(rsi, *mode as i64)?;
                 a.sub(rsp, 8i32)?;
                 a.mov(rax, phoenix_fcvtzs as *const () as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 a.add(rsp, 8i32)?;
                 if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
@@ -2370,7 +2388,7 @@ impl Emitter {
                 a.movq(xmm0, qword_ptr(r14 + src))?;
                 a.mov(rdi, *mode as i64)?;
                 a.mov(rax, phoenix_frint as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
                 else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
             }
@@ -2385,7 +2403,7 @@ impl Emitter {
                 a.mov(rdi, qword_ptr(r14 + src))?;
                 a.mov(rsi, if *size == 4 { 1i64 } else { 0 })?;
                 a.mov(rax, phoenix_ucvtf as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 if *size == 8 { a.movq(qword_ptr(r14 + off), xmm0)?; }
                 else { a.movd(dword_ptr(r14 + off), xmm0)?; a.mov(qword_ptr(r14 + off + 8), 0i32)?; }
             }
@@ -2410,7 +2428,7 @@ impl Emitter {
                 a.mov(rcx, *elem_bytes as i64)?;
                 a.sub(rsp, 8i32)?;
                 a.mov(rax, phoenix_vushl as *const () as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 a.add(rsp, 8i32)?;
             }
             IrOp::NeonMvn16 { vd, vn } => {
@@ -2445,13 +2463,16 @@ impl Emitter {
             }
             IrOp::NeonFmulElem { vd, vn, vm, lane, elem_bytes } => {
                 extern "C" { fn phoenix_fmul_elem(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, lane: u64); }
+                // X3-X6 live in r8-r11; r8 is also the fifth helper argument.
+                self.spill_all(&mut a)?;
                 a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
                 a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
                 a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
                 a.mov(rcx, *elem_bytes as i64)?;
                 a.mov(r8, *lane as i64)?;
                 a.mov(rax, phoenix_fmul_elem as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
+                self.reload_all(&mut a)?;
             }
             IrOp::NeonLd1R { vt, base, disp, elem_bytes, post } => {
                 extern "C" { fn phoenix_ld1r(dst: *mut u8, src: *const u8, elem: u64); }
@@ -2466,7 +2487,7 @@ impl Emitter {
                 a.add(rsi, *disp as i32)?;
                 a.mov(rdx, *elem_bytes as i64)?;
                 a.mov(rax, phoenix_ld1r as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonXtn { vd, vn, elem_bytes, high } => {
                 extern "C" { fn phoenix_xtn(dst: *mut u8, src: *const u8, elem: u64, high: bool); }
@@ -2475,7 +2496,7 @@ impl Emitter {
                 a.mov(rdx, *elem_bytes as i64)?;
                 a.mov(rcx, *high as i64)?;
                 a.mov(rax, phoenix_xtn as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonShlImm { vd, vn, elem_bytes, amount } => {
                 extern "C" { fn phoenix_vshl(dst: *mut u8, src: *const u8, elem: u64, amount: u64); }
@@ -2484,7 +2505,7 @@ impl Emitter {
                 a.mov(rdx, *elem_bytes as i64)?;
                 a.mov(rcx, *amount as i64)?;
                 a.mov(rax, phoenix_vshl as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonVshrImm { vd, vn, elem_bytes, amount } => {
                 extern "C" { fn phoenix_vshr(dst: *mut u8, src: *const u8, elem: u64, amount: u64); }
@@ -2493,10 +2514,12 @@ impl Emitter {
                 a.mov(rdx, *elem_bytes as i64)?;
                 a.mov(rcx, *amount as i64)?;
                 a.mov(rax, phoenix_vshr as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonUmlal { vd, vn, vm, elem_bytes, high, sub, acc } => {
                 extern "C" { fn phoenix_umlal(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, flags: u64); }
+                // X3-X6 live in r8-r11; r8 is also the fifth helper argument.
+                self.spill_all(&mut a)?;
                 if !*acc {
                     a.mov(rax, 0i64)?;
                     a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rax)?;
@@ -2508,7 +2531,8 @@ impl Emitter {
                 a.mov(rcx, *elem_bytes as i64)?;
                 a.mov(r8, ((*high as u64) | ((*sub as u64) << 1)) as i64)?;
                 a.mov(rax, phoenix_umlal as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
+                self.reload_all(&mut a)?;
             }
             IrOp::NeonMovLane { vd, vn, dst, src, elem_bytes } => {
                 let from = (CTX_VREGS + (*vn as usize & 31) * 16 + *src as usize * *elem_bytes as usize) as i32;
@@ -2543,7 +2567,7 @@ impl Emitter {
                 a.add(rdi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
                 a.mov(rsi, *elem_bytes as i64)?;
                 a.mov(rax, phoenix_umaxv as usize as i64)?;
-                a.call(rax)?;
+                self.call_safe(&mut a)?;
                 a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), rax)?;
             }
             IrOp::Fabd { vd, vn, vm, size } => {
@@ -2575,7 +2599,7 @@ impl Emitter {
                 } else {
                     extern "C" { fn phoenix_trunc_f64(x: f64) -> f64; }
                     a.mov(rax, phoenix_trunc_f64 as usize as i64)?;
-                    a.call(rax)?;
+                    self.call_safe(&mut a)?;
                     a.movq(qword_ptr(r14 + off), xmm0)?;
                 }
                 let _ = size;
@@ -2608,11 +2632,12 @@ impl Emitter {
                 a.lahf()?;
                 a.mov(edx, eax)?; a.shr(edx, 8)?; a.mov(eax, edx)?;
                 a.and(eax, 0x40u32)?; a.shr(eax, 6)?;
-                a.mov(r8d, eax)?; a.or(r8d, ecx)?; a.shl(r8d, 1)?; a.or(r8d, ecx)?;
-                a.mov(r9d, ecx)?; a.not(r9d)?;
-                a.mov(ecx, edx)?; a.and(ecx, 1u32)?; a.and(ecx, r9d)?;
-                a.mov(r10d, eax)?; a.not(r10d)?; a.and(ecx, r10d)?;
-                a.shl(ecx, 3)?; a.or(ecx, r8d)?;
+                // r8-r11 hold guest X3-X6; use rsi/rdi as scratch instead.
+                a.mov(esi, eax)?; a.or(esi, ecx)?; a.shl(esi, 1)?; a.or(esi, ecx)?;
+                a.mov(edi, ecx)?; a.not(edi)?;
+                a.mov(ecx, edx)?; a.and(ecx, 1u32)?; a.and(ecx, edi)?;
+                a.mov(edi, eax)?; a.not(edi)?; a.and(ecx, edi)?;
+                a.shl(ecx, 3)?; a.or(ecx, esi)?;
                 a.mov(gs(OFF_NZCV), ecx)?;
                 self.flags_from_nzcv(&mut a, false)?;
             }
@@ -2636,20 +2661,21 @@ impl Emitter {
                 a.mov(eax, edx)?;
                 a.and(eax, 0x40u32)?;
                 a.shr(eax, 6)?;              // eax = ZF
-                a.mov(r8d, eax)?;
-                a.or(r8d, ecx)?;             // C = ZF | PF
-                a.shl(r8d, 1)?;
-                a.or(r8d, ecx)?;             // V = PF
-                a.mov(r9d, ecx)?;
-                a.not(r9d)?;                 // ~PF
+                // r8-r11 hold guest X3-X6; use rsi/rdi as scratch instead.
+                a.mov(esi, eax)?;
+                a.or(esi, ecx)?;             // C = ZF | PF
+                a.shl(esi, 1)?;
+                a.or(esi, ecx)?;             // V = PF
+                a.mov(edi, ecx)?;
+                a.not(edi)?;                 // ~PF
                 a.mov(ecx, edx)?;
                 a.and(ecx, 1u32)?;           // CF
-                a.and(ecx, r9d)?;
-                a.mov(r10d, eax)?;
-                a.not(r10d)?;
-                a.and(ecx, r10d)?;           // N = CF & !PF & !ZF
+                a.and(ecx, edi)?;
+                a.mov(edi, eax)?;
+                a.not(edi)?;
+                a.and(ecx, edi)?;            // N = CF & !PF & !ZF
                 a.shl(ecx, 3)?;
-                a.or(ecx, r8d)?;
+                a.or(ecx, esi)?;
                 a.mov(gs(OFF_NZCV), ecx)?;
                 self.flags_from_nzcv(&mut a, false)?;
             }
@@ -2741,7 +2767,7 @@ impl Emitter {
                     a.mov(ecx, *propagate_nan as i32)?;
                     a.sub(rsp, 8i32)?;
                     a.mov(rax, phoenix_fminmax_f64 as *const () as usize as i64)?;
-                    a.call(rax)?;
+                    self.call_safe(&mut a)?;
                     a.add(rsp, 8i32)?;
                     a.movq(qword_ptr(r14 + off), xmm0)?;
                 } else {
@@ -2754,7 +2780,7 @@ impl Emitter {
                     a.mov(ecx, *propagate_nan as i32)?;
                     a.sub(rsp, 8i32)?;
                     a.mov(rax, phoenix_fminmax_f32 as *const () as usize as i64)?;
-                    a.call(rax)?;
+                    self.call_safe(&mut a)?;
                     a.add(rsp, 8i32)?;
                     a.movd(dword_ptr(r14 + off), xmm0)?;
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;

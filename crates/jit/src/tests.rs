@@ -1380,3 +1380,44 @@ fn ldxr_stlxr_cas_loop_matches_architecture() {
     assert_eq!(cell, 9, "store happened");
     assert_eq!(reason, crate::ExitReason::BlockEnd(0x1018));
 }
+
+#[test]
+fn floating_compare_keeps_hot_x3_through_the_block() {
+    // r8-r11 hold guest X3-X6. The FCMP flag lowering used them as scratch,
+    // so a value computed in X3 before the compare (a stack address passed as
+    // the fourth argument at the call site) arrived as zero in the callee.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::AddImm { rd: 3, rn: 32, imm: 16, flags: FlagInfo::default(), wide: true },
+        IrOp::Fcmp { vn: 0, vm: 1, size: 8 },
+        IrOp::Orr {
+            rd: 0, rn: 31, rm: 3,
+            flags: FlagInfo::default(), wide: true, invert_rm: false,
+        },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[3], 0x8010, "FCMP must not clobber guest X3");
+    assert_eq!(state.x[0], 0x8010, "X3 value must survive to the next op");
+}
+
+#[test]
+fn floating_compare_zero_keeps_hot_x3_through_the_block() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::AddImm { rd: 3, rn: 32, imm: 16, flags: FlagInfo::default(), wide: true },
+        IrOp::FcmpZero { vn: 0, size: 8 },
+        IrOp::Orr {
+            rd: 0, rn: 31, rm: 3,
+            flags: FlagInfo::default(), wide: true, invert_rm: false,
+        },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[3], 0x8010, "FCMPZERO must not clobber guest X3");
+    assert_eq!(state.x[0], 0x8010);
+}
