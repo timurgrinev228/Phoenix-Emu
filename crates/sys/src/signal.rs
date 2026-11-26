@@ -230,43 +230,70 @@ pub extern "C" fn fault_handler(
     let (handler, flags) = state::guest_handler(signo as usize);
     // 0 = SIG_DFL, 1 = SIG_IGN. Both mean "no guest handler installed".
     if lookup != 0 {
-        // Host RIP outside JIT: defer to the dispatch loop if the guest has a
-        // handler, otherwise this is a genuine host fault and must crash.
-        if !ctx.is_null() && handler != 0 && handler != 1 {
-            unsafe { (*ctx).pending_signal = signo as u32; }
-            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
-            return;
+        // Host RIP outside JIT. Returning here would re-execute the same
+        // faulting host instruction forever, so hand control to the dispatch
+        // loop through the resume trampoline instead.
+        state::log_str("phoenix-emu-sys: host fault outside JIT code at ");
+        state::log_u64(host_pc);
+        state::log_str(" si_addr ");
+        state::log_u64(host_info.si_addr);
+        state::log_str(" signo ");
+        state::log_u64(signo as u64);
+        if !ctx.is_null() {
+            let c = unsafe { &*ctx };
+            state::log_str(" guest_pc ");
+            state::log_u64(c.pc);
+            state::log_str(" guest_sp ");
+            state::log_u64(c.sp);
+            for i in 0..31 {
+                state::log_str(" x");
+                state::log_u64(i as u64);
+                state::log_str("=");
+                state::log_u64(c.x[i]);
+            }
         }
-        state::log_str("phoenix-emu-sys: host fault outside JIT code, deferring\n");
+        state::log_str("\n");
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
+            return;
         }
-        return;
+        unsafe { raw::exit_group(128 + signo) };
     }
     if ctx.is_null() {
         unsafe { raw::exit_group(128 + signo) };
     }
-    if handler == 0 || handler == 1 {
-        unsafe { (*ctx).pending_signal = signo as u32; }
-        PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
-        return;
-    }
-    let _ = raised;
-
     let guest_pc = if mapped.guest_pc != 0 {
         mapped.guest_pc
     } else {
         unsafe { (*ctx).pc }
     };
+    if handler == 0 || handler == 1 {
+        // No guest handler: let the dispatch loop finish the signal and move
+        // past the faulting instruction. Returning here would re-execute it.
+        unsafe {
+            (*ctx).pc = guest_pc;
+            (*ctx).pending_signal = signo as u32;
+        }
+        PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+        host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
+        return;
+    }
+    let _ = raised;
+
     let frame = unsafe {
         synthesize_frame(&*ctx, signo, host_info.si_addr, guest_pc, flags & SA_ONSTACK != 0)
     };
     let (si_addr, uc_addr, new_sp) = match frame {
         Ok(v) => v,
         Err(_) => {
-            unsafe { (*ctx).pending_signal = signo as u32; }
+            unsafe {
+                (*ctx).pc = guest_pc;
+                (*ctx).pending_signal = signo as u32;
+            }
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
             return;
         }
     };
