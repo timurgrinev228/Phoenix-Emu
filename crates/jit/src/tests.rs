@@ -1296,3 +1296,17 @@ fn invalidate_all_forgets_translated_blocks() {
     assert!(jit.lookup(0x1000).is_none());
     assert_eq!(jit.enter(&mut state), crate::ExitReason::Miss(0x1000));
 }
+
+#[test]
+fn sub_reg_shift_32_zero_extends() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[9] = 28;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::AddRegShift {
+        rd: 10, rn: 9, rm: 9, amount: 3, asr: false, sub: true,
+        wide: false, shift_kind: 0,
+    }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[10], 0xffff_ff3c);
+}
