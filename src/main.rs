@@ -434,7 +434,11 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
     }
     // Our decoder emits `Raw` when it cannot lower an instruction. Hand the
     // whole guest window to the vendored translator instead of trapping.
-    if block.ops.iter().any(|op| matches!(op, ir::IrOp::Raw(_))) {
+    // PHOENIX_TRANSLATOR_ALL routes every block through the vendored backend so we
+    // can A/B test our own decoder/emitter without changing the default path.
+    if std::env::var_os("PHOENIX_TRANSLATOR_ALL").is_some()
+        || block.ops.iter().any(|op| matches!(op, ir::IrOp::Raw(_)))
+    {
         match jit.compile_translator(&bytes, pc) {
             Ok(()) => {
                 if let Some((entry, len)) = jit.translator_block_info(pc) {
@@ -443,7 +447,11 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
                 trace!("translator fallback {pc:#x}: {len} host bytes", len = jit.translator_block_info(pc).map(|x| x.1).unwrap_or(0));
                 return Ok(());
             }
-            Err(e) => return Err(format!("translator failed at {pc:#x}: {e:?}")),
+            Err(e) => {
+                // In A/B mode an unsupported encoding must not stop the run:
+                // fall through to our original emitter for that one block.
+                trace!("translator refused {pc:#x}: {e:?}");
+            }
         }
     }
     let compiled = jit.compile(&block).map_err(|e| format!("emit failed: {e:?}"))?;

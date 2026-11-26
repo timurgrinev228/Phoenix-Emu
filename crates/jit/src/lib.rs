@@ -453,6 +453,15 @@ impl Jit {
         let pc = state.pc;
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {
             let (reason, _) = unsafe { block.enter(state, &mut *self.context) };
+            if let ExitReason::Svc { imm, .. } = reason {
+                // Vendored blocks exit on SVC instead of calling our syscall
+                // helper from generated code. Run the same helper here so the
+                // guest sees identical arguments, result and signal behavior.
+                let nr = state.x[8];
+                let ret = unsafe { (self.context.syscall_fn)(state, nr) };
+                state.x[0] = ret as u64;
+                return ExitReason::Svc { imm, ret };
+            }
             return reason;
         }
         let Some(h) = self.registry.by_pc.get(&pc) else {
