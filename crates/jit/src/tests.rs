@@ -1350,3 +1350,33 @@ fn clone_for_child_starts_with_empty_lookup() {
     assert!(!child.has_translator(0x1000));
     assert_eq!(child.features(), jit.features());
 }
+
+#[test]
+fn ldxr_stlxr_cas_loop_matches_architecture() {
+    // Mirrors 0x1826b5c: mov x16,x0; ldxr x0,[x2]; cmp x0,x16;
+    // b.ne done; stlxr w17,x1,[x2]; cbnz w17,loop; ret
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    let mut cell = 5u64;
+    let data = &cell as *const u64 as u64;
+    state.x[2] = data;
+    state.x[0] = 5;
+    state.x[1] = 9;
+    unsafe {
+        sys::set_gs_base(&state).unwrap();
+    }
+    let ops = vec![
+        IrOp::Orr { rd: 16, rn: 31, rm: 0, flags: FlagInfo::default(), wide: true, invert_rm: false },
+        IrOp::Ldxr { rt: 0, base: 2, acquire: false, size: 8 },
+        IrOp::Cmp { rn: 0, rm: 16, wide: true, shift_kind: 0, amount: 0, negate: false },
+        IrOp::BCond { cond: ir::Cond::Ne, target: 0x1030 },
+        IrOp::Stxr { rs: 17, rt: 1, base: 2, release: true, size: 8 },
+        IrOp::CBz { rn: 17, target: 0x1000, nonzero: true },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    let reason = jit.enter(&mut state);
+    assert_eq!(state.x[0], 5, "ldxr returns the old value");
+    assert_eq!(state.x[17], 0, "stlxr succeeds");
+    assert_eq!(cell, 9, "store happened");
+    assert_eq!(reason, crate::ExitReason::BlockEnd(0x1018));
+}
