@@ -43,6 +43,9 @@ static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
 static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
+/// Serialize block compilation across guest threads: one PC must never be
+/// decoded/compiled concurrently by the parent and a clone child.
+static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 /// Preallocated guest frames for clone children: allocating in the child
 /// after a host clone is unsafe (malloc locks are inherited held).
 static CHILD_FRAMES: OnceLock<Vec<u64>> = OnceLock::new();
@@ -508,31 +511,17 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
         len: usize,
     }
     let mut buf = vec![0u8; max];
-    let local = IoVec { base: buf.as_mut_ptr(), len: max };
-    let remote = IoVec { base: pc as *mut u8, len: max };
-    let n: isize;
+    // The guest address space is the host address space: no cross-process
+    // read is needed, and process_vm_readv from a clone child can observe a
+    // torn view of guest code being rewritten by another thread.
     unsafe {
-        core::arch::asm!(
-            "syscall",
-            inlateout("rax") 310isize => n, // SYS_process_vm_readv on x86-64
-            in("rdi") std::process::id() as usize,
-            in("rsi") &local as *const IoVec as usize,
-            in("rdx") 1usize,
-            in("r10") &remote as *const IoVec as usize,
-            in("r8") 1usize,
-            in("r9") 0usize,
-            lateout("rcx") _,
-            lateout("r11") _,
-        );
+        std::ptr::copy_nonoverlapping(pc as *const u8, buf.as_mut_ptr(), max);
     }
-    if n <= 0 {
-        return Vec::new();
-    }
-    buf.truncate(n as usize);
     buf
 }
 
 fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
+    let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let bytes = guest_bytes(image, pc, 256);
     if bytes.len() < 4 {
         return Err(format!("cannot fetch guest code at {pc:#x}"));
