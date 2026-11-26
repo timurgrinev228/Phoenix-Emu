@@ -1528,3 +1528,24 @@ fn fmadd_matches_fused_multiply_add() {
     let got = f64::from_le_bytes(jit.context.vregs[27 * 16..27 * 16 + 8].try_into().unwrap());
     assert_eq!(got, a.mul_add(b, c));
 }
+
+#[test]
+fn fmul_scalar_double_uses_vn_times_vm() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.context.vregs[31 * 16..31 * 16 + 8].copy_from_slice(&1.0f64.to_le_bytes());
+    jit.context.vregs[25 * 16..25 * 16 + 8].copy_from_slice(&0.5f64.to_le_bytes());
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::Fmul { vd: 21, vn: 31, vm: 25, size: 8 }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(
+        f64::from_le_bytes(jit.context.vregs[21 * 16..21 * 16 + 8].try_into().unwrap()),
+        0.5
+    );
+}
