@@ -112,6 +112,7 @@ const ICACHE_EMPTY: u64 = u64::MAX;
 /// be edited by this crate). Contains the software return-address stack, the
 /// indirect-branch cache, helper function pointers and the NEON register file.
 #[repr(C)]
+#[derive(Clone)]
 pub struct JitContext {
     /// Software return-address stack (64 entries, ARM `BL` pushes here).
     pub sras: [u64; 64],
@@ -213,7 +214,7 @@ extern "C" fn dispatch(ctx: *mut JitContext, target: u64) -> usize {
 }
 
 impl JitContext {
-    pub(crate) fn new(registry: *mut BlockRegistry) -> Self {
+    pub fn new(registry: *mut BlockRegistry) -> Self {
         Self {
             sras: [0; 64],
             sras_sp: 0,

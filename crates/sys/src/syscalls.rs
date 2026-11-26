@@ -920,6 +920,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     // Keep the host stack pointer in a register across the syscall: the
     // child starts on the guest stack, so a Rust local would be unreadable
     // there. Restore RSP inside the same asm block before Rust code resumes.
+    crate::state::set_clone_child_tls(args.tls);
     let mut nr = raw::SYS_CLONE3 as i64;
     let ret: i64;
     let saved: u64;

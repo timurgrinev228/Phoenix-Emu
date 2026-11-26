@@ -59,9 +59,10 @@ pub mod cache;
 pub mod context;
 pub mod emit;
 
+pub use context::JitContext;
 
 use ir::{CpuState, GuestVaddr, IrBlock};
-use context::{BlockRegistry, ExitInfo, JitContext, RawEntry};
+use context::{BlockRegistry, ExitInfo, RawEntry};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -245,6 +246,8 @@ pub struct Jit {
     translator_blocks: HashMap<GuestVaddr, Arc<translator::NativeBlock>>,
     /// PCs the vendored backend had to leave to our native emitter.
     native_only: std::collections::HashSet<GuestVaddr>,
+    /// Per-thread runtime context installed by a clone child.
+    child_context: Option<*mut context::JitContext>,
     features: CpuFeatures,
     cache_enabled: bool,
 }
@@ -266,6 +269,7 @@ impl Jit {
             trampolines: Vec::new(),
             translator_blocks: HashMap::new(),
             native_only: std::collections::HashSet::new(),
+            child_context: None,
             features: CpuFeatures::detect(),
             cache_enabled: true,
         }
@@ -457,11 +461,26 @@ impl Jit {
         self.translator_blocks.get(&pc).map(|b| (b.entry_addr(), b.code_len()))
     }
 
+    /// Pointer to the context the next block entry will use.
+    pub fn current_context_ptr(&mut self) -> *mut context::JitContext {
+        self.active_context()
+    }
+
+    /// Use a per-thread JitContext (clone child) for subsequent entries.
+    pub fn use_context(&mut self, ctx: *mut context::JitContext) {
+        self.child_context = Some(ctx);
+    }
+
+    fn active_context(&mut self) -> *mut context::JitContext {
+        self.child_context.unwrap_or(&mut *self.context as *mut context::JitContext)
+    }
+
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {
-            let (mut reason, _) = unsafe { block.enter(state, &mut *self.context) };
+            let ctx = self.active_context();
+            let (mut reason, _) = unsafe { block.enter(state, &mut *ctx) };
             if let ExitReason::Unsupported(pc32) = reason {
                 let pc = pc32 as u64;
                 // The vendored backend leaves some services (scalar FP,
@@ -475,7 +494,7 @@ impl Jit {
                 // helper from generated code. Run the same helper here so the
                 // guest sees identical arguments, result and signal behavior.
                 let nr = state.x[8];
-                let ret = unsafe { (self.context.syscall_fn)(state, nr) };
+                let ret = unsafe { ((*ctx).syscall_fn)(state, nr) };
                 state.x[0] = ret as u64;
                 return ExitReason::Svc { imm, ret };
             }
@@ -486,7 +505,8 @@ impl Jit {
         };
         let entry = h.entry;
         let f: RawEntry = unsafe { std::mem::transmute::<usize, RawEntry>(entry) };
-        decode_exit(f(state, &mut *self.context))
+        let ctx = self.active_context();
+        decode_exit(unsafe { f(state, &mut *ctx) })
     }
 
     /// Push onto the software RAS (useful when entering a block at a call

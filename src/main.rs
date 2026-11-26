@@ -4,7 +4,7 @@
 
 use decoder::decode_block;
 use ir::{CpuState, GuestVaddr};
-use jit::{ExitReason, Jit};
+use jit::{ExitReason, Jit, JitContext};
 use loader::{try_load_elf, try_open_appimage, LoadedImage};
 use sys::{
     dispatch, install_handlers, set_current_context, set_guest_process_info, set_gs_base,
@@ -47,6 +47,8 @@ static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
 /// after a host clone is unsafe (malloc locks are inherited held).
 static CHILD_FRAMES: OnceLock<Vec<u64>> = OnceLock::new();
 static CHILD_NEXT: AtomicUsize = AtomicUsize::new(0);
+/// Preallocated per-thread JitContexts (VREGS/RAS/icache), see CHILD_FRAMES.
+static CHILD_JIT_CTX: OnceLock<Vec<u64>> = OnceLock::new();
 
 macro_rules! trace_block {
     ($($arg:tt)*) => {
@@ -358,6 +360,30 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
         let _ = set_gs_base(&*child_ptr);
     }
     set_current_context(child_ptr);
+
+    // The new guest thread needs its own VREGS/RAS/indirect cache. The JIT
+    // keeps r14 pointing at a JitContext; make it point at this thread's copy.
+    let jit_ctx_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
+    let jit_slot = CHILD_NEXT.load(Ordering::Relaxed).saturating_sub(1) % jit_ctx_frames.len();
+    let jit_ctx_ptr = jit_ctx_frames[jit_slot] as *mut JitContext;
+    let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+    let parent_ctx = jit.current_context_ptr();
+    unsafe {
+        *jit_ctx_ptr = (*parent_ctx).clone();
+        // The clone happened inside a block entered with the parent context
+        // still in r14. Drop its predictions too before the child re-enters.
+        (*parent_ctx).sras_sp = 0;
+        (*parent_ctx).icache_pc = [u64::MAX; 2];
+        (*parent_ctx).icache_addr = [0; 2];
+        // A fresh thread starts with no predicted returns or indirect targets.
+        (*jit_ctx_ptr).sras_sp = 0;
+        (*jit_ctx_ptr).icache_pc = [u64::MAX; 2];
+        (*jit_ctx_ptr).icache_addr = [0; 2];
+    }
+    jit.use_context(jit_ctx_ptr);
+
+    // clone3 carries the guest TLS pointer; expose it to the child's MRS.
+    child.tpidr_el0 = sys::state::clone_child_tls();
     0
 }
 
@@ -527,6 +553,11 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     CHILD_FRAMES.get_or_init(|| {
         (0..16)
             .map(|_| Box::into_raw(Box::new(CpuState::new(0, 0, 0))) as u64)
+            .collect()
+    });
+    CHILD_JIT_CTX.get_or_init(|| {
+        (0..16)
+            .map(|_| Box::into_raw(Box::new(JitContext::new(std::ptr::null_mut()))) as u64)
             .collect()
     });
     sys::state::set_clone_child_hook(clone_child_hook);

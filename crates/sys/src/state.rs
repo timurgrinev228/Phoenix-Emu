@@ -45,6 +45,17 @@ static CALLBACKS: AtomicPtr<HostCallbacks> = AtomicPtr::new(core::ptr::null_mut(
 /// The embedder uses it to give the new guest thread its own register frame.
 static CLONE_CHILD_HOOK: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+static CLONE_CHILD_TLS: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_clone_child_tls(tls: u64) {
+    CLONE_CHILD_TLS.store(tls, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn clone_child_tls() -> u64 {
+    CLONE_CHILD_TLS.load(Ordering::Relaxed)
+}
 
 pub fn set_clone_child_hook(hook: unsafe extern "C" fn() -> i32) {
     CLONE_CHILD_HOOK.store(hook as usize as u64, Ordering::Release);
