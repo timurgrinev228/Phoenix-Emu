@@ -1549,3 +1549,20 @@ fn fmul_scalar_double_uses_vn_times_vm() {
         0.5
     );
 }
+
+#[test]
+fn movz_shift_32_materialises_full_guest_value() {
+    // First instruction of the Bun JIT block at guest PC 0x7ffff51b0314.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::Movz { rd: 2, imm: 0x6aab, shift: 32, wide: true }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[2], 0x6aab_0000_0000);
+}
