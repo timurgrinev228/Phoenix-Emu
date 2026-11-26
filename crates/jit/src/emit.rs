@@ -373,6 +373,13 @@ impl Emitter {
         let targets: Vec<u64> = self.patches.iter().map(|p| p.1).collect();
         for target in targets {
             let mut a = CodeAssembler::new(64)?;
+            // A taken conditional branch reaches this stub *instead of* the
+            // block epilogue. Without a spill here every hot guest register
+            // and SP change made before the branch was lost on return to the
+            // dispatcher, corrupting return values and LR for the next block.
+            self.spill_all(&mut a)?;
+            self.spill_flags(&mut a)?;
+            self.flags_to_nzcv(&mut a, self.carry_inverted)?;
             a.mov(rdx, target)?;
             a.mov(rax, exit::BLOCK_END)?;
             self.return_to_host(&mut a)?;

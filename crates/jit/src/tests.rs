@@ -26,6 +26,29 @@ fn and_imm_64_zero_extends_the_mask() {
 }
 
 #[test]
+fn taken_branch_exit_spills_hot_registers() {
+    // A taken BCond exits through a per-target stub, not the block epilogue.
+    // X0 must still be visible to the dispatcher after that exit.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = 1;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::SubImm {
+            rd: 31, rn: 1, imm: 1,
+            flags: FlagInfo { flags_written: true, flags_read: false, carry_inverted: false },
+            wide: false,
+        },
+        IrOp::Movz { rd: 0, imm: 42, shift: 0, wide: true },
+        IrOp::BCond { cond: ir::Cond::Eq, target: 0x2000 },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    let reason = jit.enter(&mut state);
+    assert_eq!(state.x[0], 42, "taken branch must spill X0 before exiting");
+    assert_eq!(reason, crate::ExitReason::BlockEnd(0x2000));
+}
+
+#[test]
 fn bfxil_keeps_destination_high_bits() {
     // bfxil x0, x12, #56, #8: take the top byte of X12 into the low byte
     // of X0 while preserving X0's tag bits above bit 7.
