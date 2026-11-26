@@ -183,12 +183,89 @@ unsafe fn synthesize_frame(
     Ok((siginfo_addr, ucontext_addr, new_sp))
 }
 
+/// Raw, callback-independent record of a fault that arrives before any guest
+/// context is available. Uses only syscalls and stack buffers.
+unsafe fn silent_dump(sig: i32, info: *mut KernelSigInfo, uc: *mut KernelUContext) {
+    let path = b"/dev/null\0";
+    let fd: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall", inlateout("rax") 257isize => fd,
+            in("rdi") -100isize, in("rsi") path.as_ptr(),
+            in("rdx") (1i32 | 64 | 512) as usize, in("r10") 0o600usize,
+            lateout("rcx") _, lateout("r11") _);
+    }
+    if fd < 0 { return; }
+    let (code, addr) = if info.is_null() {
+        (0u64, 0u64)
+    } else {
+        unsafe { ((*info).si_code as u64, (*info).si_addr) }
+    };
+    let (rip, rsp, r14, r15) = if uc.is_null() {
+        (0u64, 0u64, 0u64, 0u64)
+    } else {
+        let g = unsafe { &(*uc).uc_mcontext.gregs };
+        (g[REG_RIP] as u64, g[15] as u64, g[6] as u64, g[7] as u64)
+    };
+    let tid: i64;
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") 186isize => tid,
+            lateout("rcx") _, lateout("r11") _);
+    }
+    let mut guest_pc = 0u64;
+    if let Some(cb) = state::callbacks() {
+        let mut m = PcMapEntry::default();
+        if unsafe { (cb.lookup_pc)(rip, &mut m) } == 0 {
+            guest_pc = m.guest_pc;
+        }
+    }
+    let mut line = [b'0'; 320];
+    let mut len = 0usize;
+    for (tag, v) in [
+        (b" sig ".as_slice(), sig as u64), (b" code ".as_slice(), code),
+        (b" addr ".as_slice(), addr), (b" rip ".as_slice(), rip),
+        (b" rsp ".as_slice(), rsp), (b" r14 ".as_slice(), r14),
+        (b" r15 ".as_slice(), r15), (b" tid ".as_slice(), tid as u64),
+        (b" gpc ".as_slice(), guest_pc),
+    ] {
+        for &b in tag { line[len] = b; len += 1; }
+        let mut d = [b'0'; 16];
+        let mut n = 0usize;
+        let mut x = v;
+        while x != 0 { d[n] = b"0123456789abcdef"[(x & 15) as usize]; n += 1; x >>= 4; }
+        if n == 0 { n = 1; }
+        while n > 0 { n -= 1; line[len] = d[n]; len += 1; }
+    }
+    if !uc.is_null() {
+        line[len] = b' '; len += 1;
+        let g = unsafe { &(*uc).uc_mcontext.gregs };
+        for i in 0..17usize {
+            let mut d = [b'0'; 16];
+            let mut n = 0usize;
+            let mut x = g[i] as u64;
+            while x != 0 { d[n] = b"0123456789abcdef"[(x & 15) as usize]; n += 1; x >>= 4; }
+            if n == 0 { n = 1; }
+            while n > 0 { n -= 1; line[len] = d[n]; len += 1; }
+            line[len] = b' '; len += 1;
+        }
+    }
+    line[len] = b'\n'; len += 1;
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") 1isize => _,
+            in("rdi") fd as usize, in("rsi") line.as_ptr(), in("rdx") len,
+            lateout("rcx") _, lateout("r11") _);
+        core::arch::asm!("syscall", inlateout("rax") 3isize => _,
+            in("rdi") fd as usize, lateout("rcx") _, lateout("r11") _);
+    }
+}
+
 /// Host signal handler. Must stay async-signal-safe.
 pub extern "C" fn fault_handler(
     signo: i32,
     info: *mut KernelSigInfo,
     uc: *mut KernelUContext,
 ) {
+    unsafe { silent_dump(signo, info, uc) };
     let Some(cb) = state::callbacks() else {
         unsafe { raw::exit_group(128 + signo) };
     };
