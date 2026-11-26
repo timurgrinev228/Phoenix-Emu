@@ -416,6 +416,9 @@ pub enum IrOp {
     NeonXtn { vd: u8, vn: u8, elem_bytes: u8, high: bool },
     /// LD1R: load one element and replicate it across the vector.
     NeonLd1R { vt: u8, base: RegIndex, disp: i64, elem_bytes: u8, post: bool },
+    /// LD1 single-structure lane load: read `elem_bytes` into the indexed
+    /// half of Vt (e.g. `ld1 {v4.d}[1], [x16]` writes vregs[4] + 8).
+    NeonLd1Lane { vt: u8, base: RegIndex, index: u8, elem_bytes: u8 },
     /// FMUL Vd.<T>, Vn.<T>, Vm.<T>[lane]: multiply by a replicated element.
     NeonFmulElem { vd: u8, vn: u8, vm: u8, lane: u8, elem_bytes: u8 },
     /// SCVTF from a scalar FP/vector register (source is in Vn, not a GPR).

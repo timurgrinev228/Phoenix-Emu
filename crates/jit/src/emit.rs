@@ -2475,6 +2475,13 @@ impl Emitter {
                 self.call_safe(&mut a)?;
                 self.reload_all(&mut a)?;
             }
+            IrOp::NeonLd1Lane { vt, base, index, elem_bytes } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                load_mem(&mut a, rax, rdx, 0, *elem_bytes as u32, false)?;
+                let off = CTX_VREGS + ((*vt as usize & 31) * 16) + (*index as usize) * 8;
+                a.mov(qword_ptr(r14 + off as i32), rax)?;
+            }
             IrOp::NeonLd1R { vt, base, disp, elem_bytes, post } => {
                 extern "C" { fn phoenix_ld1r(dst: *mut u8, src: *const u8, elem: u64); }
                 let b = self.load_reg(&mut a, *base, rdx)?;

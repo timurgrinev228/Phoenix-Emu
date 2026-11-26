@@ -985,6 +985,22 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- LD1 { Vt.<T> }[index], [Xn] (single structure, one lane) ---------
+    // AArch64: 0d400400 | size=01 .2D, opcode=100, lane=0, Q selects d[0/1].
+    if word & 0xbf00_0000 == 0x0d00_0000
+        && word & (1 << 22) != 0
+        && (word >> 13) & 7 == 4
+        && (word >> 12) & 1 == 0
+        && (word >> 10) & 3 == 1
+        && word & (31 << 16) == 0
+    {
+        return Some(IrOp::NeonLd1Lane {
+            vt: (word & 0x1F) as u8,
+            base: sp_operand(field(word, 5, 0x1F) as RegIndex),
+            index: (word >> 30) as u8 & 1,
+            elem_bytes: 8,
+        });
+    }
     // ---- LD1R { Vt.<T> }, [Xn], #imm ---------------------------------------
     if (word & 0xFFDF_C000) == 0x4DDF_C000 || (word & 0xFFDF_C000) == 0x4D40_C000 {
         let elem_bytes = match field(word, 10, 0x7) {
@@ -2882,5 +2898,15 @@ mod tests {
         assert_eq!(block.pc_start, PC);
         assert_eq!(block.guest_pages, vec![PC & !0xFFF]);
         assert_eq!(block.hash[0] != 0 || block.hash[1] != 0, true);
+    }
+}
+
+#[cfg(test)]
+mod ld1_lane_tests {
+    use super::*;
+    #[test]
+    fn decodes_ld1_single_lane_d() {
+        assert!(matches!(decode_one(0x4d40_8604, 0),
+            IrOp::NeonLd1Lane { vt: 4, base: 16, index: 1, elem_bytes: 8 }));
     }
 }

@@ -1485,3 +1485,23 @@ fn translator_fp_exit_marks_full_guest_pc_native_only() {
     assert!(jit.is_native_only(pc), "full guest PC must be marked native-only");
     assert_eq!(reason, ExitReason::Miss(pc));
 }
+
+#[test]
+fn ld1_lane_loads_the_indexed_vector_half() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    let data = 0x1122_3344_5566_7788u64;
+    state.x[16] = &data as *const u64 as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::NeonLd1Lane { vt: 4, base: 16, index: 1, elem_bytes: 8 }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    let off = 4 * 16 + 8;
+    assert_eq!(u64::from_le_bytes(jit.context.vregs[off..off + 8].try_into().unwrap()), data);
+    assert_eq!(u64::from_le_bytes(jit.context.vregs[4 * 16..4 * 16 + 8].try_into().unwrap()), 0);
+}
