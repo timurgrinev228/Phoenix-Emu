@@ -514,6 +514,19 @@ impl Jit {
         self.child_context.unwrap_or(&mut *self.context as *mut context::JitContext)
     }
 
+    /// The vendored backend leaves some services (scalar FP, pointer
+    /// authentication, AMX) to our emitter. `Unsupported` carries only a
+    /// 32-bit payload, so callers must pass the FULL guest PC from BlockExit;
+    /// marking a truncated address made Bun's FP/dtoa block recompile forever.
+    fn lower_unsupported(&mut self, reason: ExitReason, full_pc: u64) -> ExitReason {
+        if matches!(reason, ExitReason::Unsupported(_)) {
+            self.native_only.insert(full_pc);
+            ExitReason::Miss(full_pc)
+        } else {
+            reason
+        }
+    }
+
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
@@ -524,15 +537,8 @@ impl Jit {
                 return ExitReason::Miss(pc);
             }
             let ctx = self.active_context();
-            let (mut reason, _) = unsafe { block.enter(state, &mut *ctx) };
-            if let ExitReason::Unsupported(pc32) = reason {
-                let pc = pc32 as u64;
-                // The vendored backend leaves some services (scalar FP,
-                // pointer authentication, AMX) to the host. Map that exit to
-                // a miss so the dispatcher lowers this PC with our emitter.
-                self.native_only.insert(pc);
-                reason = ExitReason::Miss(pc);
-            }
+            let (mut reason, be) = unsafe { block.enter(state, &mut *ctx) };
+            reason = self.lower_unsupported(reason, be.next_pc);
             if let ExitReason::Svc { imm, .. } = reason {
                 // Vendored blocks exit on SVC instead of calling our syscall
                 // helper from generated code. Run the same helper here so the

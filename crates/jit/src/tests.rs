@@ -1476,3 +1476,12 @@ fn flags_survive_a_tail_branch_into_a_csel_block() {
     jit.enter(&mut state);
     assert_eq!(state.x[8], 0x31701f, "ZF from the CMP must reach CSEL");
 }
+
+#[test]
+fn translator_fp_exit_marks_full_guest_pc_native_only() {
+    let pc = 0x7fff_f51b_0354u64;
+    let mut jit = Jit::new();
+    let reason = jit.lower_unsupported(ExitReason::Unsupported(pc as u32), pc);
+    assert!(jit.is_native_only(pc), "full guest PC must be marked native-only");
+    assert_eq!(reason, ExitReason::Miss(pc));
+}
