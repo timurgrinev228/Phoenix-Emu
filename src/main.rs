@@ -598,9 +598,10 @@ fn untag_pc(pc: GuestVaddr) -> GuestVaddr {
     if pc >> 56 != 0 {
         pc & 0x00ff_ffff_ffff_ffff
     } else if pc <= 0xffff_ffff && pc >> 24 >= 0x80 {
-        // Bun/V8 compressed code pointers keep a tag in byte 3 of a 32-bit
-        // value (e.g. 0xf51b0354 -> guest PC 0x1b0354).
-        pc & 0x00ff_ffff
+        // JSC compressed code pointers carry only the low 32 bits of a guest
+        // address; the upper bits come from the JIT arena base (0x7ffff000...
+        // with ASLR disabled). 0xf51b0354 -> 0x7ffff51b0354.
+        pc | 0x0000_7fff_f000_0000
     } else {
         pc
     }
@@ -1375,7 +1376,7 @@ mod tests {
 
     #[test]
     fn untags_compressed_and_pointer_authenticated_targets() {
-        assert_eq!(untag_pc(0xf51b_0354), 0x1b_0354);
+        assert_eq!(untag_pc(0xf51b_0354), 0x7fff_f51b_0354);
         assert_eq!(untag_pc(0xf6ff_ffff_ffff_ffff), 0x00ff_ffff_ffff_ffff);
         assert_eq!(untag_pc(0x1826_b5c), 0x1826_b5c);
         assert_eq!(untag_pc(0x7fff_f50a_06c4), 0x7fff_f50a_06c4);
