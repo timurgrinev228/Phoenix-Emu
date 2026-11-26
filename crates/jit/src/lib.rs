@@ -518,9 +518,13 @@ impl Jit {
     /// authentication, AMX) to our emitter. `Unsupported` carries only a
     /// 32-bit payload, so callers must pass the FULL guest PC from BlockExit;
     /// marking a truncated address made Bun's FP/dtoa block recompile forever.
-    fn lower_unsupported(&mut self, reason: ExitReason, full_pc: u64) -> ExitReason {
+    fn lower_unsupported(&mut self, reason: ExitReason, full_pc: u64, block_pc: u64) -> ExitReason {
         if matches!(reason, ExitReason::Unsupported(_)) {
             self.native_only.insert(full_pc);
+            // Mark the whole translator block too: otherwise its start is
+            // retried through the vendored backend and leaves at the same FP
+            // instruction forever.
+            self.native_only.insert(block_pc);
             ExitReason::Miss(full_pc)
         } else {
             reason
@@ -530,6 +534,21 @@ impl Jit {
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
+        if std::env::var_os("PHOENIX_PROGRESS").is_some() {
+            static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+            static RING: std::sync::Mutex<std::collections::VecDeque<u64>> =
+                std::sync::Mutex::new(std::collections::VecDeque::new());
+            let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            RING.lock().unwrap().push_back(pc);
+            let mut r = RING.lock().unwrap();
+            while r.len() > 8 { r.pop_front(); }
+            if n % 100_000 == 0 {
+                let mut out = format!("blocks={n} ");
+                for p in r.iter() { out.push_str(&format!("{p:#x} ")); }
+                let _ = std::fs::write("/dev/null/progress.txt", out);
+            }
+        }
+        if !self.is_native_only(pc) {
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {
             if !block.is_fresh() {
                 // Guest code was rewritten after compilation (e.g. Bun JIT).
@@ -538,7 +557,10 @@ impl Jit {
             }
             let ctx = self.active_context();
             let (mut reason, be) = unsafe { block.enter(state, &mut *ctx) };
-            reason = self.lower_unsupported(reason, be.next_pc);
+            if std::env::var_os("PHOENIX_PROGRESS").is_some() && matches!(reason, ExitReason::Unsupported(_)) {
+                eprintln!("FPX pc={pc:#x} kind={} next={:#x}", be.kind, be.next_pc);
+            }
+            reason = self.lower_unsupported(reason, be.next_pc, pc);
             if let ExitReason::Svc { imm, .. } = reason {
                 // Vendored blocks exit on SVC instead of calling our syscall
                 // helper from generated code. Run the same helper here so the
@@ -549,6 +571,7 @@ impl Jit {
                 return ExitReason::Svc { imm, ret };
             }
             return reason;
+        }
         }
         let Some(h) = self.registry.by_pc.get(&pc) else {
             return ExitReason::Miss(pc);

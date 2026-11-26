@@ -1481,7 +1481,7 @@ fn flags_survive_a_tail_branch_into_a_csel_block() {
 fn translator_fp_exit_marks_full_guest_pc_native_only() {
     let pc = 0x7fff_f51b_0354u64;
     let mut jit = Jit::new();
-    let reason = jit.lower_unsupported(ExitReason::Unsupported(pc as u32), pc);
+    let reason = jit.lower_unsupported(ExitReason::Unsupported(pc as u32), pc, pc - 0x54);
     assert!(jit.is_native_only(pc), "full guest PC must be marked native-only");
     assert_eq!(reason, ExitReason::Miss(pc));
 }
