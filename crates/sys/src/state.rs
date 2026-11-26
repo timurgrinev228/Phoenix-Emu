@@ -179,19 +179,22 @@ pub fn guest_restorer() -> u64 {
     GUEST_RESTORER.load(Ordering::Acquire)
 }
 
-// Alternate signal stack installed by `sigaltstack`.
-static ALT_SP: AtomicU64 = AtomicU64::new(0);
-static ALT_SIZE: AtomicU64 = AtomicU64::new(0);
+// Alternate signal stack installed by `sigaltstack`. Each guest thread has
+// its own stack, so this must be per host thread, not a process global.
+thread_local! {
+    static ALT_SP: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static ALT_SIZE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[inline]
 pub fn set_altstack(sp: u64, size: u64) {
-    ALT_SP.store(sp, Ordering::Release);
-    ALT_SIZE.store(size, Ordering::Release);
+    ALT_SP.with(|c| c.set(sp));
+    ALT_SIZE.with(|c| c.set(size));
 }
 
 #[inline]
 pub fn altstack() -> (u64, u64) {
-    (ALT_SP.load(Ordering::Acquire), ALT_SIZE.load(Ordering::Acquire))
+    (ALT_SP.with(|c| c.get()), ALT_SIZE.with(|c| c.get()))
 }
 
 // Disposition replaced by the most recent `set_guest_handler`. The host

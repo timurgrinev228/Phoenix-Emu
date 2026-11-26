@@ -378,6 +378,7 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
     }
     // Clone the JIT in the parent: code buffers are shared as Arc, but the
     // child gets its own registry/chain table/RAS and its own invalidate path.
+    let parent_altstack = sys::state::altstack();
     let child_jit = {
         let parent_jit = &mut *JIT_PTR.load(Ordering::Acquire);
         let mut clone = parent_jit.clone_for_child();
@@ -390,6 +391,7 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
         let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
         let _ = set_gs_base(&*child_ptr);
         set_current_context(child_ptr);
+        sys::state::set_altstack(parent_altstack.0, parent_altstack.1);
         JIT_PTR.store(child_jit as *mut Jit, Ordering::Release);
         resume_guest(child_ptr);
     });
