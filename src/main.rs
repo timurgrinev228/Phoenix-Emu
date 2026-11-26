@@ -283,9 +283,19 @@ unsafe extern "C" fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
     if dst.is_null() || len > 1 << 20 {
         return -22;
     }
-    // Flat identity mapping: guest VA is a host pointer owned by LoadedImage.
-    std::ptr::copy_nonoverlapping(addr as *const u8, dst, len);
-    0
+    #[repr(C)]
+    struct IoVec { base: *mut u8, len: usize }
+    let mut local = IoVec { base: dst, len };
+    let remote = IoVec { base: addr as *mut u8, len };
+    let ret = unsafe {
+        libc_syscall3(
+            SYS_PROCESS_VM_READV,
+            std::process::id() as usize,
+            &remote as *const IoVec as usize,
+            &mut local as *mut IoVec as usize,
+        )
+    };
+    if ret == len as isize { 0 } else { -14 }
 }
 
 unsafe extern "C" fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
@@ -472,6 +482,23 @@ unsafe fn libc_write_raw(fd: usize, buf: *const u8, len: usize) -> isize {
     ret
 }
 
+const SYS_PROCESS_VM_READV: usize = 266;
+
+unsafe fn libc_syscall3(nr: usize, a: usize, b: usize, c: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr as isize => ret,
+        in("rdi") a,
+        in("rsi") b,
+        in("rdx") c,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    ret
+}
+
 pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
     // SAFETY: the dispatcher only touches the CpuState handed to it by the
     // generated block, which outlives the call.
@@ -513,11 +540,18 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
         len: usize,
     }
     let mut buf = vec![0u8; max];
-    // The guest address space is the host address space: no cross-process
-    // read is needed, and process_vm_readv from a clone child can observe a
-    // torn view of guest code being rewritten by another thread.
-    unsafe {
-        std::ptr::copy_nonoverlapping(pc as *const u8, buf.as_mut_ptr(), max);
+    let mut local = IoVec { base: buf.as_mut_ptr(), len: max };
+    let remote = IoVec { base: pc as *mut u8, len: max };
+    let ret = unsafe {
+        libc_syscall3(
+            SYS_PROCESS_VM_READV,
+            std::process::id() as usize,
+            &remote as *const IoVec as usize,
+            &mut local as *mut IoVec as usize,
+        )
+    };
+    if ret != max as isize {
+        buf.truncate(ret.max(0) as usize);
     }
     buf
 }
