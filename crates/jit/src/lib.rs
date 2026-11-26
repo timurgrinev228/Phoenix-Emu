@@ -60,6 +60,7 @@ pub mod context;
 pub mod emit;
 pub mod translator;
 pub use context::JitContext;
+use phoenix_emu_translator::block::ExitKind;
 
 use ir::{CpuState, GuestVaddr, IrBlock};
 use context::{BlockRegistry, ExitInfo, RawEntry};
@@ -534,20 +535,6 @@ impl Jit {
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
-        if std::env::var_os("PHOENIX_PROGRESS").is_some() {
-            static N: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-            static RING: std::sync::Mutex<std::collections::VecDeque<u64>> =
-                std::sync::Mutex::new(std::collections::VecDeque::new());
-            let n = N.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-            RING.lock().unwrap().push_back(pc);
-            let mut r = RING.lock().unwrap();
-            while r.len() > 8 { r.pop_front(); }
-            if n % 100_000 == 0 {
-                let mut out = format!("blocks={n} ");
-                for p in r.iter() { out.push_str(&format!("{p:#x} ")); }
-                let _ = std::fs::write("/dev/null/progress.txt", out);
-            }
-        }
         if !self.is_native_only(pc) {
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {
             if !block.is_fresh() {
@@ -557,8 +544,11 @@ impl Jit {
             }
             let ctx = self.active_context();
             let (mut reason, be) = unsafe { block.enter(state, &mut *ctx) };
-            if std::env::var_os("PHOENIX_PROGRESS").is_some() && matches!(reason, ExitReason::Unsupported(_)) {
-                eprintln!("FPX pc={pc:#x} kind={} next={:#x}", be.kind, be.next_pc);
+            if be.kind == ExitKind::FloatingPoint as u64 {
+                // The vendored backend leaves FP to our emitter; force the
+                // whole block there instead of retrying the same exit.
+                self.native_only.insert(pc);
+                self.native_only.insert(be.next_pc);
             }
             reason = self.lower_unsupported(reason, be.next_pc, pc);
             if let ExitReason::Svc { imm, .. } = reason {
