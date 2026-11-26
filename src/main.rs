@@ -287,7 +287,7 @@ unsafe extern "C" fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
     struct IoVec { base: *mut u8, len: usize }
     let mut local = IoVec { base: dst, len };
     let remote = IoVec { base: addr as *mut u8, len };
-    let ret = unsafe {
+    let mut ret = unsafe {
         libc_syscall3(
             SYS_PROCESS_VM_READV,
             std::process::id() as usize,
@@ -295,6 +295,17 @@ unsafe extern "C" fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
             &mut local as *mut IoVec as usize,
         )
     };
+    if ret != len as isize {
+        let mut fd = MEM_FD.load(Ordering::Relaxed);
+        if fd < 0 {
+            let path = b"/proc/self/mem\0";
+            fd = unsafe { libc_syscall3(2, path.as_ptr() as usize, 0, 0) } as i32;
+            MEM_FD.store(fd, Ordering::Relaxed);
+        }
+        if fd >= 0 {
+            ret = unsafe { libc_syscall4(17, fd as usize, dst as usize, len, addr as usize) };
+        }
+    }
     if ret == len as isize { 0 } else { -14 }
 }
 

@@ -175,7 +175,22 @@ impl NativeBlock {
     /// the translator reported it as a System or Trap boundary.
     fn reason(&self, exit: BlockExit, state: &mut CpuState) -> ExitReason {
         match ExitKind::try_from(exit.kind) {
-            Ok(ExitKind::Fallthrough | ExitKind::Direct | ExitKind::Indirect | ExitKind::Call | ExitKind::Return) => {
+            Ok(ExitKind::Call) => {
+                // The vendored emitter stops at BL without executing it:
+                // publish the architectural LR before entering the callee.
+                // Without this the callee's RET sees the stale X30 from the
+                // caller and the loader's _start loops back into itself.
+                let call_pc = self
+                    .native
+                    .native
+                    .source_map
+                    .last()
+                    .map(|pc| pc.0.0)
+                    .unwrap_or(exit.next_pc);
+                state.x[30] = call_pc.wrapping_add(4);
+                ExitReason::BlockEnd(exit.next_pc)
+            }
+            Ok(ExitKind::Fallthrough | ExitKind::Direct | ExitKind::Indirect | ExitKind::Return) => {
                 ExitReason::BlockEnd(exit.next_pc)
             }
             Ok(ExitKind::Clock) => ExitReason::BlockEnd(exit.next_pc),
