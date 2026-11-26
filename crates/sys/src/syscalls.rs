@@ -917,6 +917,15 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     if memory::read_guest(a[0], &mut args as *mut CloneArgs as *mut u8, size) != 0 {
         return -(EFAULT as i64);
     }
+    // A real host clone with CLONE_VM leaves the child sharing glibc's heap
+    // and pthread TCB with the parent, which corrupts malloc. The embedder
+    // can instead create a proper host thread with its own TCB and run the
+    // guest child there.
+    if let Some(spawn) = crate::state::clone_thread_fn() {
+        crate::state::set_clone_child_tls(args.tls);
+        let parent = crate::state::current_context();
+        return unsafe { spawn(parent) };
+    }
     // Keep the host stack pointer in a register across the syscall: the
     // child starts on the guest stack, so a Rust local would be unreadable
     // there. Restore RSP inside the same asm block before Rust code resumes.

@@ -47,6 +47,19 @@ static CLONE_CHILD_HOOK: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static CLONE_CHILD_TLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+static CLONE_THREAD_FN: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_clone_thread_fn(f: unsafe extern "C" fn(*mut CpuState) -> i64) {
+    CLONE_THREAD_FN.store(f as usize as u64, Ordering::Release);
+}
+
+#[inline]
+pub fn clone_thread_fn() -> Option<unsafe extern "C" fn(*mut CpuState) -> i64> {
+    let p = CLONE_THREAD_FN.load(Ordering::Acquire);
+    (p != 0).then(|| unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(*mut CpuState) -> i64>(p as usize) })
+}
+
 static CLONE_IN_PROGRESS: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 

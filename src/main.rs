@@ -352,6 +352,39 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
     std::process::exit(0)
 }
 
+/// Create a real host thread for a guest clone child. The thread gets its
+/// own pthread TCB (host FS base), so glibc malloc is safe, while the guest
+/// register frame still comes from our preallocated pool.
+unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
+    let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
+    let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
+    let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
+    let child_addr = frames[slot % frames.len()];
+    let jit_ctx_addr = jit_frames[slot % jit_frames.len()];
+    let child_ptr = child_addr as *mut CpuState;
+    let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+    unsafe {
+        *child_ptr = (*parent).clone();
+        (*child_ptr).x[0] = 0;
+        (*child_ptr).tpidr_el0 = sys::state::clone_child_tls();
+        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
+        (*jit_ctx_ptr).sras_sp = 0;
+        (*jit_ctx_ptr).icache_pc = [u64::MAX; 2];
+        (*jit_ctx_ptr).icache_addr = [0; 2];
+    }
+    std::thread::spawn(move || unsafe {
+        let child_ptr = child_addr as *mut CpuState;
+        let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+        let _ = set_gs_base(&*child_ptr);
+        set_current_context(child_ptr);
+        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        jit.use_context(jit_ctx_ptr);
+        resume_guest(child_ptr);
+    });
+    (slot + 1) as i64
+}
+
 /// Child half of a guest `clone`: give the new host thread its own register
 /// frame, GS base and current context before it re-enters JIT code.
 unsafe extern "C" fn clone_child_hook() -> i32 {
@@ -581,6 +614,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             .collect()
     });
     sys::state::set_clone_child_hook(clone_child_hook);
+    sys::state::set_clone_thread_fn(clone_thread);
 
     let callbacks = HostCallbacks {
         lookup_pc,
