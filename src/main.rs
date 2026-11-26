@@ -315,9 +315,12 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
             ctx.pending_signal = 0;
             unsafe { sys::signal::deliver_pending_signal(ctx, signo) };
         }
-        if jit.lookup(ctx.pc).is_none() {
-            // A guest signal handler may start at a PC that was never reached
-            // by normal dispatch; compile it before entering generated code.
+        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
+            jit.invalidate_all();
+        }
+        if jit.lookup(ctx.pc).is_none() && !jit.has_translator(ctx.pc) {
+            // A guest signal handler or a clone child may start at a PC that
+            // was never reached by normal dispatch; compile it here.
             if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, ctx.pc) {
                 eprintln!("phoenix-emu: signal resume: compile at {:#x}: {e}", ctx.pc);
                 std::process::exit(1);
@@ -329,8 +332,13 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
             ExitReason::Svc { .. } => {}
             ExitReason::BlockEnd(pc) => ctx.pc = pc,
             ExitReason::Miss(pc) => {
-                eprintln!("phoenix-emu: signal resume: no block at guest PC {pc:#x}");
-                std::process::exit(1);
+                // A miss can follow a mapping-change flush or a newly created
+                // guest thread. Compile and retry instead of killing the task.
+                if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, pc) {
+                    eprintln!("phoenix-emu: signal resume: compile at {pc:#x}: {e}");
+                    std::process::exit(1);
+                }
+                ctx.pc = pc;
             }
             ExitReason::Unsupported(op) => {
                 eprintln!(
