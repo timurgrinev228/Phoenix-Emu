@@ -252,6 +252,23 @@ pub struct Jit {
     cache_enabled: bool,
 }
 
+impl Clone for Jit {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            registry: self.registry.clone(),
+            blocks: self.blocks.clone(),
+            chained: self.chained.clone(),
+            trampolines: self.trampolines.clone(),
+            translator_blocks: self.translator_blocks.clone(),
+            native_only: self.native_only.clone(),
+            child_context: self.child_context,
+            features: self.features,
+            cache_enabled: self.cache_enabled,
+        }
+    }
+}
+
 impl Default for Jit {
     fn default() -> Self { Self::new() }
 }
@@ -459,6 +476,11 @@ impl Jit {
     /// Entry address and byte length of a translated block, for signal lookup.
     pub fn translator_block_info(&self, pc: GuestVaddr) -> Option<(usize, usize)> {
         self.translator_blocks.get(&pc).map(|b| (b.entry_addr(), b.code_len()))
+    }
+
+    /// Rebind the registry's inline-cache pointer to this thread's context.
+    pub fn rebind_context(&mut self, ctx: *mut context::JitContext) {
+        self.registry.by_pc.set_ctx(ctx);
     }
 
     /// Pointer to the context the next block entry will use.

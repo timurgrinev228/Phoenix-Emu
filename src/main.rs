@@ -373,13 +373,21 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
         (*jit_ctx_ptr).icache_pc = [u64::MAX; 2];
         (*jit_ctx_ptr).icache_addr = [0; 2];
     }
+    // Clone the JIT in the parent: code buffers are shared as Arc, but the
+    // child gets its own registry/chain table/RAS and its own invalidate path.
+    let child_jit = {
+        let parent_jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        let mut clone = parent_jit.clone();
+        clone.use_context(jit_ctx_ptr);
+        clone.rebind_context(jit_ctx_ptr);
+        Box::into_raw(Box::new(clone)) as u64
+    };
     std::thread::spawn(move || unsafe {
         let child_ptr = child_addr as *mut CpuState;
         let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
         let _ = set_gs_base(&*child_ptr);
         set_current_context(child_ptr);
-        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
-        jit.use_context(jit_ctx_ptr);
+        JIT_PTR.store(child_jit as *mut Jit, Ordering::Release);
         resume_guest(child_ptr);
     });
     (slot + 1) as i64

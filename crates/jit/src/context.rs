@@ -44,7 +44,7 @@ pub struct BlockHandle {
 /// Guest-PC -> host-code registry. Owned by `Jit`, pointed to from
 /// `JitContext` so generated code can call the dispatch helper without
 /// carrying an absolute address of the registry.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct BlockRegistry {
     pub by_pc: PcMap,
 }
@@ -56,7 +56,7 @@ pub struct BlockRegistry {
 ///
 /// Read-only `HashMap` APIs stay available through `Deref`; mutation is only
 /// possible through `insert` so the cache cannot be bypassed.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct PcMap {
     map: HashMap<u64, BlockHandle>,
     ctx: Cell<*mut JitContext>,
@@ -64,7 +64,7 @@ pub struct PcMap {
 
 impl PcMap {
     /// Called by the Rust dispatch helper once a live context is known.
-    pub(crate) fn set_ctx(&self, ctx: *mut JitContext) {
+    pub fn set_ctx(&self, ctx: *mut JitContext) {
         self.ctx.set(ctx);
     }
 

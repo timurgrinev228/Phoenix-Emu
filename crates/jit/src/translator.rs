@@ -12,6 +12,7 @@
 //! and every control transfer returns to the dispatcher as a `BlockExit`.
 
 use crate::cache::CodeBuffer;
+use std::sync::Arc;
 use crate::context::JitContext;
 use crate::{ExitReason, JitError};
 use ir::CpuState;
@@ -107,8 +108,9 @@ fn store_vregs(from: &GuestState, to: &mut [u8; 512]) {
 }
 
 /// A compiled translator block sealed into an RX page, ready to call.
+#[derive(Clone)]
 pub struct NativeBlock {
-    code: CodeBuffer,
+    code: Arc<CodeBuffer>,
     pub native: CompiledBlock,
     /// Guest PC -> encoded instruction, used to classify System/Trap exits.
     words: Vec<(u64, u32)>,
@@ -128,7 +130,7 @@ impl NativeBlock {
                     .map(|word| (pc.0, u32::from_le_bytes(word)))
             })
             .collect();
-        let code = CodeBuffer::new(&native.native.x86_64_code)?;
+        let code = Arc::new(CodeBuffer::new(&native.native.x86_64_code)?);
         Ok(Self { code, native, words })
     }
 
