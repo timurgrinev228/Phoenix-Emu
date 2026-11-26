@@ -186,6 +186,11 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::GETTID => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
         g::CLOCK_GETTIME => Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" },
         g::GETRANDOM => Forward { host_nr: raw::SYS_GETRANDOM, name: "getrandom" },
+        // AArch64 generic numbers; unmapped ones returned -ENOSYS and made
+        // Bun's event loop spin instead of sleeping/yielding.
+        101 => Forward { host_nr: raw::SYS_NANOSLEEP, name: "nanosleep" },
+        115 => Forward { host_nr: raw::SYS_CLOCK_NANOSLEEP, name: "clock_nanosleep" },
+        124 => Forward { host_nr: raw::SYS_SCHED_YIELD, name: "sched_yield" },
         g::SET_TID_ADDRESS => Forward { host_nr: raw::SYS_SET_TID_ADDRESS, name: "set_tid_address" },
         // AArch64 has no arch_prctl syscall: 122 is sched_setaffinity. Never
         // forward it to the x86-only host arch_prctl (158).
@@ -1054,6 +1059,9 @@ mod tests {
         assert_eq!(GUEST_CLOCK_GETTIME_AARCH64, g::CLOCK_GETTIME);
         assert_eq!(map_syscall(g::GETTID), Some(SyscallAction::Forward { host_nr: raw::SYS_GETTID, name: "gettid" }));
         assert_eq!(map_syscall(g::CLOCK_GETTIME), Some(SyscallAction::Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" }));
+        assert_eq!(map_syscall(101), Some(SyscallAction::Forward { host_nr: raw::SYS_NANOSLEEP, name: "nanosleep" }));
+        assert_eq!(map_syscall(115), Some(SyscallAction::Forward { host_nr: raw::SYS_CLOCK_NANOSLEEP, name: "clock_nanosleep" }));
+        assert_eq!(map_syscall(124), Some(SyscallAction::Forward { host_nr: raw::SYS_SCHED_YIELD, name: "sched_yield" }));
     }
 
     #[test]
