@@ -41,6 +41,21 @@ pub struct HostCallbacks {
 
 static CALLBACKS: AtomicPtr<HostCallbacks> = AtomicPtr::new(core::ptr::null_mut());
 
+/// Hook run in the child of a guest `clone`, before returning to JIT code.
+/// The embedder uses it to give the new guest thread its own register frame.
+static CLONE_CHILD_HOOK: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn set_clone_child_hook(hook: unsafe extern "C" fn() -> i32) {
+    CLONE_CHILD_HOOK.store(hook as usize as u64, Ordering::Release);
+}
+
+#[inline]
+pub fn clone_child_hook() -> Option<unsafe extern "C" fn() -> i32> {
+    let p = CLONE_CHILD_HOOK.load(Ordering::Acquire);
+    (p != 0).then(|| unsafe { core::mem::transmute::<usize, unsafe extern "C" fn() -> i32>(p as usize) })
+}
+
 /// Install the host callbacks. The structure is leaked deliberately: it is
 /// immutable and lives for the whole process lifetime.
 pub fn set_callbacks(cb: HostCallbacks) {

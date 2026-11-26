@@ -43,6 +43,10 @@ static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
 static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
+/// Preallocated guest frames for clone children: allocating in the child
+/// after a host clone is unsafe (malloc locks are inherited held).
+static CHILD_FRAMES: OnceLock<Vec<u64>> = OnceLock::new();
+static CHILD_NEXT: AtomicUsize = AtomicUsize::new(0);
 
 macro_rules! trace_block {
     ($($arg:tt)*) => {
@@ -338,6 +342,25 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
     std::process::exit(0)
 }
 
+/// Child half of a guest `clone`: give the new host thread its own register
+/// frame, GS base and current context before it re-enters JIT code.
+unsafe extern "C" fn clone_child_hook() -> i32 {
+    let parent = unsafe { &*(PHOENIX_CTX_ADDR as *const CpuState) };
+    let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
+    let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed) % frames.len();
+    let child_ptr = frames[slot] as *mut CpuState;
+    let child = unsafe { &mut *child_ptr };
+    *child = parent.clone();
+    child.x[0] = 0; // clone returns 0 in the child
+    PHOENIX_CTX_ADDR = child_ptr as u64;
+    CTX_PTR.store(child_ptr, Ordering::Release);
+    unsafe {
+        let _ = set_gs_base(&*child_ptr);
+    }
+    set_current_context(child_ptr);
+    0
+}
+
 unsafe extern "C" fn signal_log(msg: *const u8, len: usize) {
     let _ = libc_write_raw(2, msg, len);
 }
@@ -501,6 +524,12 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         }
     }
     set_current_context(state_ptr);
+    CHILD_FRAMES.get_or_init(|| {
+        (0..16)
+            .map(|_| Box::into_raw(Box::new(CpuState::new(0, 0, 0))) as u64)
+            .collect()
+    });
+    sys::state::set_clone_child_hook(clone_child_hook);
 
     let callbacks = HostCallbacks {
         lookup_pc,

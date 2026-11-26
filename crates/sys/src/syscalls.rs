@@ -894,6 +894,12 @@ unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     core::arch::asm!("mov {}, rsp", out(reg) host_rsp);
     let ret = raw::syscall5(raw::SYS_CLONE, x[0], x[1], x[2], x[3], x[4]);
     if ret == 0 {
+        // Give the new guest thread its own state before we re-enter the
+        // shared block: the embedder copies CpuState, installs a fresh GS base
+        // and publishes it as the current context for this host thread.
+        if let Some(hook) = crate::state::clone_child_hook() {
+            let _ = unsafe { hook() };
+        }
         core::arch::asm!("mov rsp, {}", in(reg) host_rsp);
     }
     ret
@@ -911,12 +917,35 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     if memory::read_guest(a[0], &mut args as *mut CloneArgs as *mut u8, size) != 0 {
         return -(EFAULT as i64);
     }
-    raw::syscall3(
-        raw::SYS_CLONE3,
-        &args as *const CloneArgs as u64,
-        size as u64,
-        a[2],
-    )
+    // Keep the host stack pointer in a register across the syscall: the
+    // child starts on the guest stack, so a Rust local would be unreadable
+    // there. Restore RSP inside the same asm block before Rust code resumes.
+    let mut nr = raw::SYS_CLONE3 as i64;
+    let ret: i64;
+    let saved: u64;
+    core::arch::asm!(
+        "mov {saved}, rsp",
+        "syscall",
+        "test rax, rax",
+        "jne 2f",
+        "mov rsp, {saved}",
+        "2:",
+        inlateout("rax") nr => ret,
+        in("rdi") (&args as *const CloneArgs) as u64,
+        in("rsi") size as u64,
+        in("rdx") a[2],
+        saved = out(reg) saved,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack),
+    );
+    let _ = saved;
+    if ret == 0 {
+        if let Some(hook) = crate::state::clone_child_hook() {
+            let _ = unsafe { hook() };
+        }
+    }
+    ret
 }
 
 // ---------------------------------------------------------------------------
