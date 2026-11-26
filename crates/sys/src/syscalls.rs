@@ -887,7 +887,16 @@ unsafe fn handle_brk(request: u64) -> i64 {
 unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // AArch64: (flags, stack, ptid, tls, ctid); x86-64: (ctid, tls) swapped.
     let x = crate::layout::clone_args_x86([a[0], a[1], a[2], a[3], a[4]]);
-    raw::syscall5(raw::SYS_CLONE, x[0], x[1], x[2], x[3], x[4])
+    // The host puts the child on the *guest* stack it was given. The JIT
+    // block we return into will pop its callee-saved frame from the host
+    // stack, so the child must switch back before leaving this helper.
+    let host_rsp: u64;
+    core::arch::asm!("mov {}, rsp", out(reg) host_rsp);
+    let ret = raw::syscall5(raw::SYS_CLONE, x[0], x[1], x[2], x[3], x[4]);
+    if ret == 0 {
+        core::arch::asm!("mov rsp, {}", in(reg) host_rsp);
+    }
+    ret
 }
 
 unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {

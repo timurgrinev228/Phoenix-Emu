@@ -243,6 +243,8 @@ pub struct Jit {
     trampolines: Vec<Arc<cache::CodeBuffer>>,
     /// Blocks our decoder could not lower, compiled by phoenix-emu-translator.
     translator_blocks: HashMap<GuestVaddr, Arc<translator::NativeBlock>>,
+    /// PCs the vendored backend had to leave to our native emitter.
+    native_only: std::collections::HashSet<GuestVaddr>,
     features: CpuFeatures,
     cache_enabled: bool,
 }
@@ -263,6 +265,7 @@ impl Jit {
             chained: HashSet::new(),
             trampolines: Vec::new(),
             translator_blocks: HashMap::new(),
+            native_only: std::collections::HashSet::new(),
             features: CpuFeatures::detect(),
             cache_enabled: true,
         }
@@ -433,9 +436,15 @@ impl Jit {
         self.registry.by_pc.clear();
         self.blocks.clear();
         self.translator_blocks.clear();
+        self.native_only.clear();
         self.chained.clear();
         self.trampolines.clear();
         self.context.clear_icache();
+    }
+
+    /// Whether this PC must be compiled by our own emitter.
+    pub fn is_native_only(&self, pc: GuestVaddr) -> bool {
+        self.native_only.contains(&pc)
     }
 
     /// Whether the vendored translator already owns this PC.
@@ -452,7 +461,15 @@ impl Jit {
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {
-            let (reason, _) = unsafe { block.enter(state, &mut *self.context) };
+            let (mut reason, _) = unsafe { block.enter(state, &mut *self.context) };
+            if let ExitReason::Unsupported(pc32) = reason {
+                let pc = pc32 as u64;
+                // The vendored backend leaves some services (scalar FP,
+                // pointer authentication, AMX) to the host. Map that exit to
+                // a miss so the dispatcher lowers this PC with our emitter.
+                self.native_only.insert(pc);
+                reason = ExitReason::Miss(pc);
+            }
             if let ExitReason::Svc { imm, .. } = reason {
                 // Vendored blocks exit on SVC instead of calling our syscall
                 // helper from generated code. Run the same helper here so the
