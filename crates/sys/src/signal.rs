@@ -53,7 +53,7 @@ pub fn install_handlers(callbacks: HostCallbacks) -> Result<(), crate::SysError>
     state::set_callbacks(callbacks);
     let action = KernelSigAction {
         sa_handler: fault_handler as *const () as u64,
-        sa_flags: SA_SIGINFO | SA_RESTORER | 0x4000_0000, // SA_NODEFER
+        sa_flags: SA_SIGINFO | SA_RESTORER,
         sa_restorer: raw::signal_restorer as *const () as u64,
         sa_mask: 0,
     };
@@ -190,12 +190,10 @@ pub extern "C" fn fault_handler(
     uc: *mut KernelUContext,
 ) {
     let Some(cb) = state::callbacks() else {
-        restore_default_and_reraise(signo);
-        return;
+        unsafe { raw::exit_group(128 + signo) };
     };
     if info.is_null() || uc.is_null() {
-        restore_default_and_reraise(signo);
-        return;
+        unsafe { raw::exit_group(128 + signo) };
     }
 
     let host_info = unsafe { &*info };
@@ -239,12 +237,19 @@ pub extern "C" fn fault_handler(
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
             return;
         }
-        state::log_str("phoenix-emu-sys: host fault outside JIT code\n");
-        restore_default_and_reraise(signo);
+        state::log_str("phoenix-emu-sys: host fault outside JIT code, deferring\n");
+        if !ctx.is_null() {
+            unsafe { (*ctx).pending_signal = signo as u32; }
+            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+        }
         return;
     }
-    if ctx.is_null() || handler == 0 || handler == 1 {
-        restore_default_and_reraise(signo);
+    if ctx.is_null() {
+        unsafe { raw::exit_group(128 + signo) };
+    }
+    if handler == 0 || handler == 1 {
+        unsafe { (*ctx).pending_signal = signo as u32; }
+        PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
         return;
     }
     let _ = raised;
@@ -260,7 +265,8 @@ pub extern "C" fn fault_handler(
     let (si_addr, uc_addr, new_sp) = match frame {
         Ok(v) => v,
         Err(_) => {
-            restore_default_and_reraise(signo);
+            unsafe { (*ctx).pending_signal = signo as u32; }
+            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
             return;
         }
     };
@@ -297,8 +303,18 @@ pub extern "C" fn fault_handler(
 pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
     let si_addr = PENDING_SI_ADDR.swap(0, Ordering::AcqRel);
     let (handler, flags) = state::guest_handler(signo as usize);
-    if ctx.is_null() || handler == 0 || handler == 1 {
+    if ctx.is_null() {
         return false;
+    }
+    if handler == 0 || handler == 1 {
+        // No guest handler: finish the signal in host control. Skipping the
+        // faulting instruction keeps a deferred host fault from looping.
+        eprintln!(
+            "phoenix-emu-sys: unhandled guest signal {signo} at {:#x}, skipping instruction",
+            (*ctx).pc
+        );
+        (*ctx).pc = (*ctx).pc.wrapping_add(4);
+        return true;
     }
     let pc = (*ctx).pc;
     let Ok((siginfo_addr, uc_addr, new_sp)) =
