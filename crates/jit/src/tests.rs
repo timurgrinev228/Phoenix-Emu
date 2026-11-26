@@ -1310,3 +1310,32 @@ fn sub_reg_shift_32_zero_extends() {
     jit.enter(&mut state);
     assert_eq!(state.x[10], 0xffff_ff3c);
 }
+
+#[test]
+fn block_3b8aa24_arithmetic_matches_architecture() {
+    // clz x9,x8; eor w9,w9,#0x3f; sub w10,w9,w9,lsl#3;
+    // sub w9,w9,w10,lsl#3; lsr w20,w9,#9 -- with x8=8.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[8] = 8;
+    state.x[1] = 0x1234;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::Clz { rd: 9, rn: 8, wide: true },
+        IrOp::Ucvtf { vd: 8, rn: 8, wide: true, dbl: true },
+        IrOp::Movz { rd: 8, imm: 16384, shift: 32, wide: true },
+        IrOp::Orr { rd: 21, rn: 31, rm: 1, flags: FlagInfo::default(), wide: true, invert_rm: false },
+        IrOp::OrrImm { rd: 9, rn: 9, imm: 63, sf: false, eor: true },
+        IrOp::Movk { rd: 8, imm: 16527, shift: 48, wide: true },
+        IrOp::AddRegShift { rd: 10, rn: 9, rm: 9, amount: 3, asr: false, sub: true, wide: false, shift_kind: 0 },
+        IrOp::FmovFromGpr { vd: 0, rn: 8, wide: true },
+        IrOp::AddRegShift { rd: 9, rn: 9, rm: 10, amount: 3, asr: false, sub: true, wide: false, shift_kind: 0 },
+        IrOp::LsrImm { rd: 20, rn: 9, amount: 9, wide: false },
+        IrOp::Ucvtf { vd: 1, rn: 20, wide: false, dbl: true },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[10], 0xffff_ffeb);
+    assert_eq!(state.x[9], 0xab);
+    assert_eq!(state.x[20], 0);
+}
