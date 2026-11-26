@@ -377,9 +377,10 @@ impl Emitter {
             // block epilogue. Without a spill here every hot guest register
             // and SP change made before the branch was lost on return to the
             // dispatcher, corrupting return values and LR for the next block.
+            // spill_all already spills the flags and packs NZCV. Doing it
+            // again here re-reads host EFLAGS after `and eax,0xffff` cleared
+            // ZF/CF, so branch targets saw a stale flag image.
             self.spill_all(&mut a)?;
-            self.spill_flags(&mut a)?;
-            self.flags_to_nzcv(&mut a, self.carry_inverted)?;
             a.mov(rdx, target)?;
             a.mov(rax, exit::BLOCK_END)?;
             self.return_to_host(&mut a)?;

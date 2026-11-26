@@ -1421,3 +1421,58 @@ fn floating_compare_zero_keeps_hot_x3_through_the_block() {
     assert_eq!(state.x[3], 0x8010, "FCMPZERO must not clobber guest X3");
     assert_eq!(state.x[0], 0x8010);
 }
+
+#[test]
+fn cmp_writes_zf_for_32bit_sub() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[8] = 0x78;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let flags = ir::FlagInfo { flags_read: false, flags_written: true, carry_inverted: true };
+    let b = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::SubImm { rd: 31, rn: 8, imm: 0x78, flags, wide: false }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    let mut jit = Jit::new();
+    jit.compile(&b).unwrap();
+    jit.enter(&mut state);
+    assert_ne!(state.nzcv & 4, 0, "Z must be set");
+}
+
+#[test]
+fn flags_survive_a_tail_branch_into_a_csel_block() {
+    // Bun's extension lookup ends a block with `cmp w8,#imm; b next`, and the
+    // target block selects with CSEL EQ. Losing ZF across the boundary picks
+    // XZR instead of the resolved enum and panics.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[8] = 0x78;
+    state.x[9] = 0x31701f;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let flags = ir::FlagInfo { flags_read: false, flags_written: true, carry_inverted: true };
+    let first = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![
+            IrOp::SubImm { rd: 31, rn: 8, imm: 0x78, flags, wide: false },
+            IrOp::Br { target: 0x2000 },
+        ],
+        pc_map: vec![(0, 0x1000), (1, 0x1004)],
+        ..Default::default()
+    };
+    let second = IrBlock {
+        pc_start: 0x2000,
+        ops: vec![
+            IrOp::Csel { rd: 8, rn: 9, rm: 31, cond: ir::Cond::Eq },
+            IrOp::Ret { rn: 30 },
+        ],
+        pc_map: vec![(0, 0x2000), (1, 0x2004)],
+        ..Default::default()
+    };
+    let mut jit = Jit::new();
+    jit.compile(&first).unwrap();
+    jit.compile(&second).unwrap();
+    assert_eq!(jit.enter(&mut state), ExitReason::BlockEnd(0x2000));
+    state.pc = 0x2000;
+    jit.enter(&mut state);
+    assert_eq!(state.x[8], 0x31701f, "ZF from the CMP must reach CSEL");
+}
