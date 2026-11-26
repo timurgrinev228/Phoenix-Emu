@@ -39,6 +39,8 @@ pub const SIGILL: i32 = 4;
 pub const SIGFPE: i32 = 8;
 pub const SIGABRT: i32 = 6;
 pub const SIGHUP: i32 = 1;
+/// AArch64/asm-generic SA_ONSTACK: run the handler on the guest altstack.
+const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SIGINT: i32 = 2;
 
 /// Signals for which we install host handlers.
@@ -117,8 +119,18 @@ unsafe fn synthesize_frame(
     signo: i32,
     si_addr: u64,
     guest_pc: u64,
+    on_altstack: bool,
 ) -> Result<(u64, u64, u64), i32> {
-    let new_sp = ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf;
+    let new_sp = if on_altstack {
+        let (alt_sp, alt_size) = state::altstack();
+        if alt_sp != 0 && alt_size >= GUEST_SIGFRAME_SIZE as u64 {
+            (alt_sp + alt_size - GUEST_SIGFRAME_SIZE as u64) & !0xf
+        } else {
+            ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf
+        }
+    } else {
+        ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf
+    };
     let siginfo_addr = new_sp;
     let ucontext_addr = new_sp + GUEST_SIGINFO_SIZE as u64;
 
@@ -242,7 +254,9 @@ pub extern "C" fn fault_handler(
     } else {
         unsafe { (*ctx).pc }
     };
-    let frame = unsafe { synthesize_frame(&*ctx, signo, host_info.si_addr, guest_pc) };
+    let frame = unsafe {
+        synthesize_frame(&*ctx, signo, host_info.si_addr, guest_pc, flags & SA_ONSTACK != 0)
+    };
     let (si_addr, uc_addr, new_sp) = match frame {
         Ok(v) => v,
         Err(_) => {
@@ -287,7 +301,9 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
         return false;
     }
     let pc = (*ctx).pc;
-    let Ok((siginfo_addr, uc_addr, new_sp)) = synthesize_frame(&*ctx, signo, si_addr, pc) else {
+    let Ok((siginfo_addr, uc_addr, new_sp)) =
+        synthesize_frame(&*ctx, signo, si_addr, pc, flags & SA_ONSTACK != 0)
+    else {
         return false;
     };
     let c = &mut *ctx;
