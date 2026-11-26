@@ -114,6 +114,10 @@ pub struct NativeBlock {
     pub native: CompiledBlock,
     /// Guest PC -> encoded instruction, used to classify System/Trap exits.
     words: Vec<(u64, u32)>,
+    /// First guest instruction word, used to detect guest code rewritten
+    /// after this block was compiled (Bun's JIT patches code in place).
+    first_pc: u64,
+    first_word: u32,
 }
 
 impl NativeBlock {
@@ -130,8 +134,20 @@ impl NativeBlock {
                     .map(|word| (pc.0, u32::from_le_bytes(word)))
             })
             .collect();
+        let first = native.native.source_map.first().and_then(|(pc, off)| {
+            source.get(*off..off.checked_add(4)?).and_then(|b| b.try_into().ok())
+                .map(|b| (pc.0, u32::from_le_bytes(b)))
+        }).unwrap_or((native.native.source_map.first().map(|p| p.0.0).unwrap_or(0), 0));
         let code = Arc::new(CodeBuffer::new(&native.native.x86_64_code)?);
-        Ok(Self { code, native, words })
+        Ok(Self { code, native, words, first_pc: first.0, first_word: first.1 })
+    }
+
+    /// Whether the guest bytes this block was compiled from are still current.
+    pub fn is_fresh(&self) -> bool {
+        if self.first_pc == 0 {
+            return true;
+        }
+        unsafe { *(self.first_pc as *const u32) == self.first_word }
     }
 
     pub fn entry_addr(&self) -> usize {

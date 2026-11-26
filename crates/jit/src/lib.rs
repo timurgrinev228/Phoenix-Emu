@@ -58,7 +58,7 @@ pub mod aot;
 pub mod cache;
 pub mod context;
 pub mod emit;
-
+pub mod translator;
 pub use context::JitContext;
 
 use ir::{CpuState, GuestVaddr, IrBlock};
@@ -518,6 +518,11 @@ impl Jit {
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {
+            if !block.is_fresh() {
+                // Guest code was rewritten after compilation (e.g. Bun JIT).
+                self.translator_blocks.remove(&pc);
+                return ExitReason::Miss(pc);
+            }
             let ctx = self.active_context();
             let (mut reason, _) = unsafe { block.enter(state, &mut *ctx) };
             if let ExitReason::Unsupported(pc32) = reason {
