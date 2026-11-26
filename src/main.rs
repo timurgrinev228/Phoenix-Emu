@@ -356,6 +356,7 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
             ExitReason::Svc { .. } => {}
             ExitReason::BlockEnd(pc) => ctx.pc = pc,
             ExitReason::Miss(pc) => {
+                let pc = untag_pc(pc);
                 // A miss can follow a mapping-change flush or a newly created
                 // guest thread. Compile and retry instead of killing the task.
                 if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, pc) {
@@ -593,8 +594,21 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
     buf
 }
 
+fn untag_pc(pc: GuestVaddr) -> GuestVaddr {
+    if pc >> 56 != 0 {
+        pc & 0x00ff_ffff_ffff_ffff
+    } else if pc <= 0xffff_ffff && pc >> 24 >= 0x80 {
+        // Bun/V8 compressed code pointers keep a tag in byte 3 of a 32-bit
+        // value (e.g. 0xf51b0354 -> guest PC 0x1b0354).
+        pc & 0x00ff_ffff
+    } else {
+        pc
+    }
+}
+
 fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
     let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let pc = untag_pc(pc);
     let bytes = guest_bytes(image, pc, 256);
     if bytes.len() < 4 {
         return Err(format!("cannot fetch guest code at {pc:#x}"));
@@ -743,7 +757,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                     ExitReason::BlockEnd(pc) => state.pc = pc,
                     ExitReason::Svc { .. } => {} // JIT set the post-SVC PC
                     ExitReason::Miss(0) => break, // returned through the zero LR
-                    ExitReason::Miss(pc) => state.pc = pc,
+                    ExitReason::Miss(pc) => state.pc = untag_pc(pc),
                     other => {
                         eprintln!("phoenix-emu: IFUNC resolver {resolver:#x}: unexpected exit {other:?}");
                         break;
@@ -841,6 +855,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             // in the middle after a syscall.
             ExitReason::Svc { .. } => {}
             ExitReason::Miss(pc) => {
+                let pc = untag_pc(pc);
                 state.pc = pc;
                 if pc != at {
                     pending_chain = Some(at);
@@ -1356,5 +1371,13 @@ mod tests {
         write_elf(&dir.join("usr/lib"), "libpayload.so", 4096);
         assert_eq!(find_guest_elf(&dir), Some(target));
         fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn untags_compressed_and_pointer_authenticated_targets() {
+        assert_eq!(untag_pc(0xf51b_0354), 0x1b_0354);
+        assert_eq!(untag_pc(0xf6ff_ffff_ffff_ffff), 0x00ff_ffff_ffff_ffff);
+        assert_eq!(untag_pc(0x1826_b5c), 0x1826_b5c);
+        assert_eq!(untag_pc(0x7fff_f50a_06c4), 0x7fff_f50a_06c4);
     }
 }

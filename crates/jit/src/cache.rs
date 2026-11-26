@@ -46,7 +46,7 @@ impl Drop for RxRestore {
 /// faults. Code buffers now come from a reserved high arena the guest cannot
 /// reach with its own mmap hints.
 const ARENA_BASE: usize = 0x0000_6000_0000_0000;
-const ARENA_LEN: usize = 0x0000_4000_0000; // 256 GiB → 256 MiB, plenty of blocks
+const ARENA_LEN: usize = 0x0000_0002_0000_0000; // 8 GiB reservation, pages on demand
 
 struct Arena {
     next: usize,
@@ -60,6 +60,7 @@ pub struct CodeBuffer {
     ptr: *mut u8,
     len: usize,
     map_len: usize,
+    owned: bool,
 }
 
 // SAFETY: the mapping is owned exclusively by this struct; generated code only
@@ -127,7 +128,25 @@ impl CodeBuffer {
             .checked_add(map_len)
             .ok_or(crate::JitError::Mmap(None))?;
         if after > arena.end {
-            return Err(crate::JitError::Mmap(None));
+            // Arena exhausted: fall back to a private mapping owned by this
+            // block rather than failing the whole guest run.
+            let raw = unsafe {
+                mmap_anonymous(
+                    ptr::null_mut(),
+                    map_len,
+                    ProtFlags::READ | ProtFlags::WRITE,
+                    MapFlags::PRIVATE,
+                )
+            }
+            .map_err(|e| crate::JitError::Mmap(Some(e.raw_os_error())))?;
+            drop(guard);
+            let ptr = raw as *mut u8;
+            unsafe { ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
+            unsafe {
+                mprotect(raw, map_len, MprotectFlags::READ | MprotectFlags::EXEC)
+                    .map_err(|e| crate::JitError::Mprotect(Some(e.raw_os_error())))?;
+            }
+            return Ok(Self { ptr, len: code.len(), map_len, owned: true });
         }
         arena.next = after;
         let ptr = raw as *mut u8;
@@ -137,7 +156,7 @@ impl CodeBuffer {
         } {
             return Err(crate::JitError::Mprotect(Some(e.raw_os_error())));
         }
-        Ok(Self { ptr, len: code.len(), map_len })
+        Ok(Self { ptr, len: code.len(), map_len, owned: false })
     }
 
     pub(crate) fn addr(&self) -> usize {
@@ -195,8 +214,11 @@ impl CodeBuffer {
 
 impl Drop for CodeBuffer {
     fn drop(&mut self) {
-        // Subranges belong to the shared arena; the arena lives until exit.
-        let _ = (self.ptr, self.map_len);
+        if self.owned {
+            unsafe {
+                let _ = rustix::mm::munmap(self.ptr as *mut c_void, self.map_len);
+            }
+        }
     }
 }
 
