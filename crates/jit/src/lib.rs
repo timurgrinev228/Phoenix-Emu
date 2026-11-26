@@ -424,6 +424,20 @@ impl Jit {
         Ok(())
     }
 
+    /// Drop every translated block after guest executable memory changed.
+    ///
+    /// Bun's JIT writes code into an RW mapping and then flips it to RX with
+    /// mprotect. Keeping a block compiled from the old bytes silently ran
+    /// stale instructions, so a memory-permission syscall flushes the map.
+    pub fn invalidate_all(&mut self) {
+        self.registry.by_pc.clear();
+        self.blocks.clear();
+        self.translator_blocks.clear();
+        self.chained.clear();
+        self.trampolines.clear();
+        self.context.clear_icache();
+    }
+
     /// Whether the vendored translator already owns this PC.
     pub fn has_translator(&self, pc: GuestVaddr) -> bool {
         self.translator_blocks.contains_key(&pc)

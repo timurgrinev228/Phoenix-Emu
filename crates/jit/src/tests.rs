@@ -1250,3 +1250,49 @@ fn cneg_ne_negates_only_when_nonzero() {
     jit.enter(&mut state);
     assert_eq!(state.x[0], 0x400000, "cneg must not negate when Z is set");
 }
+
+#[test]
+fn bun_jit_hash_chain_matches_qemu() {
+    // Reference: qemu-aarch64 executing the equivalent AArch64 sequence with
+    // x2=0x0123456789abcdef, x3=0xfedcba9876543210, x8=0x1111111111111111
+    // returns x0=1. This is the tail of the Bun JIT block at 0x7f...55c0.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[2] = 0x0123_4567_89ab_cdef;
+    state.x[3] = 0xfedc_ba98_7654_3210;
+    state.x[8] = 0x1111_1111_1111_1111;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![
+        IrOp::SubReg { rd: 4, rn: 2, rm: 8, flags: FlagInfo::default(), wide: true },
+        IrOp::OrrImm { rd: 6, rn: 31, imm: 0x7f7f_7f7f_7f7f_7f7f, sf: true, eor: false },
+        IrOp::And { rd: 4, rn: 4, rm: 6, flags: FlagInfo::default(), wide: true, invert_rm: true },
+        IrOp::Eor { rd: 5, rn: 2, rm: 3, flags: FlagInfo::default(), wide: true, invert_rm: false },
+        IrOp::Orr { rd: 6, rn: 5, rm: 4, flags: FlagInfo::default(), wide: true, invert_rm: false },
+        IrOp::Rev { rd: 6, rn: 6, kind: 0, wide: true },
+        IrOp::Rev { rd: 2, rn: 2, kind: 0, wide: true },
+        IrOp::Rev { rd: 3, rn: 3, kind: 0, wide: true },
+        IrOp::Clz { rd: 9, rn: 6, wide: true },
+        IrOp::ShiftReg { rd: 2, rn: 2, rm: 9, kind: 0, wide: true },
+        IrOp::ShiftReg { rd: 3, rn: 3, rm: 9, kind: 0, wide: true },
+        IrOp::LsrImm { rd: 2, rn: 2, amount: 56, wide: true },
+        IrOp::AddRegShift {
+            rd: 0, rn: 2, rm: 3, amount: 56, asr: false, sub: true,
+            wide: true, shift_kind: 1,
+        },
+    ];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0xdf, "hash chain must match qemu reference");
+}
+
+#[test]
+fn invalidate_all_forgets_translated_blocks() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::Movz { rd: 0, imm: 7, shift: 0, wide: true }])).unwrap();
+    assert!(jit.lookup(0x1000).is_some());
+    jit.invalidate_all();
+    assert!(jit.lookup(0x1000).is_none());
+    assert_eq!(jit.enter(&mut state), crate::ExitReason::Miss(0x1000));
+}

@@ -42,6 +42,7 @@ static VERBOSE: AtomicBool = AtomicBool::new(true);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
+static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
 
 macro_rules! trace_block {
     ($($arg:tt)*) => {
@@ -368,6 +369,14 @@ pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
                args[0], args[1], args[2], args[3], args[4], args[5]);
         let result = dispatch(ctx, nr);
         trace!("syscall #{nr} -> {result}");
+        // AArch64 mmap/mremap/mprotect/munmap can change or publish guest
+        // executable bytes. JIT blocks compiled from the previous contents
+        // would be stale, so flush them after a successful mapping change.
+        if result >= 0 && matches!(nr, 215 | 216 | 222 | 226) {
+            // Cannot free code while the calling JIT block is still on the
+            // host stack; the dispatch loop applies the flush after it exits.
+            PENDING_INVALIDATE.store(true, Ordering::Release);
+        }
         result
     }
 }
@@ -603,6 +612,9 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let state = unsafe { &mut *state_ptr };
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
+        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
+            jit.invalidate_all();
+        }
         if state.pending_signal != 0 {
             let signo = state.pending_signal as i32;
             state.pending_signal = 0;

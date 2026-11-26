@@ -80,6 +80,12 @@ impl PcMap {
         self.map.insert(pc, handle)
     }
 
+    /// Forget every block, e.g. after guest code was rewritten by mprotect.
+    pub fn clear(&mut self) {
+        self.map.clear();
+        self.ctx.set(core::ptr::null_mut());
+    }
+
     pub fn get(&self, pc: &u64) -> Option<&BlockHandle> {
         self.map.get(pc)
     }
@@ -226,7 +232,7 @@ impl JitContext {
     }
 
     /// Make both inline-cache slots unable to match any guest target.
-    fn clear_icache(&mut self) {
+    pub(crate) fn clear_icache(&mut self) {
         self.icache_pc = [ICACHE_EMPTY; 2];
         self.icache_addr = [0; 2];
         self.icache_next = 0;
