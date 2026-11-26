@@ -478,6 +478,23 @@ impl Jit {
         self.translator_blocks.get(&pc).map(|b| (b.entry_addr(), b.code_len()))
     }
 
+    /// Make a fresh JIT for a guest clone child: same host capabilities, but
+    /// no inherited block/chain/indirect graphs. A copied graph can point at
+    /// code buffers the parent later recompiles or unmaps.
+    pub fn clone_for_child(&self) -> Self {
+        let mut child = self.clone();
+        child.registry.by_pc.clear();
+        child.blocks.clear();
+        child.chained.clear();
+        child.trampolines.clear();
+        child.translator_blocks.clear();
+        child.native_only.clear();
+        child.child_context = None;
+        child.context.clear_ras();
+        child.context.clear_icache();
+        child
+    }
+
     /// Rebind the registry's inline-cache pointer to this thread's context.
     pub fn rebind_context(&mut self, ctx: *mut context::JitContext) {
         self.registry.by_pc.set_ctx(ctx);

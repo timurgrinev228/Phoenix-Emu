@@ -1339,3 +1339,14 @@ fn block_3b8aa24_arithmetic_matches_architecture() {
     assert_eq!(state.x[9], 0xab);
     assert_eq!(state.x[20], 0);
 }
+
+#[test]
+fn clone_for_child_starts_with_empty_lookup() {
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::Movz { rd: 0, imm: 7, shift: 0, wide: true }])).unwrap();
+    assert!(jit.lookup(0x1000).is_some());
+    let child = jit.clone_for_child();
+    assert!(child.lookup(0x1000).is_none());
+    assert!(!child.has_translator(0x1000));
+    assert_eq!(child.features(), jit.features());
+}

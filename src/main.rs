@@ -377,7 +377,7 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
     // child gets its own registry/chain table/RAS and its own invalidate path.
     let child_jit = {
         let parent_jit = &mut *JIT_PTR.load(Ordering::Acquire);
-        let mut clone = parent_jit.clone();
+        let mut clone = parent_jit.clone_for_child();
         clone.use_context(jit_ctx_ptr);
         clone.rebind_context(jit_ctx_ptr);
         Box::into_raw(Box::new(clone)) as u64
