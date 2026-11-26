@@ -47,6 +47,21 @@ static CLONE_CHILD_HOOK: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static CLONE_CHILD_TLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+static CLONE_IN_PROGRESS: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+pub fn clone_begin() {
+    CLONE_IN_PROGRESS.store(true, Ordering::Release);
+}
+
+pub fn clone_done() {
+    CLONE_IN_PROGRESS.store(false, Ordering::Release);
+}
+
+#[inline]
+pub fn clone_in_progress() -> bool {
+    CLONE_IN_PROGRESS.load(Ordering::Acquire)
+}
 
 pub fn set_clone_child_tls(tls: u64) {
     CLONE_CHILD_TLS.store(tls, Ordering::Relaxed);

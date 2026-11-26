@@ -921,6 +921,11 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     // child starts on the guest stack, so a Rust local would be unreadable
     // there. Restore RSP inside the same asm block before Rust code resumes.
     crate::state::set_clone_child_tls(args.tls);
+    // The guest TLS pointer is a guest virtual address, not a valid host FS
+    // base. Letting the host apply CLONE_SETTLS would break libc in the child;
+    // keep the guest value in CpuState.tpidr_el0 instead.
+    args.flags &= !0x0008_0000; // CLONE_SETTLS
+    crate::state::clone_begin();
     let mut nr = raw::SYS_CLONE3 as i64;
     let ret: i64;
     let saved: u64;
@@ -941,6 +946,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
         options(nostack),
     );
     let _ = saved;
+    crate::state::clone_done();
     if ret == 0 {
         if let Some(hook) = crate::state::clone_child_hook() {
             let _ = unsafe { hook() };

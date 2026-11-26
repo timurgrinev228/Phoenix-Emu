@@ -384,7 +384,19 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
 
     // clone3 carries the guest TLS pointer; expose it to the child's MRS.
     child.tpidr_el0 = sys::state::clone_child_tls();
-    0
+
+    // The child inherits the host allocator with any lock the parent held at
+    // clone time. Wait until the parent has published clone completion, then
+    // it is safe for the dispatcher to allocate again.
+    while sys::state::clone_in_progress() {
+        std::hint::spin_loop();
+    }
+
+    // Do not return into the parent's JIT block: r14 there still points at
+    // the parent's JitContext. Enter the host dispatcher instead, which will
+    // call jit.enter with this thread's freshly published context.
+    let resume: unsafe extern "C" fn(*mut CpuState) -> ! = resume_guest;
+    unsafe { resume(child_ptr) }
 }
 
 unsafe extern "C" fn signal_log(msg: *const u8, len: usize) {
