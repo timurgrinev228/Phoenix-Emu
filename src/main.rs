@@ -16,7 +16,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
@@ -483,6 +483,18 @@ unsafe fn libc_write_raw(fd: usize, buf: *const u8, len: usize) -> isize {
 }
 
 const SYS_PROCESS_VM_READV: usize = 266;
+static MEM_FD: AtomicI32 = AtomicI32::new(-1);
+
+unsafe fn libc_syscall4(nr: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") nr as isize => ret,
+        in("rdi") a, in("rsi") b, in("rdx") c, in("r10") d,
+        lateout("rcx") _, lateout("r11") _, options(nostack),
+    );
+    ret
+}
 
 unsafe fn libc_syscall3(nr: usize, a: usize, b: usize, c: usize) -> isize {
     let ret: isize;
@@ -550,8 +562,22 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
             &mut local as *mut IoVec as usize,
         )
     };
-    if ret != max as isize {
-        buf.truncate(ret.max(0) as usize);
+    let mut n = ret;
+    if n < 4 {
+        // process_vm_readv can be denied between threads in the same process
+        // (EPERM) even for a mapped page. /proc/self/mem is the fallback.
+        let mut fd = MEM_FD.load(Ordering::Relaxed);
+        if fd < 0 {
+            let path = b"/proc/self/mem\0";
+            fd = unsafe { libc_syscall3(2, path.as_ptr() as usize, 0, 0) } as i32;
+            MEM_FD.store(fd, Ordering::Relaxed);
+        }
+        if fd >= 0 {
+            n = unsafe { libc_syscall4(17, fd as usize, buf.as_mut_ptr() as usize, max, pc as usize) };
+        }
+    }
+    if n != max as isize {
+        buf.truncate(n.max(0) as usize);
     }
     buf
 }
