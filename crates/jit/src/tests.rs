@@ -1566,3 +1566,35 @@ fn movz_shift_32_materialises_full_guest_value() {
     jit.enter(&mut state);
     assert_eq!(state.x[2], 0x6aab_0000_0000);
 }
+
+#[test]
+fn cmp_b_hi_uses_inverted_carry_from_sub() {
+    // The Bun JIT dtoa dispatch compares an exponent with #62 and takes
+    // B.hi. For SUB/CMP the guest carry is the inverse of the x86 carry, so
+    // B.hi must use the inverted carry polarity tracked by the emitter.
+    let branch = || vec![
+        IrOp::SubImm {
+            rd: 31, rn: 0, imm: 62,
+            flags: FlagInfo { flags_written: true, carry_inverted: true, ..Default::default() },
+            wide: false,
+        },
+        IrOp::BCond { cond: ir::Cond::Hi, target: 0x2000 },
+        IrOp::Movz { rd: 1, imm: 7, shift: 0, wide: true },
+    ];
+
+    let mut above = CpuState::new(0x1000, 0x8000, 0);
+    above.x[0] = 63;
+    unsafe { sys::set_gs_base(&above).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(branch())).unwrap();
+    assert_eq!(jit.enter(&mut above), crate::ExitReason::BlockEnd(0x2000));
+    assert_eq!(above.x[1], 0, "B.hi must be taken when the exponent is above 62");
+
+    let mut equal = CpuState::new(0x1000, 0x8000, 0);
+    equal.x[0] = 62;
+    unsafe { sys::set_gs_base(&equal).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(branch())).unwrap();
+    jit.enter(&mut equal);
+    assert_eq!(equal.x[1], 7, "B.hi must not be taken on equality");
+}
