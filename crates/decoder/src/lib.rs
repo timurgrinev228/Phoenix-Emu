@@ -148,6 +148,12 @@ pub fn decode_one(word: u32, pc: u64) -> IrOp {
 fn decode_mops(word: u32) -> Option<IrOp> {
     // `cpyfp [xD]!, [xN]!, xM!` (0x19010443 in glibc's memcpyfp path).
     if (word & 0xff80_f000) == 0x1900_0000 {
+        // bit 14 selects the mid-sequence form (`cpyfm`), which merely
+        // continues a copy already started by `cpyfp`; copying again from the
+        // advanced pointers would overwrite the guest's JIT structures.
+        if word & (1 << 22) != 0 {
+            return Some(IrOp::Nop);
+        }
         return Some(IrOp::Cpyfp {
             dst: (word & 0x1f) as u8,
             src: field(word, 16, 0x1f) as u8,
@@ -2997,5 +3003,15 @@ mod mops_tests {
         assert!(matches!(decode_mops(0x19c1_4443), Some(IrOp::Setm { .. })));
         assert!(matches!(decode_sve_predicate(0x2522_1fe0),
             Some(IrOp::Whilelo { pd: 0, rn: 31, rm: 2, elem_bytes: 1 })));
+    }
+}
+
+#[cfg(test)]
+mod mops_form_tests {
+    use super::*;
+    #[test]
+    fn cpyfm_is_not_a_second_copy() {
+        assert!(matches!(decode_mops(0x1901_0443), Some(IrOp::Cpyfp { .. })));
+        assert!(matches!(decode_mops(0x1941_0443), Some(IrOp::Nop)));
     }
 }
