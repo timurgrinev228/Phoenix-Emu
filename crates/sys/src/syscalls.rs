@@ -996,6 +996,13 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn getcwd_is_forwarded_to_the_host() {
+        assert_eq!(map_syscall(17), Some(SyscallAction::Forward {
+            host_nr: 79, name: "getcwd"
+        }));
+    }
+
+    #[test]
     fn clone_is_translated_into_a_guest_thread() {
         assert_eq!(map_syscall(g::CLONE), Some(SyscallAction::Translate { name: "clone" }));
     }
