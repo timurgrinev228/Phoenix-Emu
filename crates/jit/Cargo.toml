@@ -12,6 +12,6 @@ rustix = { version = "1", features = ["mm", "fs", "process", "thread"] }
 blake3 = "1"
 rkyv = { version = "0.8", features = ["bytecheck"] }
 sys = { path = "../sys" }
-phoenix-emu-translator = { path = "../translator" }
+phoenix-emu-translator = { package = "translator", path = "../translator" }
 
 [dev-dependencies]

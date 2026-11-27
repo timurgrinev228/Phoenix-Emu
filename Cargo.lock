@@ -279,6 +279,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
+name = "fingerprint"
+version = "0.1.0"
+dependencies = [
+ "sha2",
+]
+
+[[package]]
 name = "flate2"
 version = "1.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -386,10 +393,10 @@ dependencies = [
  "blake3",
  "iced-x86",
  "ir",
- "phoenix-emu-translator",
  "rkyv",
  "rustix",
  "sys",
+ "translator",
 ]
 
 [[package]]
@@ -527,22 +534,6 @@ dependencies = [
  "loader",
  "sys",
  "thunks",
-]
-
-[[package]]
-name = "phoenix-emu-translator"
-version = "0.1.0"
-dependencies = [
- "phoenix-emu-translator-fingerprint",
- "rustc_apfloat",
- "serde",
-]
-
-[[package]]
-name = "phoenix-emu-translator-fingerprint"
-version = "0.1.0"
-dependencies = [
- "sha2",
 ]
 
 [[package]]
@@ -930,6 +921,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db97caf9d906fbde555dd62fa95ddba9eecfd14cb388e4f491a66d74cd5fb79a"
 dependencies = [
  "once_cell",
+]
+
+[[package]]
+name = "translator"
+version = "0.1.0"
+dependencies = [
+ "fingerprint",
+ "rustc_apfloat",
+ "serde",
 ]
 
 [[package]]

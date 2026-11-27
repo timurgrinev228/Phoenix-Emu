@@ -18,4 +18,4 @@ serde = { version = "1", default-features = false, features = ["alloc", "derive"
 rustc_apfloat = "=0.2.3"
 
 [build-dependencies]
-phoenix-emu-translator-fingerprint = { path = "../translator-fingerprint" }
+phoenix-emu-translator-fingerprint = { package = "fingerprint", path = "../translator-fingerprint" }
