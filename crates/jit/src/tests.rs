@@ -1618,3 +1618,32 @@ fn sub_sp_immediate_uses_sp_sentinel() {
     jit.enter(&mut state);
     assert_eq!(state.sp, 0x8000 - 0xc0);
 }
+
+#[test]
+fn cmp_b_cs_uses_inverted_carry_from_cmp() {
+    // libuv's pointer-increment loop at guest PC 0x194a5c4:
+    //   cmp x25, x8; b.cs exit   (ARM C=1 means x25 >= x8).
+    let branch = || vec![
+        IrOp::Cmp { rn: 25, rm: 8, wide: true, shift_kind: 0, amount: 0, negate: false },
+        IrOp::BCond { cond: ir::Cond::Cs, target: 0x2000 },
+        IrOp::Movz { rd: 1, imm: 7, shift: 0, wide: true },
+    ];
+
+    let mut ge = CpuState::new(0x1000, 0x8000, 0);
+    ge.x[25] = 5;
+    ge.x[8] = 5;
+    unsafe { sys::set_gs_base(&ge).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(branch())).unwrap();
+    assert_eq!(jit.enter(&mut ge), crate::ExitReason::BlockEnd(0x2000));
+    assert_eq!(ge.x[1], 0, "B.cs must be taken when x25 >= x8");
+
+    let mut lt = CpuState::new(0x1000, 0x8000, 0);
+    lt.x[25] = 4;
+    lt.x[8] = 5;
+    unsafe { sys::set_gs_base(&lt).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(branch())).unwrap();
+    jit.enter(&mut lt);
+    assert_eq!(lt.x[1], 7, "B.cs must not be taken when x25 < x8");
+}
