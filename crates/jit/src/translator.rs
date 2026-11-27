@@ -35,10 +35,12 @@ phoenix_emu_translator_enter:
     push r13
     push r14
     push r15
+    push rdi
     mov rax, rsi
     lea r11, [rsp - 8]
     mov [rdi + {exit_rsp}], r11
     call rax
+    pop rdi
     pop r15
     pop r14
     pop r13
