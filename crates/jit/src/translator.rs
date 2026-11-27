@@ -249,6 +249,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_bridge_roundtrips_stack_pointer() {
+        let mut src = CpuState::new(0x1000, 0x7fff_f000_1688, 0);
+        src.x[23] = 0x43e0_d700_0000;
+        let mut guest = to_translator_state(&src);
+        assert_eq!(guest.sp, src.sp, "SP must survive CpuState -> GuestState");
+        apply_state(&mut src, &guest);
+        assert_eq!(src.sp, 0x7fff_f000_1688, "SP must survive GuestState -> CpuState");
+        assert_eq!(src.x[23], 0x43e0_d700_0000);
+    }
+
+    #[test]
     fn libuv_load_block_reads_x23_through_rdi_state_pointer() {
         // ldr x0, [x23]; ldur w1, [x29, #-16] at guest PC 0x182c074.
         // The translator emits `mov 0xb8(%rdi), %rax` for x23, so RDI must
