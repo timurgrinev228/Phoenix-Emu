@@ -1598,3 +1598,23 @@ fn cmp_b_hi_uses_inverted_carry_from_sub() {
     jit.enter(&mut equal);
     assert_eq!(equal.x[1], 7, "B.hi must not be taken on equality");
 }
+
+#[test]
+fn sub_sp_immediate_uses_sp_sentinel() {
+    // Prologue of the uv_tty_reset_mode frame: sub sp, sp, #0xc0.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::SubImm {
+            rd: 32, rn: 32, imm: 0xc0,
+            flags: ir::FlagInfo::default(), wide: true,
+        }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.sp, 0x8000 - 0xc0);
+}
