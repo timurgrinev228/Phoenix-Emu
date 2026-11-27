@@ -2926,3 +2926,18 @@ mod uv_tty_reset_mode_tests {
         assert!(matches!(c, IrOp::Bl { target: 0x1831_ea0 }), "{c:?}");
     }
 }
+
+#[cfg(test)]
+mod tcgetattr_plt_tests {
+    use super::*;
+
+    #[test]
+    fn tcgetattr_plt_got_loader_decodes() {
+        let a = decode_one(0xf000_0270, 0x6821_a00);
+        assert!(matches!(a, IrOp::Adr { rd: 16, target: 0x0687_0000 }), "{a:?}");
+        let b = decode_one(0xf945_0611, 0x6821_a04);
+        assert!(matches!(b, IrOp::Load { rt: 17, base: 16, disp: 0xa08, size: 8, signed: false }), "{b:?}");
+        let c = decode_one(0xd61f_0220, 0x6821_a0c);
+        assert!(matches!(c, IrOp::BR { rn: 17 }), "{c:?}");
+    }
+}
