@@ -996,6 +996,16 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn rt_sigaction_query_does_not_clear_installed_guest_handler() {
+        state::set_guest_handler(2, 0x1234, 0);
+        let args = [2, 0, 0, 8, 0, 0];
+        let ret = unsafe { handle_rt_sigaction(&args) };
+        assert_eq!(ret, 0, "query-only rt_sigaction must succeed");
+        assert_eq!(state::guest_handler(2).0, 0x1234,
+                   "query-only call must not replace the guest handler");
+    }
+
+    #[test]
     fn uname_is_translated_and_procfs_is_virtualized() {
         assert_eq!(
             map_syscall(g::UNAME),
