@@ -3687,6 +3687,7 @@ impl Emitter {
             }
             IrOp::Cpyfp { dst, src, count } => {
                 extern "C" { fn phoenix_mops_copy(dst: u64, src: u64, count: u64) -> u64; }
+                self.spill_all(&mut a)?;
                 let c = self.load_reg(&mut a, *count, rcx)?;
                 a.mov(rdx, c)?;
                 a.push(rdx)?;
@@ -3699,13 +3700,16 @@ impl Emitter {
                 self.call_safe(&mut a)?;
                 a.pop(rsi)?;
                 a.pop(rdx)?;
+                a.mov(gs(CpuState::reg_offset(*dst)), rax)?;
                 self.store_reg(&mut a, *dst, rax)?;
                 a.mov(rax, rsi)?;
                 a.add(rax, rdx)?;
+                a.mov(gs(CpuState::reg_offset(*src)), rax)?;
                 self.store_reg(&mut a, *src, rax)?;
             }
             IrOp::Setm { dst, value, count } => {
                 extern "C" { fn phoenix_mops_set(dst: u64, value: u64, count: u64) -> u64; }
+                self.spill_all(&mut a)?;
                 let c = self.load_reg(&mut a, *count, rcx)?;
                 a.mov(rdx, c)?;
                 a.push(rdx)?;
@@ -3718,6 +3722,7 @@ impl Emitter {
                 self.call_safe(&mut a)?;
                 a.pop(rsi)?;
                 a.pop(rdx)?;
+                a.mov(gs(CpuState::reg_offset(*dst)), rax)?;
                 self.store_reg(&mut a, *dst, rax)?;
             }
             IrOp::Whilelo { .. } => {
