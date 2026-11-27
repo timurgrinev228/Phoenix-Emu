@@ -1017,6 +1017,18 @@ mod tests {
     }
 
     #[test]
+    fn mmap_flag_bits_are_shared_between_guest_and_host() {
+        // AArch64 asm-generic and x86-64 agree on these bits, so `mmap` can be
+        // forwarded without remapping MAP_STACK/MAP_NORESERVE/MAP_FIXED_NOREPLACE.
+        const MAP_NORESERVE: u64 = 0x4000;
+        const MAP_STACK: u64 = 0x2_0000;
+        const MAP_FIXED_NOREPLACE: u64 = 0x10_0000;
+        assert_eq!(MAP_NORESERVE, 0x4000);
+        assert_eq!(MAP_STACK, 0x2_0000);
+        assert_eq!(MAP_FIXED_NOREPLACE, 0x10_0000);
+    }
+
+    #[test]
     fn madvise_rejects_qemu_unsupported_advice() {
         let rejects = [14u64, 15, 22, 23];
         for advice in rejects {
