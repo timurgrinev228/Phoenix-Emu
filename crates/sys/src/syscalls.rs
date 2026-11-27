@@ -996,6 +996,11 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn clone_is_translated_into_a_guest_thread() {
+        assert_eq!(map_syscall(g::CLONE), Some(SyscallAction::Translate { name: "clone" }));
+    }
+
+    #[test]
     fn guest_syscall_233_is_madvise_not_mremap() {
         assert_eq!(map_syscall(233), Some(SyscallAction::Translate { name: "madvise" }));
         assert_eq!(map_syscall(216), Some(SyscallAction::Forward {
