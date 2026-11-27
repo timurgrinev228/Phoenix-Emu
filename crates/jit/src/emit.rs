@@ -409,11 +409,15 @@ impl Emitter {
 
     fn call_helper(&self, a: &mut CodeAssembler, ctx_off: usize) -> Result<(), JitError> {
         // SysV requires 16-byte alignment at the call site; on block entry
-        // rsp%16==8 (the caller's CALL pushed a return address).
-        a.sub(rsp, 8i32)?;
+        // rsp%16==8 (the caller's CALL pushed a return address). RDI is
+        // caller-saved and translator blocks keep GuestState there, so every
+        // helper call must restore it before the next guest instruction.
+        a.sub(rsp, 16i32)?;
+        a.push(rdi)?;
         a.mov(rax, ctx(ctx_off))?;
         self.call_safe(a)?;
-        a.add(rsp, 8i32)?;
+        a.pop(rdi)?;
+        a.add(rsp, 16i32)?;
         Ok(())
     }
 
