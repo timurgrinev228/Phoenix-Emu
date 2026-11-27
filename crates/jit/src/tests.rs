@@ -1739,3 +1739,21 @@ fn neon_load_register_offset_reads_the_indexed_bytes() {
     assert_eq!(v[0], 0, "unscaled register offset must read [x19 + x8]");
     assert_eq!(v[4], 0x80);
 }
+
+#[test]
+fn cpyfp_copies_and_advances_both_pointers() {
+    let src = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut dst = [0u8; 16];
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = src.as_ptr() as u64;
+    state.x[2] = 8;
+    state.x[3] = dst.as_ptr() as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Cpyfp { dst: 3, src: 1, count: 2 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(dst[..8], src, "cpyfp must copy count bytes");
+    assert_eq!(state.x[1], src.as_ptr() as u64 + 8);
+    assert_eq!(state.x[3], dst.as_ptr() as u64 + 8);
+}
