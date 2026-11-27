@@ -2910,3 +2910,19 @@ mod ld1_lane_tests {
             IrOp::NeonLd1Lane { vt: 4, base: 16, index: 1, elem_bytes: 8 }));
     }
 }
+
+#[cfg(test)]
+mod uv_tty_reset_mode_tests {
+    use super::*;
+
+    #[test]
+    fn sigaction_return_block_decodes_call_target() {
+        // 0x1831e5c..0x1831e64 from libuv: adrp/add/bl into the GOT loader.
+        let a = decode_one(0xf000_1500, 0x1831_e5c);
+        assert!(matches!(a, IrOp::Adr { rd: 0, target: 0x01ad_4000 }), "{a:?}");
+        let b = decode_one(0x912d_0000, 0x1831_e60);
+        assert!(matches!(b, IrOp::AddImm { rd: 0, rn: 0, imm: 0xb40, .. }), "{b:?}");
+        let c = decode_one(0x9400_000f, 0x1831_e64);
+        assert!(matches!(c, IrOp::Bl { target: 0x1831_ea0 }), "{c:?}");
+    }
+}
