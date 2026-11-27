@@ -510,6 +510,12 @@ pub enum IrOp {
     NeonMovImm { vd: u8, imm8: u8, elem_bytes: u8, q: bool },
 
     /// Fallback: raw 32-bit guest instruction, handled by the interpreter.
+    /// AArch64 MOPS `cpyfp [xD]!, [xN]!, xM!`: copy xM bytes, post-increment.
+    Cpyfp { dst: RegIndex, src: RegIndex, count: RegIndex },
+    /// AArch64 MOPS `setm [xD]!, [xN]!, xM`: memory fill, post-increment.
+    Setm { dst: RegIndex, value: RegIndex, count: RegIndex },
+    /// SVE `whilelo Pd.<T>, xN, xM`: shadow predicate setup.
+    Whilelo { pd: u8, rn: RegIndex, rm: RegIndex, elem_bytes: u8 },
     Raw(u32),
 }
 

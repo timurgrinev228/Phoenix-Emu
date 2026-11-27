@@ -118,6 +118,12 @@ fn bitmask_immediate(sf: bool, n: u32, immr: u32, imms: u32) -> Option<u64> {
 }
 
 pub fn decode_one(word: u32, pc: u64) -> IrOp {
+    if let Some(op) = decode_mops(word) {
+        return op;
+    }
+    if let Some(op) = decode_sve_predicate(word) {
+        return op;
+    }
     if let Some(op) = decode_system(word) {
         return op;
     }
@@ -137,6 +143,43 @@ pub fn decode_one(word: u32, pc: u64) -> IrOp {
         return op;
     }
     IrOp::Raw(word)
+}
+
+fn decode_mops(word: u32) -> Option<IrOp> {
+    // `cpyfp [xD]!, [xN]!, xM!` (0x19010443 in glibc's memcpyfp path).
+    if (word & 0xff80_f000) == 0x1900_0000 {
+        return Some(IrOp::Cpyfp {
+            dst: (word & 0x1f) as u8,
+            src: field(word, 16, 0x1f) as u8,
+            count: field(word, 5, 0x1f) as u8,
+        });
+    }
+    // `cpyfe [xD]!, [xN]!, xM!` (0x19810443) terminates a MOPS sequence.
+    if (word & 0xff80_f000) == 0x1980_0000 {
+        return Some(IrOp::Nop);
+    }
+    // `setp`/`setm [xD]!, [xN]!, xM` (0x19c10443 / 0x19c14443).
+    if (word & 0xfff0_0000) == 0x19c0_0000 {
+        return Some(IrOp::Setm {
+            dst: (word & 0x1f) as u8,
+            value: field(word, 5, 0x1f) as u8,
+            count: field(word, 16, 0x1f) as u8,
+        });
+    }
+    None
+}
+
+fn decode_sve_predicate(word: u32) -> Option<IrOp> {
+    // `whilelo p0.b, xzr, x2` (0x25221fe0) from an SVE IFUNC resolver.
+    if (word & 0xffe0_0000) == 0x2520_0000 {
+        return Some(IrOp::Whilelo {
+            pd: (word & 0x1f) as u8,
+            rn: field(word, 5, 0x1f) as RegIndex,
+            rm: field(word, 16, 0x1f) as RegIndex,
+            elem_bytes: 1u8 << ((word >> 22) & 3),
+        });
+    }
+    None
 }
 
 fn decode_system(word: u32) -> Option<IrOp> {
@@ -2939,5 +2982,20 @@ mod tcgetattr_plt_tests {
         assert!(matches!(b, IrOp::Load { rt: 17, base: 16, disp: 0xa08, size: 8, signed: false }), "{b:?}");
         let c = decode_one(0xd61f_0220, 0x6821_a0c);
         assert!(matches!(c, IrOp::BR { rn: 17 }), "{c:?}");
+    }
+}
+
+#[cfg(test)]
+mod mops_tests {
+    use super::*;
+
+    #[test]
+    fn mops_copy_and_whilelo_decode() {
+        assert!(matches!(decode_mops(0x1901_0443),
+            Some(IrOp::Cpyfp { dst: 3, src: 1, count: 2 })));
+        assert!(matches!(decode_mops(0x1981_0443), Some(IrOp::Nop)));
+        assert!(matches!(decode_mops(0x19c1_4443), Some(IrOp::Setm { .. })));
+        assert!(matches!(decode_sve_predicate(0x2522_1fe0),
+            Some(IrOp::Whilelo { pd: 0, rn: 31, rm: 2, elem_bytes: 1 })));
     }
 }

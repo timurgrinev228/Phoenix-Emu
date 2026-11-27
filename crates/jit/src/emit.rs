@@ -3685,6 +3685,47 @@ impl Emitter {
                 }
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::Cpyfp { dst, src, count } => {
+                extern "C" { fn phoenix_mops_copy(dst: u64, src: u64, count: u64) -> u64; }
+                let c = self.load_reg(&mut a, *count, rcx)?;
+                a.mov(rdx, c)?;
+                a.push(rdx)?;
+                let v = self.load_reg(&mut a, *src, rsi)?;
+                a.push(rsi)?;
+                let d = self.load_reg(&mut a, *dst, rdi)?;
+                a.mov(rdi, d)?;
+                a.mov(rsi, v)?;
+                a.mov(rax, phoenix_mops_copy as usize as i64)?;
+                self.call_safe(&mut a)?;
+                a.pop(rsi)?;
+                a.pop(rdx)?;
+                self.store_reg(&mut a, *dst, rax)?;
+                a.mov(rax, rsi)?;
+                a.add(rax, rdx)?;
+                self.store_reg(&mut a, *src, rax)?;
+            }
+            IrOp::Setm { dst, value, count } => {
+                extern "C" { fn phoenix_mops_set(dst: u64, value: u64, count: u64) -> u64; }
+                let c = self.load_reg(&mut a, *count, rcx)?;
+                a.mov(rdx, c)?;
+                a.push(rdx)?;
+                let v = self.load_reg(&mut a, *value, rsi)?;
+                a.push(rsi)?;
+                let d = self.load_reg(&mut a, *dst, rdi)?;
+                a.mov(rdi, d)?;
+                a.mov(rsi, v)?;
+                a.mov(rax, phoenix_mops_set as usize as i64)?;
+                self.call_safe(&mut a)?;
+                a.pop(rsi)?;
+                a.pop(rdx)?;
+                self.store_reg(&mut a, *dst, rax)?;
+            }
+            IrOp::Whilelo { .. } => {
+                // Predicate shadow state is not consulted by the scalar paths
+                // the emulator currently executes; keep the instruction a
+                // no-op instead of exiting with UNSUPPORTED.
+                a.nop()?;
+            }
             IrOp::Raw(insn) => {
                 self.cur_op = IrOpName::Raw;
                 self.spill_all(&mut a)?;

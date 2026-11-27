@@ -539,3 +539,21 @@ pub extern "C" fn phoenix_vushl(dst: *mut u8, src: *const u8, shift: *const u8, 
         }
     }
 }
+
+
+#[no_mangle]
+pub extern "C" fn phoenix_mops_copy(dst: u64, src: u64, count: u64) -> u64 {
+    unsafe {
+        core::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, count as usize);
+    }
+    dst.wrapping_add(count)
+}
+
+
+#[no_mangle]
+pub extern "C" fn phoenix_mops_set(dst: u64, value: u64, count: u64) -> u64 {
+    unsafe {
+        core::ptr::write_bytes(dst as *mut u8, value as u8, count as usize);
+    }
+    dst.wrapping_add(count)
+}

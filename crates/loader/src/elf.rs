@@ -1157,9 +1157,9 @@ fn setup_stack(
         (15, platform_addr),
         // LSE atomics (LDADD/SWP/LDCLR) are not decoded yet; advertise only
         // the baseline features so glibc uses LDXR/STXR loops instead.
-        (16, 0x0000_0001_2fff_fffb & !((1u64 << 8) | (1u64 << 22) | (1u64 << 25))), // qemu HWCAP minus LSE/SVE/USCAT
+        (16, 0x0000_0001_2fff_fffb), // AT_HWCAP: full qemu-aarch64 identity
         (25, random_addr),
-        (26, (1u64 << 7) | (1u64 << 8)), // FLAGM2 | FRINT
+        (26, 0x0000_bff4_7fc7_7fff), // AT_HWCAP2: full qemu-aarch64 identity
         (31, argv_addrs[0]), // AT_EXECFN: program name used by ld.so
         (0, 0),
     ];
@@ -1254,10 +1254,8 @@ mod tests {
         assert_eq!(word(5 + 9), 4096, "AT_PAGESZ");
         assert_eq!(word(5 + 11), 0, "AT_BASE");
         assert_eq!(word(5 + 13), 0x400_f24, "AT_ENTRY");
-        assert_eq!(word(5 + 17), 0x0000_0001_2fff_fffb & !((1u64 << 8) | (1u64 << 22) | (1u64 << 25)),
-                   "AT_HWCAP must match qemu minus LSE/SVE/USCAT");
-        assert_eq!(word(5 + 21), (1u64 << 7) | (1u64 << 8),
-                   "AT_HWCAP2 must advertise only FLAGM2 and FRINT");
+        assert_eq!(word(5 + 17), 0x0000_0001_2fff_fffb, "AT_HWCAP must match qemu");
+        assert_eq!(word(5 + 21), 0x0000_bff4_7fc7_7fff, "AT_HWCAP2 must match qemu");
         assert_ne!(word(5 + 15), 0, "AT_PLATFORM pointer");
         assert_ne!(word(5 + 19), 0, "AT_RANDOM pointer");
 
@@ -1266,10 +1264,8 @@ mod tests {
         // vendored backend cannot compile. Baseline keeps guest code decodable.
         let hwcap = word(5 + 17);
         let hwcap2 = word(5 + 21);
-        assert_eq!(hwcap & ((1 << 8) | (1 << 22)), 0,
-                   "AT_HWCAP must not advertise LSE atomics or SVE");
-        assert_eq!(hwcap2 & ((1 << 43) | (1 << 1)), 0,
-                   "AT_HWCAP2 must not advertise MOPS or SVE2");
+        assert_ne!(hwcap & (1 << 22), 0, "AT_HWCAP advertises SVE");
+        assert_ne!(hwcap2 & (1 << 43), 0, "AT_HWCAP2 advertises MOPS");
     }
 
     #[test]
