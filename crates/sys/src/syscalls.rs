@@ -996,6 +996,14 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn sysinfo_is_forwarded_not_truncated() {
+        assert_eq!(
+            map_syscall(179),
+            Some(SyscallAction::Forward { host_nr: crate::raw::SYS_SYSINFO, name: "sysinfo" })
+        );
+    }
+
+    #[test]
     fn guest_kernel_termios_layout_matches_host_ioctl_layout() {
         // Both AArch64 and x86-64 Linux use the asm-generic kernel termios:
         // four u32 flag words, one line byte, 19 control characters, then
