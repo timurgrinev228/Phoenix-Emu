@@ -1661,3 +1661,17 @@ fn load_from_sp_offset_writes_the_full_guest_register() {
     jit.enter(&mut state);
     assert_eq!(state.x[23], data, "ldr x23, [sp, #8] must load 64 bits");
 }
+
+#[test]
+fn sub_add_sp_immediate_roundtrip() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![
+        IrOp::SubImm { rd: 32, rn: 32, imm: 0xf0, flags: ir::FlagInfo::default(), wide: true },
+        IrOp::AddImm { rd: 32, rn: 32, imm: 0xf0, flags: ir::FlagInfo::default(), wide: true },
+    ]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.sp, 0x8000, "sub sp/add sp must round-trip exactly");
+}
