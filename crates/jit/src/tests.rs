@@ -1721,3 +1721,21 @@ fn neon_cmlt_zero_sets_lanes_for_negative_bytes() {
     assert_eq!(out[0], 0, "zero is not negative");
     assert_eq!(out[4], 0, "0x7f is positive");
 }
+
+#[test]
+fn neon_load_register_offset_reads_the_indexed_bytes() {
+    let data: [u8; 16] = [0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[19] = data.as_ptr() as u64 - 8;
+    state.x[8] = 8;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::NeonStoreReg {
+        vt: 0, base: 19, index: 8, lsl: 0, store: false, size: 8,
+    }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    let v = &jit.context.vregs[0..8];
+    assert_eq!(v[0], 0, "unscaled register offset must read [x19 + x8]");
+    assert_eq!(v[4], 0x80);
+}
