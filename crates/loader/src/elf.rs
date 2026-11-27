@@ -1258,6 +1258,15 @@ mod tests {
         assert_eq!(word(5 + 21), 0, "AT_HWCAP2");
         assert_ne!(word(5 + 15), 0, "AT_PLATFORM pointer");
         assert_ne!(word(5 + 19), 0, "AT_RANDOM pointer");
+
+        // qemu-aarch64 advertises host HWCAP/HWCAP2 (SVE, MOPS, LSE). Copying
+        // those bits makes glibc IFUNC resolvers emit whilelo/cpyfp, which the
+        // vendored backend cannot compile. Baseline keeps guest code decodable.
+        let hwcap = word(5 + 17);
+        let hwcap2 = word(5 + 21);
+        assert_eq!(hwcap & (1 << 8), 0, "AT_HWCAP must not advertise LSE atomics");
+        assert_eq!(hwcap2 & ((1 << 43) | (1 << 1)), 0,
+                   "AT_HWCAP2 must not advertise MOPS or SVE");
     }
 
     #[test]
