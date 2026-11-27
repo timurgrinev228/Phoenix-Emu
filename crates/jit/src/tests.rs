@@ -1691,3 +1691,16 @@ fn store_to_sp_offset_writes_the_full_guest_register() {
     jit.enter(&mut state);
     assert_eq!(slot, 0x43e0_d700_0000, "str x9, [sp, #8] must write 64 bits");
 }
+
+#[test]
+fn ldar_reads_full_64_bit_acquire_value() {
+    let data = 0x9900_9400_4800_009fu64;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[9] = &data as *const u64 as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Ldar { rt: 8, base: 9, size: 8 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[8], data, "ldar x8, [x9] must load 64 bits");
+}
