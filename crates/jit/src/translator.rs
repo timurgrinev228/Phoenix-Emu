@@ -249,6 +249,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn libuv_load_block_reads_x23_through_rdi_state_pointer() {
+        // ldr x0, [x23]; ldur w1, [x29, #-16] at guest PC 0x182c074.
+        // The translator emits `mov 0xb8(%rdi), %rax` for x23, so RDI must
+        // remain a valid GuestState pointer for the whole block.
+        let words = [0xf940_02e0u32, 0xb85f_03a1];
+        let source: Vec<u8> = words.into_iter().flat_map(u32::to_le_bytes).collect();
+        let block = compile(&source, 0x182c_074).expect("translator must compile the libuv load");
+        let code = unsafe { core::slice::from_raw_parts(block.native.x86_64_code.as_ptr(), 7) };
+        assert_eq!(code, &[0x48, 0x8b, 0x87, 0xb8, 0x00, 0x00, 0x00],
+                   "translator must read GuestState.x[23] through RDI");
+    }
+
+    #[test]
     fn ordinary_profile_compiles_bitfield_and_control_flow() {
         // bfxil x0, x12, #56, #8 and ret x30: both were missing from our
         // original decoder at various points in Bun startup.
