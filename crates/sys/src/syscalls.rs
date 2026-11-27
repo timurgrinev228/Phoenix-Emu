@@ -248,7 +248,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "rseq" => -(ENOSYS as i64),
             "prlimit64" => raw::syscall4(raw::SYS_PRLIMIT64, a[0], a[1], a[2], a[3]),
             "sysinfo" => raw::syscall1(raw::SYS_SYSINFO, a[0]),
-            "madvise" => raw::syscall3(raw::SYS_MADVISE, a[0], a[1], a[2]),
+            "madvise" => handle_madvise(a),
             "setsid" => raw::syscall0(raw::SYS_SETSID),
             "tgkill" => {
                 // The signal is delivered synchronously while we are still in
@@ -288,6 +288,16 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
 // ---------------------------------------------------------------------------
 // I/O (rustix wrappers)
 // ---------------------------------------------------------------------------
+
+unsafe fn handle_madvise(a: &[u64; 6]) -> i64 {
+    // qemu-aarch64 user mode rejects these guest MADV_* values with EINVAL;
+    // forwarding them to the x86-64 host instead made Bun see success and
+    // take a different JIT/threading path.
+    if matches!(a[2], 14 | 15 | 22 | 23) {
+        return -(EINVAL as i64);
+    }
+    raw::syscall3(raw::SYS_MADVISE, a[0], a[1], a[2])
+}
 
 unsafe fn handle_rw(fd: u64, buf: u64, len: u64, is_read: bool) -> i64 {
     if is_read {
@@ -1004,6 +1014,16 @@ mod tests {
     #[test]
     fn clone_is_translated_into_a_guest_thread() {
         assert_eq!(map_syscall(g::CLONE), Some(SyscallAction::Translate { name: "clone" }));
+    }
+
+    #[test]
+    fn madvise_rejects_qemu_unsupported_advice() {
+        let rejects = [14u64, 15, 22, 23];
+        for advice in rejects {
+            let a = [0x1000, 0x1000, advice, 0, 0, 0];
+            assert_eq!(unsafe { handle_madvise(&a) }, -(EINVAL as i64),
+                       "advice {advice} must return EINVAL like qemu-aarch64");
+        }
     }
 
     #[test]
