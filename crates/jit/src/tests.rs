@@ -1647,3 +1647,17 @@ fn cmp_b_cs_uses_inverted_carry_from_cmp() {
     jit.enter(&mut lt);
     assert_eq!(lt.x[1], 7, "B.cs must not be taken when x25 < x8");
 }
+
+#[test]
+fn load_from_sp_offset_writes_the_full_guest_register() {
+    let data = 0x497c_d700_0000u64;
+    let mut state = CpuState::new(0x1000, &data as *const u64 as u64 - 8, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Load {
+        rt: 23, base: 32, disp: 8, size: 8, signed: false,
+    }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[23], data, "ldr x23, [sp, #8] must load 64 bits");
+}
