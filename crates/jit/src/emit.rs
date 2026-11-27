@@ -3693,11 +3693,13 @@ impl Emitter {
                 a.push(rdx)?;
                 let v = self.load_reg(&mut a, *src, rsi)?;
                 a.push(rsi)?;
+                a.push(rdi)?;
                 let d = self.load_reg(&mut a, *dst, rdi)?;
                 a.mov(rdi, d)?;
                 a.mov(rsi, v)?;
                 a.mov(rax, phoenix_mops_copy as usize as i64)?;
                 self.call_safe(&mut a)?;
+                a.pop(rdi)?;
                 a.pop(rsi)?;
                 a.pop(rdx)?;
                 a.mov(gs(CpuState::reg_offset(*dst)), rax)?;
@@ -3715,11 +3717,13 @@ impl Emitter {
                 a.push(rdx)?;
                 let v = self.load_reg(&mut a, *value, rsi)?;
                 a.push(rsi)?;
+                a.push(rdi)?;
                 let d = self.load_reg(&mut a, *dst, rdi)?;
                 a.mov(rdi, d)?;
                 a.mov(rsi, v)?;
                 a.mov(rax, phoenix_mops_set as usize as i64)?;
                 self.call_safe(&mut a)?;
+                a.pop(rdi)?;
                 a.pop(rsi)?;
                 a.pop(rdx)?;
                 a.mov(gs(CpuState::reg_offset(*dst)), rax)?;
