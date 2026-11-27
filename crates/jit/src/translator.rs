@@ -288,3 +288,25 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+    use phoenix_emu_translator::aarch64::scalable::{ScalableMode, VectorLength};
+    use phoenix_emu_translator::scalable_context::ScalableProfile;
+
+    #[test]
+    fn ordinary_profile_rejects_scalable_sve_state() {
+        // qemu advertises SVE/MOPS, but the user-mode bridge compiles ORDINARY
+        // blocks: `validate()` requires Features::CONTEXT for any scalable
+        // profile, which guest user memory cannot supply. Trying to "fix"
+        // cpyfp/whilelo by adding with_scalable() here is therefore invalid.
+        let ordinary = Options::new(BlockProfile::ORDINARY, TargetCpu::Baseline);
+        assert_eq!(ordinary.validate(), Ok(()));
+        let scalable = ScalableProfile::new(
+            VectorLength::from_bytes(32).unwrap(),
+            ScalableMode::new(true, false),
+        );
+        assert!(ordinary.with_scalable(scalable).validate().is_err());
+    }
+}
