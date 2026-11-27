@@ -996,6 +996,14 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn futex_is_translated() {
+        assert_eq!(
+            map_syscall(g::FUTEX),
+            Some(SyscallAction::Translate { name: "futex" })
+        );
+    }
+
+    #[test]
     fn mprotect_is_forwarded_to_the_host() {
         assert_eq!(
             map_syscall(g::MPROTECT),
