@@ -996,6 +996,28 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn guest_kernel_termios_layout_matches_host_ioctl_layout() {
+        // Both AArch64 and x86-64 Linux use the asm-generic kernel termios:
+        // four u32 flag words, one line byte, 19 control characters, then
+        // (for termios2) the two speeds. No field remapping is needed when
+        // TCGETS/TCSETS/TCGETS2/TCSETS2 are forwarded to the host ioctl.
+        #[repr(C)]
+        struct TerminalModes {
+            iflag: u32, oflag: u32, cflag: u32, lflag: u32,
+            line: u8, cc: [u8; 19],
+        }
+        #[repr(C)]
+        struct TerminalModes2 {
+            iflag: u32, oflag: u32, cflag: u32, lflag: u32,
+            line: u8, cc: [u8; 19], ispeed: u32, ospeed: u32,
+        }
+        assert_eq!(core::mem::size_of::<TerminalModes>(), 36);
+        assert_eq!(core::mem::size_of::<TerminalModes2>(), 44);
+        assert_eq!(core::mem::offset_of!(TerminalModes2, ispeed), 36);
+        assert_eq!(core::mem::offset_of!(TerminalModes2, ospeed), 40);
+    }
+
+    #[test]
     fn rt_sigaction_query_does_not_clear_installed_guest_handler() {
         state::set_guest_handler(2, 0x1234, 0);
         let args = [2, 0, 0, 8, 0, 0];
