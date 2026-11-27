@@ -996,6 +996,14 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn mprotect_is_forwarded_to_the_host() {
+        assert_eq!(
+            map_syscall(g::MPROTECT),
+            Some(SyscallAction::Forward { host_nr: crate::raw::SYS_MPROTECT, name: "mprotect" })
+        );
+    }
+
+    #[test]
     fn sysinfo_is_forwarded_not_truncated() {
         assert_eq!(
             map_syscall(179),
