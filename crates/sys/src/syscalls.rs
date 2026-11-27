@@ -996,6 +996,14 @@ mod tests {
     use ir::syscalls as g;
 
     #[test]
+    fn guest_syscall_233_is_madvise_not_mremap() {
+        assert_eq!(map_syscall(233), Some(SyscallAction::Translate { name: "madvise" }));
+        assert_eq!(map_syscall(216), Some(SyscallAction::Forward {
+            host_nr: crate::raw::SYS_MREMAP, name: "mremap"
+        }));
+    }
+
+    #[test]
     fn futex_is_translated() {
         assert_eq!(
             map_syscall(g::FUTEX),
