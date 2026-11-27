@@ -1675,3 +1675,19 @@ fn sub_add_sp_immediate_roundtrip() {
     jit.enter(&mut state);
     assert_eq!(state.sp, 0x8000, "sub sp/add sp must round-trip exactly");
 }
+
+#[test]
+fn store_to_sp_offset_writes_the_full_guest_register() {
+    let mut slot = 0u64;
+    let sp = &slot as *const u64 as u64 - 8;
+    let mut state = CpuState::new(0x1000, sp, 0);
+    state.x[9] = 0x43e0_d700_0000;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Store {
+        rt: 9, base: 32, disp: 8, size: 8,
+    }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(slot, 0x43e0_d700_0000, "str x9, [sp, #8] must write 64 bits");
+}
