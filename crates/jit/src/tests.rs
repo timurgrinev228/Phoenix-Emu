@@ -1704,3 +1704,20 @@ fn ldar_reads_full_64_bit_acquire_value() {
     jit.enter(&mut state);
     assert_eq!(state.x[8], data, "ldar x8, [x9] must load 64 bits");
 }
+
+#[test]
+fn neon_cmlt_zero_sets_lanes_for_negative_bytes() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    let input: [u8; 16] = [0, 1, 0xff, 0x80, 0x7f, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    jit.context.vregs[0..16].copy_from_slice(&input);
+    let block = crate::tests::block(vec![IrOp::NeonCmltZero { vd: 0, vn: 0, elem_bytes: 1 }]);
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    let out = &jit.context.vregs[0..16];
+    assert_eq!(out[2], 0xff, "0xff is negative");
+    assert_eq!(out[3], 0xff, "0x80 is negative");
+    assert_eq!(out[0], 0, "zero is not negative");
+    assert_eq!(out[4], 0, "0x7f is positive");
+}
