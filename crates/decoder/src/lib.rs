@@ -3030,3 +3030,17 @@ mod jit_pointer_tests {
         assert!(matches!(b, IrOp::AddImm { rd: 19, rn: 19, .. }), "{b:?}");
     }
 }
+
+#[cfg(test)]
+mod plt_tests {
+    use super::*;
+    #[test]
+    fn memset_plt_got_loader_decodes() {
+        let a = decode_one(0xf000_0270, 0x6822_af0);
+        assert!(matches!(a, IrOp::Adr { rd: 16, .. }), "{a:?}");
+        let b = decode_one(0xf941_4211, 0x6822_af4);
+        assert!(matches!(b, IrOp::Load { rt: 17, base: 16, disp: 640, size: 8, .. }), "{b:?}");
+        let c = decode_one(0xd61f_0220, 0x6822_afc);
+        assert!(matches!(c, IrOp::BR { rn: 17 }), "{c:?}");
+    }
+}
