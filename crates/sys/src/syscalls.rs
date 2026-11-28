@@ -1030,6 +1030,14 @@ mod tests {
     }
 
     #[test]
+    fn madvise_nohugepage_matches_qemu_einval() {
+        // JSC reserves the JIT arena with MADV_NOHUGEPAGE (15); qemu-aarch64
+        // rejects it with EINVAL, which Bun treats as "unsupported hint".
+        let a = [0x1000, 0x1000, 15, 0, 0, 0];
+        assert_eq!(unsafe { handle_madvise(&a) }, -(EINVAL as i64));
+    }
+
+    #[test]
     fn tty_syscalls_are_forwarded_to_the_host() {
         assert_eq!(map_syscall(g::IOCTL), Some(SyscallAction::Translate { name: "ioctl" }));
         assert_eq!(map_syscall(80), Some(SyscallAction::Translate { name: "fstat" }));
