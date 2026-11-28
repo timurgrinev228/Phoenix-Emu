@@ -3109,6 +3109,36 @@ mod entry_tests {
     }
 
     #[test]
+    fn lse_rmw_variants_are_decoded() {
+        // All LSE RMW opcodes (ADD/CLR/EOR/SET/min/max/SWP), both widths and
+        // every acquire/release suffix must land in AtomicRmw, never in the
+        // ordinary load/store decoder.
+        for size in [0u32, 1, 2, 3] {
+            for operation in 0u32..=8 {
+                for acquire in [false, true] {
+                    for release in [false, true] {
+                        let word = 0x3800_0000
+                            | (size << 30)
+                            | if acquire { 1 << 23 } else { 0 }
+                            | if release { 1 << 22 } else { 0 }
+                            | (operation << 12)
+                            | (1 << 21)
+                            | (2 << 5)
+                            | 3;
+                        match decode_one(word, 0) {
+                            IrOp::AtomicRmw { operation: op, base: 2, destination: 3, size: bytes, .. } => {
+                                assert_eq!(op, operation as u8, "{word:#x}");
+                                assert_eq!(bytes, 1 << size, "{word:#x}");
+                            }
+                            other => panic!("{word:#x} decoded as {other:?}"),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn env_name_copy_loop_ccmp_decodes() {
         let op = decode_one(0xfa43_1960, 0x1825_a20);
         assert!(matches!(op, IrOp::CcmpImm { rn: 11, imm: 3, nzcv: 0, cond: ir::Cond::Ne, .. }), "{op:?}");

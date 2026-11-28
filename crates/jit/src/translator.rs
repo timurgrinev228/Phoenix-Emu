@@ -58,7 +58,11 @@ unsafe extern "sysv64" {
 
 /// Translate one guest block with the direct-RAM profile.
 pub fn compile(source: &[u8], pc: u64) -> Result<CompiledBlock, phoenix_emu_translator::CompileError> {
-    let options = Options::new(BlockProfile::ORDINARY, TargetCpu::Baseline);
+    // Baseline rejects perfectly valid host instructions (CMPXCHG16B, AES,
+    // ...) that modern guest libc/Bun code uses. Let the translator pick the
+    // best recipe this machine actually supports instead of falling back for
+    // every such block.
+    let options = Options::new(BlockProfile::ORDINARY, TargetCpu::detect());
     phoenix_emu_translator::compile(source, GuestAddress(pc), &options)
 }
 
