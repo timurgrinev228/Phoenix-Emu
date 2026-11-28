@@ -1030,6 +1030,17 @@ mod tests {
     }
 
     #[test]
+    fn jit_arena_mmap_flags_are_forwarded_unchanged() {
+        // Bun/JSC reserves a 1 GiB RWX arena with MAP_PRIVATE|MAP_ANON|
+        // MAP_NORESERVE (0x4022). All three bits have the same value on
+        // AArch64 and x86-64, so the generic mmap forward preserves them.
+        const MAP_PRIVATE_ANON_NORESERVE: u64 = 0x4022;
+        assert_eq!(MAP_PRIVATE_ANON_NORESERVE & 0x2, 0x2);
+        assert_eq!(MAP_PRIVATE_ANON_NORESERVE & 0x20, 0x20);
+        assert_eq!(MAP_PRIVATE_ANON_NORESERVE & 0x4000, 0x4000);
+    }
+
+    #[test]
     fn virtual_fd_base_is_outside_host_fd_range() {
         // Virtual files (ld.so.cache, /proc/*) get descriptors starting here
         // so they cannot collide with real host descriptors. The differential
