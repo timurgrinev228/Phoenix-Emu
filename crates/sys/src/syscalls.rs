@@ -1155,6 +1155,7 @@ mod tests {
         assert!(cpu.contains("ARMv8") && cpu.contains("atomics"));
         assert_eq!(cpu.matches("processor\t:").count(), 16, "guest must see 16 CPUs like qemu");
         assert_eq!(virtual_content("/sys/devices/system/cpu/online").unwrap(), b"0-15\n");
+        assert!(virtual_content("/proc/self/statm").is_none(), "statm stays on host");
         let ver = String::from_utf8(virtual_content("/proc/version").unwrap()).unwrap();
         assert!(ver.contains("aarch64"));
         assert!(virtual_content("/etc/passwd").is_none());
