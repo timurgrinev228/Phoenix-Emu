@@ -1791,6 +1791,23 @@ fn casal_writes_new_value_and_returns_old() {
 }
 
 #[test]
+fn casl_with_unit_increment_matches_qemu() {
+    // First atomics helper call in qemu at 0x1826b54: x0=0, x1=1, mem=0.
+    let mut mem = 0u64;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 0;
+    state.x[1] = 1;
+    state.x[2] = &mem as *const u64 as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0);
+    assert_eq!(mem, 1);
+}
+
+#[test]
 fn cmp_b_ge_uses_signed_comparison() {
     let branch = || vec![
         IrOp::Cmp { rn: 23, rm: 22, wide: true, shift_kind: 0, amount: 0, negate: false },
