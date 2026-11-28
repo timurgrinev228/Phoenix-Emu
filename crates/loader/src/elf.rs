@@ -1422,5 +1422,6 @@ mod elf_layout_tests {
         // the first decoded guest block in every trace is exactly that PC.
         const TEXT_VADDR: u64 = 0x1823_f80 & !0xfff;
         assert_eq!(TEXT_VADDR & 0xfff, 0, "text LOAD must be page aligned");
+        assert_eq!(TEXT_VADDR, 0x1823_000, "guest is EXEC: no load bias");
     }
 }
