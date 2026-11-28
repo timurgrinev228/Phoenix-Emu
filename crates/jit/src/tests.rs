@@ -1771,3 +1771,21 @@ fn sub_x15_from_itself_decrements() {
     jit.enter(&mut state);
     assert_eq!(state.x[15], 0xe);
 }
+
+#[test]
+fn casal_writes_new_value_and_returns_old() {
+    let mut mem = 0u64;
+    let expected = 0u64;
+    let new = 0x1234_5678u64;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[2] = &mem as *const u64 as u64;
+    state.x[0] = expected;
+    state.x[1] = new;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], expected, "CAS returns the old value in Rs");
+    assert_eq!(mem, new, "CAS writes the new value to memory");
+}
