@@ -1844,6 +1844,35 @@ fn lse_set_uses_cmpxchg_retry() {
 }
 
 #[test]
+fn ldr_d_cmlt_fmov_scan_detects_negative_byte() {
+    // The hot loop Bun spins in: add x8,x8,x10; add x10,x10,#8; and x8,x8,x9;
+    // ldr d0,[x19,x8]; cmlt v0.8b,v0.8b,#0; fmov x11,d0. A negative byte in
+    // the loaded word must make x11 nonzero.
+    let mut buf = [0u8; 64];
+    buf[16] = 0x80;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[8] = 8;
+    state.x[9] = 63;
+    state.x[10] = 8;
+    state.x[19] = buf.as_ptr() as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![
+        IrOp::AddReg { rd: 8, rn: 8, rm: 10, flags: FlagInfo { flags_read: false, flags_written: false, carry_inverted: false }, wide: true },
+        IrOp::AddImm { rd: 10, rn: 10, imm: 8, flags: FlagInfo { flags_read: false, flags_written: false, carry_inverted: false }, wide: true },
+        IrOp::And { rd: 8, rn: 8, rm: 9, flags: FlagInfo { flags_read: false, flags_written: false, carry_inverted: false }, wide: true, invert_rm: false },
+        IrOp::NeonStoreReg { vt: 0, base: 19, index: 8, lsl: 0, store: false, size: 8 },
+        IrOp::NeonCmltZero { vd: 0, vn: 0, elem_bytes: 1 },
+        IrOp::FmovToGpr { rd: 11, vn: 0, wide: true },
+    ]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[8], 16, "masked index");
+    assert_eq!(state.x[10], 16, "stride");
+    assert_ne!(state.x[11], 0, "negative byte must set a lane in x11");
+}
+
+#[test]
 fn cmp_b_ge_uses_signed_comparison() {
     let branch = || vec![
         IrOp::Cmp { rn: 23, rm: 22, wide: true, shift_kind: 0, amount: 0, negate: false },
