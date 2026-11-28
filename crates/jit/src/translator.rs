@@ -249,6 +249,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_bridge_roundtrips_x19() {
+        let mut src = CpuState::new(0x1000, 0x8000, 0);
+        src.x[19] = 0x5f09_2e01_0000;
+        let mut guest = to_translator_state(&src);
+        assert_eq!(guest.x[19], src.x[19], "X19 must survive CpuState -> GuestState");
+        apply_state(&mut src, &guest);
+        assert_eq!(src.x[19], 0x5f09_2e01_0000, "X19 must survive GuestState -> CpuState");
+    }
+
+    #[test]
     fn state_bridge_roundtrips_stack_pointer() {
         let mut src = CpuState::new(0x1000, 0x7fff_f000_1688, 0);
         src.x[23] = 0x43e0_d700_0000;
