@@ -3035,6 +3035,12 @@ mod jit_pointer_tests {
 mod plt_tests {
     use super::*;
     #[test]
+    fn ldp_pair_into_x20_x19_decodes_fields() {
+        let op = decode_one(0xa946_4ff4, 0x1830_810);
+        assert!(matches!(op, IrOp::LoadPair { rt: 20, rt2: 19, base: 32, disp: 96, size: 8 }), "{op:?}");
+    }
+
+    #[test]
     fn memset_plt_got_loader_decodes() {
         let a = decode_one(0xf000_0270, 0x6822_af0);
         assert!(matches!(a, IrOp::Adr { rd: 16, .. }), "{a:?}");
