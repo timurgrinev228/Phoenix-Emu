@@ -1266,6 +1266,11 @@ mod tests {
         let hwcap2 = word(5 + 21);
         assert_ne!(hwcap & (1 << 22), 0, "AT_HWCAP advertises SVE");
         assert_ne!(hwcap2 & (1 << 43), 0, "AT_HWCAP2 advertises MOPS");
+        // JSC codegen keys on these HWCAP bits; they must stay set so the
+        // guest selects the same fast paths as the qemu reference.
+        for bit in [1 << 13, 1 << 14, 1 << 12, 1 << 20] {
+            assert_ne!(hwcap & bit, 0, "JSC HWCAP bit {bit:#x} must be set");
+        }
     }
 
     #[test]
