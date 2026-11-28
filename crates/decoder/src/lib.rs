@@ -3050,3 +3050,13 @@ mod plt_tests {
         assert!(matches!(c, IrOp::BR { rn: 17 }), "{c:?}");
     }
 }
+
+#[cfg(test)]
+mod pthread_create_call_tests {
+    use super::*;
+    #[test]
+    fn pthread_create_call_decodes_with_linked_branch() {
+        let op = decode_one(0x9532_e013, 0x1b69_644);
+        assert!(matches!(op, IrOp::Bl { target: 0x6821_690 }), "{op:?}");
+    }
+}
