@@ -1271,6 +1271,7 @@ mod tests {
         for bit in [1 << 13, 1 << 14, 1 << 12, 1 << 20] {
             assert_ne!(hwcap & bit, 0, "JSC HWCAP bit {bit:#x} must be set");
         }
+        assert_eq!(word(5 + 21), 0x0000_bff4_7fc7_7fff, "AT_HWCAP2");
     }
 
     #[test]
