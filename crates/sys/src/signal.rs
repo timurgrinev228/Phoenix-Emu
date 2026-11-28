@@ -42,9 +42,15 @@ pub const SIGHUP: i32 = 1;
 /// AArch64/asm-generic SA_ONSTACK: run the handler on the guest altstack.
 const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SIGINT: i32 = 2;
+pub const SIGTERM: i32 = 15;
+pub const SIGWINCH: i32 = 28;
 
-/// Signals for which we install host handlers.
-pub const HANDLED_SIGNALS: [i32; 5] = [SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT];
+/// Signals for which we install host handlers at startup. Guest SIGINT/SIGTERM/
+/// SIGWINCH disposals are translated later, but having the host handler in place
+/// early means TUI resize/quit signals are not lost during startup.
+pub const HANDLED_SIGNALS: [i32; 8] = [
+    SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT, SIGINT, SIGTERM, SIGWINCH,
+];
 
 /// Install the signal handlers and register the callbacks used by the bridge.
 ///
@@ -532,6 +538,14 @@ mod tests {
         assert_eq!(host.sa_mask, 0xa5a5_0000_0000_0000); // only first 8 bytes
         assert_ne!(host.sa_restorer, 0);
         assert_ne!(host.sa_flags & SA_RESTORER, 0);
+    }
+
+    #[test]
+    fn interactive_signals_are_handled() {
+        for signum in [SIGINT, SIGTERM, SIGWINCH] {
+            assert!(HANDLED_SIGNALS.contains(&signum),
+                    "host handler for signal {signum} must be installed");
+        }
     }
 
     #[test]
