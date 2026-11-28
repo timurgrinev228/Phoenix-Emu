@@ -130,6 +130,23 @@ pub fn decode_one(word: u32, pc: u64) -> IrOp {
     if let Some(op) = decode_branch(word, pc) {
         return op;
     }
+    // LSE read-modify-write atomics (LDADD/SWP/...) live in the 0x38 class,
+    // not the 0x08 exclusive class. Without this they fall through to the
+    // ordinary load decoder, which drops the store and leaves a futex word
+    // stale while the guest spins in __lll_lock_wait_private.
+    if (word & 0x3F20_0C00) == 0x3820_0000 {
+        let operation = field(word, 12, 0xF) as u8;
+        if operation <= 8 {
+            return IrOp::AtomicRmw {
+                operation,
+                source: field(word, 16, 0x1F) as RegIndex,
+                destination: (word & 0x1F) as RegIndex,
+                base: sp_operand(field(word, 5, 0x1F) as RegIndex),
+                size: 1u32 << field(word, 30, 0x3),
+            };
+        }
+        return IrOp::Raw(word);
+    }
     if let Some(op) = decode_exclusive(word) {
         return op;
     }
@@ -3074,6 +3091,21 @@ mod entry_tests {
     fn casal_atomic_decodes() {
         let op = decode_one(0xc8e0_fc41, 0x1824_cf8);
         assert!(matches!(op, IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }), "{op:?}");
+    }
+
+    #[test]
+    fn lse_swap_atomic_is_not_decoded_as_a_plain_load() {
+        // glibc __aarch64_swp4_acq: swpa w0, w0, [x1]. Decoding this as a load
+        // loses the store and leaves the futex word at 1 while the guest waits
+        // for 2, producing an endless FUTEX_WAIT/EAGAIN loop.
+        let op = decode_one(0xb8a0_8020, 0x1306_cc);
+        assert!(
+            matches!(op, IrOp::AtomicRmw { operation: 8, source: 0, destination: 0, base: 1, size: 4 }),
+            "{op:?}"
+        );
+        // The LL/SC fallback in the same helper must not be misdecoded either.
+        let op = decode_one(0x885f_fc20, 0x1306_d8);
+        assert!(matches!(op, IrOp::Ldxr { rt: 0, base: 1, acquire: true, size: 4 }), "{op:?}");
     }
 
     #[test]

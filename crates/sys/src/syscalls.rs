@@ -1216,6 +1216,25 @@ mod tests {
     }
 
     #[test]
+    fn futex_wait_private_eagain_is_a_plain_negative_errno() {
+        // glibc's __lll_lock_wait_private swaps 2 into the word, then waits
+        // with expected==2. If the swap was misdecoded the word stayed 1 and
+        // the host returned EAGAIN (-11); the dispatcher must hand that back
+        // unchanged so the guest can retry its swap instead of hanging.
+        use core::sync::atomic::{AtomicU32, Ordering};
+        static WORD: AtomicU32 = AtomicU32::new(1);
+        let addr = &WORD as *const AtomicU32 as u64;
+        let args = [addr, 0x80, 2, 0, 0, 0];
+        assert_eq!(unsafe { handle_futex(&args) }, -11);
+        WORD.store(2, Ordering::Relaxed);
+        // With the word matching, a zero relative timespec must time out
+        // immediately instead of blocking the test thread (ETIMEDOUT).
+        let timeout = [0u64; 2];
+        let args = [addr, 0x80, 2, timeout.as_ptr() as u64, 0, 0];
+        assert_eq!(unsafe { handle_futex(&args) }, -110);
+    }
+
+    #[test]
     fn epoll_guest_numbers() {
         assert_eq!(map_syscall(GUEST_EPOLL_CTL), Some(SyscallAction::Translate { name: "epoll_ctl" }));
         assert_eq!(map_syscall(GUEST_EPOLL_PWAIT), Some(SyscallAction::Translate { name: "epoll_wait/pwait" }));

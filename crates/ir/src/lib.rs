@@ -331,6 +331,12 @@ pub enum IrOp {
     /// every store whose address was not previously marked exclusive.
     Stlr { rt: RegIndex, base: RegIndex, size: u32 },
     Cas { rs: RegIndex, rt: RegIndex, base: RegIndex, size: u32 },
+    /// LSE read-modify-write atomics (LDADD/SWP/...). `operation` uses the
+    /// architectural opcode: 0=ADD, 1=CLR, 2=EOR, 3=SET, 4..7=min/max, 8=SWP.
+    /// `source` is the operand register (Rs), `destination` receives the old
+    /// memory value (Rt, 31 means discard). x86 LOCK operations give the
+    /// acquire/release ordering the guest encoding requests.
+    AtomicRmw { operation: u8, source: RegIndex, destination: RegIndex, base: RegIndex, size: u32 },
 
     // ---- NEON (subset; see jit) ----
     NeonAdd { vd: u8, vn: u8, vm: u8, lanes: u8 },

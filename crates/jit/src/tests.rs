@@ -1808,6 +1808,42 @@ fn casl_with_unit_increment_matches_qemu() {
 }
 
 #[test]
+fn lse_swp_writes_new_value_and_returns_old() {
+    // The exact helper glibc uses before FUTEX_WAIT_PRIVATE: swap 2 into the
+    // futex word. A plain-load decode left the word at 1 and hung forever.
+    let mut mem = 1u32;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 2;
+    state.x[1] = &mem as *const u32 as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::AtomicRmw {
+        operation: 8, source: 0, destination: 0, base: 1, size: 4,
+    }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 1, "SWP returns the old word");
+    assert_eq!(mem, 2, "SWP publishes the new word to the futex address");
+}
+
+#[test]
+fn lse_set_uses_cmpxchg_retry() {
+    let mut mem = 1u32;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 2;
+    state.x[1] = &mem as *const u32 as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::AtomicRmw {
+        operation: 3, source: 0, destination: 0, base: 1, size: 4,
+    }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 1, "LDSET returns the old word");
+    assert_eq!(mem, 3, "LDSET ORs the operand into memory");
+}
+
+#[test]
 fn cmp_b_ge_uses_signed_comparison() {
     let branch = || vec![
         IrOp::Cmp { rn: 23, rm: 22, wide: true, shift_kind: 0, amount: 0, negate: false },

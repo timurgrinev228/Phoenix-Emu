@@ -2060,6 +2060,71 @@ impl Emitter {
                 a.mov(rax, gs(OFF_EXCL_VAL))?;
                 self.store_reg(&mut a, *rs, rax)?;
             }
+            IrOp::AtomicRmw { operation, source, destination, base, size } => {
+                // LOCK XCHG/XADD cover SWP and LDADD directly. The remaining
+                // LSE operations use a LOCK CMPXCHG retry loop; RAX holds the
+                // old value returned to the guest throughout.
+                if !matches!(*size, 1 | 2 | 4 | 8) || *operation > 8 {
+                    return Err(JitError::Unsupported("LSE RMW opcode"));
+                }
+                self.spill_all(&mut a)?;
+                self.load_reg(&mut a, *base, rdx)?;
+                if matches!(*operation, 0 | 8) {
+                    self.load_reg(&mut a, *source, rax)?;
+                    match (*operation, *size) {
+                        (8, 1) => { a.xchg(byte_ptr(rdx), al)?; a.movzx(eax, al)?; }
+                        (8, 2) => { a.xchg(word_ptr(rdx), ax)?; a.movzx(eax, ax)?; }
+                        (8, 4) => { a.xchg(dword_ptr(rdx), eax)?; }
+                        (8, 8) => { a.xchg(qword_ptr(rdx), rax)?; }
+                        (0, 1) => { a.lock().xadd(byte_ptr(rdx), al)?; a.movzx(eax, al)?; }
+                        (0, 2) => { a.lock().xadd(word_ptr(rdx), ax)?; a.movzx(eax, ax)?; }
+                        (0, 4) => { a.lock().xadd(dword_ptr(rdx), eax)?; }
+                        (0, 8) => { a.lock().xadd(qword_ptr(rdx), rax)?; }
+                        _ => unreachable!("validated above"),
+                    }
+                } else {
+                    self.load_reg(&mut a, *source, rcx)?;
+                    match *size {
+                        1 => a.movzx(eax, byte_ptr(rdx))?,
+                        2 => a.movzx(eax, word_ptr(rdx))?,
+                        4 => a.mov(eax, dword_ptr(rdx))?,
+                        8 => a.mov(rax, qword_ptr(rdx))?,
+                        _ => unreachable!(),
+                    }
+                    let mut retry = a.create_label();
+                    a.set_label(&mut retry)?;
+                    a.mov(r8, rax)?;
+                    match *operation {
+                        1 => { a.mov(r8, rcx)?; a.not(r8)?; a.and(r8, rax)?; }
+                        2 => { a.mov(r8, rax)?; a.xor(r8, rcx)?; }
+                        3 => { a.mov(r8, rax)?; a.or(r8, rcx)?; }
+                        4 | 5 | 6 | 7 => {
+                            a.cmp(r8, rcx)?;
+                            match *operation {
+                                4 => a.cmovl(r8, rcx)?,
+                                5 => a.cmovg(r8, rcx)?,
+                                6 => a.cmovb(r8, rcx)?,
+                                7 => a.cmova(r8, rcx)?,
+                                _ => unreachable!(),
+                            }
+                        }
+                        _ => unreachable!(),
+                    }
+                    match *size {
+                        1 => { a.lock().cmpxchg(byte_ptr(rdx), r8b)?; }
+                        2 => { a.lock().cmpxchg(word_ptr(rdx), r8w)?; }
+                        4 => { a.lock().cmpxchg(dword_ptr(rdx), r8d)?; }
+                        8 => { a.lock().cmpxchg(qword_ptr(rdx), r8)?; }
+                        _ => unreachable!(),
+                    }
+                    a.jne(retry)?;
+                }
+                // The old memory value is in RAX; stash it across reloads.
+                a.mov(gs(OFF_EXCL_VAL), rax)?;
+                self.reload_all(&mut a)?;
+                a.mov(rax, gs(OFF_EXCL_VAL))?;
+                self.store_reg(&mut a, *destination, rax)?;
+            }
             IrOp::NeonAdd { vd, vn, vm, lanes } => {
                 self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Add)?;
             }
