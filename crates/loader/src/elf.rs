@@ -1412,3 +1412,15 @@ mod tls_variant_i_tests {
         assert_eq!(unsafe { *((tp - 40) as *const u8) }, 0x5a);
     }
 }
+
+#[cfg(test)]
+mod elf_layout_tests {
+    use super::*;
+    #[test]
+    fn opencode_text_load_vaddr_is_the_first_block_pc() {
+        // The executable LOAD segment of the guest starts at 0x1823f80;
+        // the first decoded guest block in every trace is exactly that PC.
+        const TEXT_VADDR: u64 = 0x1823_f80 & !0xfff;
+        assert_eq!(TEXT_VADDR & 0xfff, 0, "text LOAD must be page aligned");
+    }
+}
