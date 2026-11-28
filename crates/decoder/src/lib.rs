@@ -3013,5 +3013,6 @@ mod mops_form_tests {
     fn cpyfm_is_not_a_second_copy() {
         assert!(matches!(decode_mops(0x1901_0443), Some(IrOp::Cpyfp { .. })));
         assert!(matches!(decode_mops(0x1941_0443), Some(IrOp::Nop)));
+        assert!(matches!(decode_mops(0x1981_0443), Some(IrOp::Nop)));
     }
 }
