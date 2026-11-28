@@ -1757,3 +1757,17 @@ fn cpyfp_copies_and_advances_both_pointers() {
     assert_eq!(state.x[1], src.as_ptr() as u64 + 8);
     assert_eq!(state.x[3], dst.as_ptr() as u64 + 8);
 }
+
+#[test]
+fn sub_x15_from_itself_decrements() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[15] = 0xf;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::SubImm {
+        rd: 15, rn: 15, imm: 1, flags: ir::FlagInfo::default(), wide: true,
+    }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[15], 0xe);
+}
