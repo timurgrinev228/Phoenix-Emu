@@ -1030,6 +1030,12 @@ mod tests {
     }
 
     #[test]
+    fn tty_syscalls_are_forwarded_to_the_host() {
+        assert_eq!(map_syscall(g::IOCTL), Some(SyscallAction::Translate { name: "ioctl" }));
+        assert_eq!(map_syscall(80), Some(SyscallAction::Translate { name: "fstat" }));
+    }
+
+    #[test]
     fn jit_arena_mmap_flags_are_forwarded_unchanged() {
         // Bun/JSC reserves a 1 GiB RWX arena with MAP_PRIVATE|MAP_ANON|
         // MAP_NORESERVE (0x4022). All three bits have the same value on
