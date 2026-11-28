@@ -3065,6 +3065,13 @@ mod pthread_create_call_tests {
 mod entry_tests {
     use super::*;
     #[test]
+    fn ccmp_imm_keeps_the_call_condition() {
+        // strcasecmp loop at 0x1826708: `ccmp x15, #0, #4, ne`.
+        let op = decode_one(0xfa40_19e4, 0x1826_708);
+        assert!(matches!(op, IrOp::CcmpImm { rn: 15, imm: 0, nzcv: 4, cond: ir::Cond::Ne, .. }), "{op:?}");
+    }
+
+    #[test]
     fn guest_entry_prologue_decodes() {
         let a = decode_one(0xd280_001d, 0x1823_f80);
         assert!(matches!(a, IrOp::Movz { rd: 29, imm: 0, .. }), "{a:?}");
