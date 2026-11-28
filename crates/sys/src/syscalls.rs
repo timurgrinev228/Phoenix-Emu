@@ -1018,6 +1018,14 @@ mod tests {
     }
 
     #[test]
+    fn virtual_fd_base_is_outside_host_fd_range() {
+        // Virtual files (ld.so.cache, /proc/*) get descriptors starting here
+        // so they cannot collide with real host descriptors. The differential
+        // syscall log shows these only on our side, never on qemu.
+        assert!(VIRTUAL_FD_BASE > 0x1000_0000);
+    }
+
+    #[test]
     fn proc_self_maps_is_virtualized() {
         set_guest_process_info("/app/opencode", &[]);
         let maps = virtual_content("/proc/self/maps").unwrap();
