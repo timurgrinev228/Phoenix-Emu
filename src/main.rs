@@ -676,6 +676,25 @@ fn guest_early_alloc(bytes: usize) -> u64 {
     }
 }
 
+/// Keep AArch64 CNTVCT_EL0 monotonic. AArch64's counter runs at 19.2 MHz,
+/// the same frequency qemu uses; guests sample it in libuv timer loops.
+const CNTFRQ_EL0: u64 = 19_200_000;
+fn update_virtual_counter(state: &mut CpuState) {
+    // CLOCK_MONOTONIC = 1 on Linux; raw syscall avoids a libc dependency.
+    let mut ts = [0u64; 2];
+    let rc: i64;
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") 228isize => rc,
+            in("rdi") 1usize, in("rsi") ts.as_mut_ptr(),
+            lateout("rcx") _, lateout("r11") _);
+    }
+    if rc == 0 {
+        let ticks = ts[0].wrapping_mul(CNTFRQ_EL0)
+            .wrapping_add((ts[1] as u64).wrapping_mul(CNTFRQ_EL0) / 1_000_000_000);
+        state.cntvct_el0 = ticks;
+    }
+}
+
 fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     let state_ptr = Box::into_raw(state_box);
@@ -752,6 +771,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                         break;
                     }
                 }
+                update_virtual_counter(state);
                 let reason = jit.enter(state);
                 steps += 1;
                 match reason {
@@ -818,6 +838,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             let _ = jit.chain_blocks(from, at);
         }
         let state = unsafe { &mut *state_ptr };
+        update_virtual_counter(state);
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
         if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
@@ -1285,6 +1306,17 @@ impl Options {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn virtual_counter_is_monotonic() {
+        let mut state = CpuState::new(0x1000, 0x8000, 0);
+        update_virtual_counter(&mut state);
+        let first = state.cntvct_el0;
+        assert!(first > 0, "CNTVCT_EL0 must be initialised from CLOCK_MONOTONIC");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        update_virtual_counter(&mut state);
+        assert!(state.cntvct_el0 >= first, "CNTVCT_EL0 must not go backwards");
+    }
 
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
