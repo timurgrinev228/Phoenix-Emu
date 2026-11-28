@@ -246,6 +246,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "close" => unsafe_close(a[0] as i32),
             "set_robust_list" => 0,
             "rseq" => -(ENOSYS as i64),
+            "prctl" => raw::syscall5(raw::SYS_PRCTL, a[0], a[1], a[2], a[3], a[4]),
             "prlimit64" => raw::syscall4(raw::SYS_PRLIMIT64, a[0], a[1], a[2], a[3]),
             "sysinfo" => raw::syscall1(raw::SYS_SYSINFO, a[0]),
             "madvise" => handle_madvise(a),
@@ -1014,6 +1015,13 @@ mod tests {
     #[test]
     fn clone_is_translated_into_a_guest_thread() {
         assert_eq!(map_syscall(g::CLONE), Some(SyscallAction::Translate { name: "clone" }));
+    }
+
+    #[test]
+    fn prctl_is_forwarded_to_the_host() {
+        assert_eq!(map_syscall(g::PRCTL), Some(SyscallAction::Forward {
+            host_nr: crate::raw::SYS_PRCTL, name: "prctl"
+        }));
     }
 
     #[test]
