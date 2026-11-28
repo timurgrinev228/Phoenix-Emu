@@ -3060,3 +3060,15 @@ mod pthread_create_call_tests {
         assert!(matches!(op, IrOp::Bl { target: 0x6821_690 }), "{op:?}");
     }
 }
+
+#[cfg(test)]
+mod entry_tests {
+    use super::*;
+    #[test]
+    fn guest_entry_prologue_decodes() {
+        let a = decode_one(0xd280_001d, 0x1823_f80);
+        assert!(matches!(a, IrOp::Movz { rd: 29, imm: 0, .. }), "{a:?}");
+        let b = decode_one(0xf940_03e1, 0x1823_f8c);
+        assert!(matches!(b, IrOp::Load { rt: 1, base: 32, disp: 0, size: 8, .. }), "{b:?}");
+    }
+}
