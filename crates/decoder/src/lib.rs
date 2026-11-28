@@ -3065,6 +3065,12 @@ mod pthread_create_call_tests {
 mod entry_tests {
     use super::*;
     #[test]
+    fn casl_atomic_decodes() {
+        let op = decode_one(0xc8a0_fc41, 0x1826_b54);
+        assert!(matches!(op, IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }), "{op:?}");
+    }
+
+    #[test]
     fn casal_atomic_decodes() {
         let op = decode_one(0xc8e0_fc41, 0x1824_cf8);
         assert!(matches!(op, IrOp::Cas { rs: 0, rt: 1, base: 2, size: 8 }), "{op:?}");
