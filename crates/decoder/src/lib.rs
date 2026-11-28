@@ -3016,3 +3016,17 @@ mod mops_form_tests {
         assert!(matches!(decode_mops(0x1981_0443), Some(IrOp::Nop)));
     }
 }
+
+#[cfg(test)]
+mod jit_pointer_tests {
+    use super::*;
+    #[test]
+    fn adrp_add_ldr_loads_a_jit_pointer() {
+        // Pattern used by libuv: adrp x19, page; add x19, x19, #off; ldr x19,[x19].
+        let a = decode_one(0xf000_0273, 0x18ca_e00);
+        let expect = (0x18ca_e00u64 & !0xfff) + (79u64 << 12);
+        assert!(matches!(a, IrOp::Adr { rd: 19, target } if target == expect), "{a:?}");
+        let b = decode_one(0x9100_0273, 0x18ca_e04);
+        assert!(matches!(b, IrOp::AddImm { rd: 19, rn: 19, .. }), "{b:?}");
+    }
+}
