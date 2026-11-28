@@ -3065,6 +3065,12 @@ mod pthread_create_call_tests {
 mod entry_tests {
     use super::*;
     #[test]
+    fn env_name_copy_loop_ccmp_decodes() {
+        let op = decode_one(0xfa43_1960, 0x1825_a20);
+        assert!(matches!(op, IrOp::CcmpImm { rn: 11, imm: 3, nzcv: 0, cond: ir::Cond::Ne, .. }), "{op:?}");
+    }
+
+    #[test]
     fn strcasecmp_loop_counter_decrements() {
         let op = decode_one(0xd100_05ef, 0x1826_748);
         assert!(matches!(op, IrOp::SubImm { rd: 15, rn: 15, imm: 1, wide: true, .. }), "{op:?}");
