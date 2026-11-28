@@ -1018,6 +1018,15 @@ mod tests {
     }
 
     #[test]
+    fn proc_self_maps_is_virtualized() {
+        set_guest_process_info("/app/opencode", &[]);
+        let maps = virtual_content("/proc/self/maps").unwrap();
+        let text = String::from_utf8(maps).unwrap();
+        assert!(text.contains("/app/opencode"), "must show guest exe, not host path");
+        assert!(!text.contains("phoenix-emu"), "host path must not leak");
+    }
+
+    #[test]
     fn prctl_is_forwarded_to_the_host() {
         assert_eq!(map_syscall(g::PRCTL), Some(SyscallAction::Forward {
             host_nr: crate::raw::SYS_PRCTL, name: "prctl"
