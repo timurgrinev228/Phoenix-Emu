@@ -76,6 +76,10 @@ pub fn to_translator_state(src: &CpuState) -> GuestState {
     dst.fpsr = src.fpsr;
     dst.exclusive_address = src.excl_addr;
     dst.exclusive_value = src.excl_val;
+    // The vendored engine's one-sided range check reads this field from the
+    // frame. A default of zero fails every guest access; ORDINARY blocks use
+    // direct RAM, so let everything pass.
+    dst.lower_limit = phoenix_emu_translator::Limit(u64::MAX);
     dst
 }
 
@@ -247,6 +251,14 @@ impl NativeBlock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translator_state_has_a_permissive_lower_limit() {
+        let src = CpuState::new(0x1000, 0x8000, 0);
+        let guest = to_translator_state(&src);
+        assert_eq!(guest.lower_limit.0, u64::MAX,
+                   "default zero would fail every vendored range check");
+    }
 
     #[test]
     fn state_bridge_roundtrips_x19() {
