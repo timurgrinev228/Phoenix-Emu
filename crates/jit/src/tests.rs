@@ -1789,3 +1789,27 @@ fn casal_writes_new_value_and_returns_old() {
     assert_eq!(state.x[0], expected, "CAS returns the old value in Rs");
     assert_eq!(mem, new, "CAS writes the new value to memory");
 }
+
+#[test]
+fn cmp_b_ge_uses_signed_comparison() {
+    let branch = || vec![
+        IrOp::Cmp { rn: 23, rm: 22, wide: true, shift_kind: 0, amount: 0, negate: false },
+        IrOp::BCond { cond: ir::Cond::Ge, target: 0x2000 },
+        IrOp::Movz { rd: 1, imm: 7, shift: 0, wide: true },
+    ];
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    st.x[23] = 10; st.x[22] = 5;
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(branch())).unwrap();
+    assert_eq!(jit.enter(&mut st), crate::ExitReason::BlockEnd(0x2000));
+    assert_eq!(st.x[1], 0);
+
+    let mut st2 = CpuState::new(0x1000, 0x8000, 0);
+    st2.x[23] = 0; st2.x[22] = 0x440000;
+    unsafe { sys::set_gs_base(&st2).unwrap() };
+    let mut jit2 = Jit::new();
+    jit2.compile(&block(branch())).unwrap();
+    jit2.enter(&mut st2);
+    assert_eq!(st2.x[1], 7, "0 >= huge must be false");
+}
