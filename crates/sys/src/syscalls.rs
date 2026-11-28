@@ -111,7 +111,19 @@ fn virtual_content(path: &str) -> Option<Vec<u8>> {
             out
         }
         "/proc/self/auxv" => String::new(),
-        "/proc/cpuinfo" => "Processor\t: ARMv8-A\nHardware\t: ARMv8\nFlags\t: fp asimd crc32 atomics\n".to_string(),
+        "/proc/cpuinfo" => {
+            let flags = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb";
+            let mut out = String::new();
+            for cpu in 0..16 {
+                out.push_str(&format!(
+                    "processor\t: {cpu}\nBogoMIPS\t: 50.00\nFeatures\t: {flags}\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd07\nCPU revision\t: 0\nHardware\t: ARMv8\n\n"
+                ));
+            }
+            out
+        }
+        "/sys/devices/system/cpu/possible" => "0-15\n".to_string(),
+        "/sys/devices/system/cpu/online" => "0-15\n".to_string(),
+        "/sys/devices/system/cpu/present" => "0-15\n".to_string(),
         "/proc/version" => "Linux version 6.6.0-aarch64\n".to_string(),
         _ => return None,
     };
@@ -1128,7 +1140,7 @@ mod tests {
     }
 
     #[test]
-    fn uname_is_translated_and_procfs_is_virtualized() {
+    fn uname_is_translated_and_procfs_is_virtualized_cpu() {
         assert_eq!(
             map_syscall(g::UNAME),
             Some(SyscallAction::Translate { name: "uname" })
@@ -1140,7 +1152,9 @@ mod tests {
         );
         assert_eq!(virtual_content("/proc/self/exe").unwrap(), b"/app/ai.opencode");
         let cpu = String::from_utf8(virtual_content("/proc/cpuinfo").unwrap()).unwrap();
-        assert!(cpu.contains("ARMv8-A") && cpu.contains("atomics"));
+        assert!(cpu.contains("ARMv8") && cpu.contains("atomics"));
+        assert_eq!(cpu.matches("processor\t:").count(), 16, "guest must see 16 CPUs like qemu");
+        assert_eq!(virtual_content("/sys/devices/system/cpu/online").unwrap(), b"0-15\n");
         let ver = String::from_utf8(virtual_content("/proc/version").unwrap()).unwrap();
         assert!(ver.contains("aarch64"));
         assert!(virtual_content("/etc/passwd").is_none());
