@@ -57,6 +57,20 @@ pub const SYS_PIPE2: u64 = 293;
 /// x86-64 `socket` / `statfs` / `statx` (41 / 137 / 332). AArch64 generic
 /// numbers are 198 / 43 / 291; 138 is `fstatfs`, not `statfs`.
 pub const SYS_SOCKET: u64 = 41;
+pub const SYS_CONNECT: u64 = 42;
+pub const SYS_ACCEPT: u64 = 43;
+pub const SYS_SENDTO: u64 = 44;
+pub const SYS_RECVFROM: u64 = 45;
+pub const SYS_SENDMSG: u64 = 46;
+pub const SYS_RECVMSG: u64 = 47;
+pub const SYS_SHUTDOWN: u64 = 48;
+pub const SYS_BIND: u64 = 49;
+pub const SYS_LISTEN: u64 = 50;
+pub const SYS_GETSOCKNAME: u64 = 51;
+pub const SYS_GETPEERNAME: u64 = 52;
+pub const SYS_SOCKETPAIR: u64 = 53;
+pub const SYS_SETSOCKOPT: u64 = 54;
+pub const SYS_GETSOCKOPT: u64 = 55;
 pub const SYS_STATFS: u64 = 137;
 pub const SYS_STATX: u64 = 332;
 pub const SYS_CLONE: u64 = 56;
@@ -79,6 +93,10 @@ pub const SYS_GETRANDOM: u64 = 318;
 pub const SYS_EXECVEAT: u64 = 322;
 pub const SYS_EPOLL_CREATE1: u64 = 291;
 pub const SYS_CLONE3: u64 = 435;
+pub const SYS_DUP3: u64 = 292;
+pub const SYS_PPOLL: u64 = 271;
+pub const SYS_WAITID: u64 = 247;
+pub const SYS_WAIT4: u64 = 61;
 
 /// `ARCH_SET_GS` — non-standard Linux extension used by the AOT/JIT backend
 /// to address the spilled guest `CpuState` through `gs:[offset]`.

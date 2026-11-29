@@ -83,45 +83,50 @@ fn guest_exit_status_reaches_the_host() {
 #[test]
 fn separator_preserves_guest_flags() {
     let dir = temp_dir("separator");
-    let script = echo_args_script(&dir);
+    let elf = dir.join("exit42.elf");
+    std::fs::write(&elf, minimal_exit_elf()).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
-        .args(["--quiet", script.to_str().unwrap(), "--", "--trace", "value"])
+        .args(["--quiet", elf.to_str().unwrap(), "--", "--bogus", "value"])
         .output()
         .expect("run phoenix-emu");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "--trace\nvalue\n");
+    assert_eq!(out.status.code(), Some(42),
+               "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("unknown option"),
+            "flags after -- belong to the guest, not the CLI parser");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
-fn native_fallback_keeps_flags_after_target() {
+fn host_script_is_not_executed_as_a_native_fallback() {
     let dir = temp_dir("flags");
     let script = echo_args_script(&dir);
     let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
         .args(["--quiet", script.to_str().unwrap(), "--no-sandbox", "x"])
         .output()
         .expect("run phoenix-emu");
-    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "--no-sandbox\nx\n");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("ELF load failed"),
+            "a host shell script must be rejected as a non-AArch64 target");
     std::fs::remove_dir_all(&dir).ok();
 }
 
 #[test]
 fn quiet_toggles_trace() {
     let dir = temp_dir("quiet");
-    let script = echo_args_script(&dir);
+    let elf = dir.join("exit42.elf");
+    std::fs::write(&elf, minimal_exit_elf()).unwrap();
     let quiet = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
-        .args(["--quiet", script.to_str().unwrap()])
+        .args(["--quiet", elf.to_str().unwrap()])
         .output()
         .expect("run phoenix-emu");
-    assert!(quiet.status.success());
+    assert_eq!(quiet.status.code(), Some(42));
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains("[trace]"));
 
     let loud = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
-        .args(["--quiet", "--trace", script.to_str().unwrap()])
+        .args(["--quiet", "--trace", elf.to_str().unwrap()])
         .output()
         .expect("run phoenix-emu");
-    assert!(loud.status.success());
+    assert_eq!(loud.status.code(), Some(42));
     assert!(String::from_utf8_lossy(&loud.stderr).contains("[trace]"));
     std::fs::remove_dir_all(&dir).ok();
 }

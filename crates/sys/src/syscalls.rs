@@ -42,6 +42,28 @@ pub const GUEST_GETUID_AARCH64: u64 = 174;
 pub const GUEST_SOCKET_AARCH64: u64 = 198;
 pub const GUEST_STATX_AARCH64: u64 = 291;
 
+/// AArch64 generic socket family (`asm-generic/unistd.h` 199-212). Fastfetch
+/// uses these to query the graphical session and network interfaces; the
+/// x86-64 host numbers are 53, 49..55 and 42, so they cannot be forwarded 1:1.
+pub const GUEST_SOCKETPAIR_AARCH64: u64 = 199;
+pub const GUEST_BIND_AARCH64: u64 = 200;
+pub const GUEST_LISTEN_AARCH64: u64 = 201;
+pub const GUEST_ACCEPT_AARCH64: u64 = 202;
+pub const GUEST_CONNECT_AARCH64: u64 = 203;
+pub const GUEST_GETSOCKNAME_AARCH64: u64 = 204;
+pub const GUEST_GETPEERNAME_AARCH64: u64 = 205;
+pub const GUEST_SENDTO_AARCH64: u64 = 206;
+pub const GUEST_RECVFROM_AARCH64: u64 = 207;
+pub const GUEST_SETSOCKOPT_AARCH64: u64 = 208;
+pub const GUEST_GETSOCKOPT_AARCH64: u64 = 209;
+pub const GUEST_SHUTDOWN_AARCH64: u64 = 210;
+pub const GUEST_SENDMSG_AARCH64: u64 = 211;
+pub const GUEST_RECVMSG_AARCH64: u64 = 212;
+pub const GUEST_DUP3_AARCH64: u64 = 24;
+pub const GUEST_PPOLL_AARCH64: u64 = 73;
+pub const GUEST_WAITID_AARCH64: u64 = 95;
+pub const GUEST_WAIT4_AARCH64: u64 = 260;
+
 // Legacy x86-64 numbers. These are NOT valid for an AArch64 guest: in
 // asm-generic/unistd.h 232 is mincore, 233 is madvise and 291 is statx.
 // Kept only for source compatibility; map_syscall deliberately ignores the
@@ -210,7 +232,25 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_GETPPID_AARCH64 => Forward { host_nr: raw::SYS_GETPPID, name: "getppid" },
         GUEST_PIPE2_AARCH64 => Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" },
         GUEST_SOCKET_AARCH64 => Forward { host_nr: raw::SYS_SOCKET, name: "socket" },
+        GUEST_SOCKETPAIR_AARCH64 => Forward { host_nr: raw::SYS_SOCKETPAIR, name: "socketpair" },
+        GUEST_BIND_AARCH64 => Forward { host_nr: raw::SYS_BIND, name: "bind" },
+        GUEST_LISTEN_AARCH64 => Forward { host_nr: raw::SYS_LISTEN, name: "listen" },
+        GUEST_ACCEPT_AARCH64 => Forward { host_nr: raw::SYS_ACCEPT, name: "accept" },
+        GUEST_CONNECT_AARCH64 => Forward { host_nr: raw::SYS_CONNECT, name: "connect" },
+        GUEST_GETSOCKNAME_AARCH64 => Forward { host_nr: raw::SYS_GETSOCKNAME, name: "getsockname" },
+        GUEST_GETPEERNAME_AARCH64 => Forward { host_nr: raw::SYS_GETPEERNAME, name: "getpeername" },
+        GUEST_SENDTO_AARCH64 => Forward { host_nr: raw::SYS_SENDTO, name: "sendto" },
+        GUEST_RECVFROM_AARCH64 => Forward { host_nr: raw::SYS_RECVFROM, name: "recvfrom" },
+        GUEST_SETSOCKOPT_AARCH64 => Forward { host_nr: raw::SYS_SETSOCKOPT, name: "setsockopt" },
+        GUEST_GETSOCKOPT_AARCH64 => Forward { host_nr: raw::SYS_GETSOCKOPT, name: "getsockopt" },
+        GUEST_SHUTDOWN_AARCH64 => Forward { host_nr: raw::SYS_SHUTDOWN, name: "shutdown" },
+        GUEST_SENDMSG_AARCH64 => Forward { host_nr: raw::SYS_SENDMSG, name: "sendmsg" },
+        GUEST_RECVMSG_AARCH64 => Forward { host_nr: raw::SYS_RECVMSG, name: "recvmsg" },
         GUEST_STATX_AARCH64 => Forward { host_nr: raw::SYS_STATX, name: "statx" },
+        GUEST_DUP3_AARCH64 => Forward { host_nr: raw::SYS_DUP3, name: "dup3" },
+        GUEST_PPOLL_AARCH64 => Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" },
+        GUEST_WAITID_AARCH64 => Forward { host_nr: raw::SYS_WAITID, name: "waitid" },
+        GUEST_WAIT4_AARCH64 => Forward { host_nr: raw::SYS_WAIT4, name: "wait4" },
         GUEST_STATFS_AARCH64 => Translate { name: "statfs" },
         // glibc unconditionally registers these at startup. We have no host
         // robust-list/rseq integration; accept the registration so startup is
@@ -1005,6 +1045,13 @@ unsafe fn handle_brk(request: u64) -> i64 {
 unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // AArch64: (flags, stack, ptid, tls, ctid); x86-64: (ctid, tls) swapped.
     let x = crate::layout::clone_args_x86([a[0], a[1], a[2], a[3], a[4]]);
+    let tls = if x[4] != 0 {
+        x[4]
+    } else {
+        let parent = crate::state::current_context();
+        if parent.is_null() { 0 } else { unsafe { (*parent).tpidr_el0 } }
+    };
+    crate::state::set_clone_child_tls(tls);
     // The host puts the child on the *guest* stack it was given. The JIT
     // block we return into will pop its callee-saved frame from the host
     // stack, so the child must switch back before leaving this helper.
@@ -1035,19 +1082,41 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     if memory::read_guest(a[0], &mut args as *mut CloneArgs as *mut u8, size) != 0 {
         return -(EFAULT as i64);
     }
+    // CLONE_VFORK children rely on the parent being suspended until exec/exit;
+    // the host-thread emulation cannot provide that yet. Report ENOSYS so
+    // glibc falls back to its plain vfork path.
+    if args.flags & 0x0000_4000 != 0 {
+        return -(ENOSYS as i64);
+    }
     // A real host clone with CLONE_VM leaves the child sharing glibc's heap
     // and pthread TCB with the parent, which corrupts malloc. The embedder
     // can instead create a proper host thread with its own TCB and run the
     // guest child there.
     if let Some(spawn) = crate::state::clone_thread_fn() {
-        crate::state::set_clone_child_tls(args.tls);
         let parent = crate::state::current_context();
+        // CLONE_SETTLS absent (e.g. posix_spawn's CLONE_VM|CLONE_VFORK)
+        // means the child keeps the parent's TLS until execve. A zero here
+        // would make every TPIDR-relative access fault at a low address.
+        let tls = if args.tls != 0 {
+            args.tls
+        } else if parent.is_null() {
+            0
+        } else {
+            unsafe { (*parent).tpidr_el0 }
+        };
+        crate::state::set_clone_child_tls(tls);
         return unsafe { spawn(parent) };
     }
     // Keep the host stack pointer in a register across the syscall: the
     // child starts on the guest stack, so a Rust local would be unreadable
     // there. Restore RSP inside the same asm block before Rust code resumes.
-    crate::state::set_clone_child_tls(args.tls);
+    let tls = if args.tls != 0 {
+        args.tls
+    } else {
+        let parent = crate::state::current_context();
+        if parent.is_null() { 0 } else { unsafe { (*parent).tpidr_el0 } }
+    };
+    crate::state::set_clone_child_tls(tls);
     // The guest TLS pointer is a guest virtual address, not a valid host FS
     // base. Letting the host apply CLONE_SETTLS would break libc in the child;
     // keep the guest value in CpuState.tpidr_el0 instead.
@@ -1282,7 +1351,14 @@ mod tests {
             assert!(guest.is_some(), "virtual file missing: {path}");
             if let Ok(host) = std::fs::read(path) {
                 if !host.is_empty() {
-                    assert_eq!(guest.unwrap(), host, "host passthrough failed: {path}");
+                    // cpuinfo/uptime contain live values that change between
+                    // reads; the first line is enough to prove passthrough.
+                    fn first_line(b: &[u8]) -> &[u8] {
+                        let n = b.iter().position(|&c| c == b'\n').map_or(b.len(), |i| i + 1);
+                        &b[..n]
+                    }
+                    assert_eq!(first_line(&guest.unwrap()), first_line(&host),
+                               "host passthrough failed: {path}");
                 }
             }
         }
@@ -1302,7 +1378,8 @@ mod tests {
     fn uname_keeps_host_release_and_only_overrides_machine() {
         let mut uts = [0u8; 6 * UTSNAME_FIELD];
         let off = UTSNAME_MACHINE_OFF;
-        uts[..off].copy_from_slice(b"Linux\0server\07.3.3-1-cachyos\0#1 SMP PREEMPT\0");
+        let prefix = b"Linux\0server\07.3.3-1-cachyos\0#1 SMP PREEMPT\0";
+        uts[..prefix.len()].copy_from_slice(prefix);
         uts[off..off + 6].copy_from_slice(b"x86_64");
         patch_utsname_machine(&mut uts);
         let s = String::from_utf8_lossy(&uts);
@@ -1393,12 +1470,20 @@ mod tests {
             (GUEST_SOCKET_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_SOCKET, name: "socket" })),
             (GUEST_STATX_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_STATX, name: "statx" })),
             (GUEST_STATFS_AARCH64, Some(SyscallAction::Translate { name: "statfs" })),
+            (GUEST_DUP3_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_DUP3, name: "dup3" })),
+            (GUEST_PPOLL_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" })),
+            (GUEST_WAITID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_WAITID, name: "waitid" })),
+            (GUEST_WAIT4_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_WAIT4, name: "wait4" })),
         ];
         for (guest, expected) in pairs {
             assert_eq!(map_syscall(guest), expected, "nr={guest}");
         }
         assert_eq!(raw::SYS_PIPE2, 293, "x86-64 pipe2 is 293, not 59");
         assert_eq!(raw::SYS_STATFS, 137, "x86-64 statfs is 137, fstatfs is 138");
+        assert_eq!(raw::SYS_SOCKET, 41);
+        assert_eq!(raw::SYS_CONNECT, 42);
+        assert_eq!(raw::SYS_GETUID, 102);
+        assert_eq!(raw::SYS_GETPPID, 110);
     }
 
     #[test]
