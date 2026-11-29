@@ -4,6 +4,16 @@ use rustix::thread::{sched_setaffinity, CpuSet};
 use std::fs;
 use std::path::PathBuf;
 
+/// Resource-limit diagnostics are opt-in; a normal guest run must stay quiet
+/// on stderr even when cgroups are not delegated to the user.
+macro_rules! cgroup_log {
+    ($($arg:tt)*) => {
+        if std::env::var_os("PHOENIX_DEBUG_CGROUP").is_some() {
+            eprintln!($($arg)*);
+        }
+    };
+}
+
 /// `/sys/fs/cgroup/phoenix-emu-<pid>` for a given process.
 pub fn cgroup_path(pid: u32) -> PathBuf {
     PathBuf::from(format!("/sys/fs/cgroup/phoenix-emu-{pid}"))
@@ -121,7 +131,7 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
             }
         }
         if let Err(e) = sched_setaffinity(None, &set) {
-            eprintln!("phoenix-emu: warning: sched_setaffinity failed: {e}");
+            cgroup_log!("phoenix-emu: warning: sched_setaffinity failed: {e}");
         }
     }
 
@@ -132,7 +142,7 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
     let pid = std::process::id();
     let path = cgroup_path(pid);
     if let Err(e) = fs::create_dir_all(&path) {
-        eprintln!(
+        cgroup_log!(
             "phoenix-emu: warning: cannot create cgroup {} (no cgroup v2 delegation?): {e}",
             path.display()
         );
@@ -141,21 +151,21 @@ pub fn apply_resource_limits(cores: usize, ram_mib: usize) -> Option<CgroupGuard
 
     if ram_mib > 0 {
         if let Err(e) = fs::write(path.join("memory.max"), format_memory_limit(ram_mib)) {
-            eprintln!("phoenix-emu: warning: cannot set memory.max: {e}");
+            cgroup_log!("phoenix-emu: warning: cannot set memory.max: {e}");
         }
     }
     if !chosen.is_empty() {
         if let Err(e) = fs::write(path.join("cpuset.cpus"), format_cpu_list(&chosen)) {
-            eprintln!("phoenix-emu: warning: cannot set cpuset.cpus: {e}");
+            cgroup_log!("phoenix-emu: warning: cannot set cpuset.cpus: {e}");
         }
     }
     if let Err(e) = fs::write(path.join("cgroup.procs"), pid.to_string()) {
-        eprintln!("phoenix-emu: warning: cannot attach pid {pid} to cgroup: {e}");
+        cgroup_log!("phoenix-emu: warning: cannot attach pid {pid} to cgroup: {e}");
         let _ = fs::remove_dir(&path);
         return None;
     }
 
-    eprintln!(
+    cgroup_log!(
         "phoenix-emu: resource limits active: cores={}, ram={}MiB, cgroup={}",
         cores,
         ram_mib,

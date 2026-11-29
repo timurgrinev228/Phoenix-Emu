@@ -66,6 +66,11 @@ pub const GUEST_WAIT4_AARCH64: u64 = 260;
 /// AArch64 generic file-I/O numbers that differ from the x86-64 host.
 pub const GUEST_PREAD64_AARCH64: u64 = 67;
 pub const GUEST_PWRITE64_AARCH64: u64 = 68;
+/// AArch64 generic `getdents64`, used by libmount/glibc to enumerate
+/// /sys/class/drm and /proc mounts. x86-64 host number is 217.
+pub const GUEST_GETDENTS64_AARCH64: u64 = 61;
+/// AArch64 generic `dup`, used by glibc's open dir wrappers.
+pub const GUEST_DUP_AARCH64: u64 = 23;
 
 // Legacy x86-64 numbers. These are NOT valid for an AArch64 guest: in
 // asm-generic/unistd.h 232 is mincore, 233 is madvise and 291 is statx.
@@ -164,6 +169,7 @@ fn host_procfs(path: &str) -> Option<Vec<u8>> {
 }
 
 fn synthetic_procfs(path: &str) -> Option<Vec<u8>> {
+    let cpu_range = host_cpu_range();
     let text = match path {
         "/proc/version" => "Linux version 0.0.0-phoenix-emu\n".to_string(),
         "/proc/cpuinfo" => {
@@ -180,15 +186,179 @@ fn synthetic_procfs(path: &str) -> Option<Vec<u8>> {
         "/proc/self/stat" => "1 (phoenix-emu) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n".to_string(),
         "/proc/meminfo" => "MemTotal:       32768 kB\nMemAvailable:   32768 kB\n".to_string(),
         "/proc/uptime" => "0.00 0.00\n".to_string(),
-        "/sys/devices/system/cpu/possible" => "0-15\n".to_string(),
-        "/sys/devices/system/cpu/online" => "0-15\n".to_string(),
-        "/sys/devices/system/cpu/present" => "0-15\n".to_string(),
+        "/sys/devices/system/cpu/possible" => cpu_range.to_string(),
+        "/sys/devices/system/cpu/online" => cpu_range.to_string(),
+        "/sys/devices/system/cpu/present" => cpu_range.to_string(),
         _ => return None,
     };
     Some(text.into_bytes())
 }
 
+/// Guest-visible Apple Silicon identity is the default. Set
+/// PHOENIX_HOST_IDENTITY=1 to expose the real host CPU/DMI/utsname instead.
+/// Host feature detection (the vendored translator's TargetCpu::detect)
+/// never calls this: it only changes data handed to the guest.
+fn apple_mask() -> bool {
+    std::env::var_os("PHOENIX_HOST_IDENTITY").is_none()
+}
+
+/// Live host CPU range and maximum frequency. Only the model name is faked;
+/// counts and clocks follow the real machine.
+fn host_cpu_range() -> String {
+    std::fs::read_to_string("/sys/devices/system/cpu/online")
+        .unwrap_or_else(|_| "0-15\n".to_string())
+}
+
+fn host_max_freq_khz() -> String {
+    if let Ok(v) = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq") {
+        let s = v.trim();
+        if !s.is_empty() {
+            return format!("{s}\n");
+        }
+    }
+    "3750000\n".to_string()
+}
+
+/// AArch64 fastfetch reads /proc/cpuinfo looking for Hardware/Processor and
+/// cpu MHz. The host file is x86-shaped, so translate its CPU model, frequency
+/// and core count into the AArch64 layout qemu exposes under -L.
+fn virtual_cpuinfo() -> Vec<u8> {
+    let host = std::fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let mut model = String::new();
+    let mut mhz = String::new();
+    let mut cores = 0usize;
+    for line in host.lines() {
+        let Some((key, value)) = line.split_once(':') else { continue };
+        match key.trim() {
+            "model name" if model.is_empty() => {
+                let mut v = value.trim().to_string();
+                // x86 fastfetch strips the marketing suffix; do the same so
+                // the AArch64 guest prints the same short model name.
+                for suffix in [" Eight-Core Processor", " 8-Core Processor"] {
+                    if let Some(head) = v.strip_suffix(suffix) {
+                        v = head.to_string();
+                    }
+                }
+                model = v;
+            }
+            "cpu MHz" if mhz.is_empty() => mhz = value.trim().to_string(),
+            "processor" => cores += 1,
+            _ => {}
+        }
+    }
+    if cores == 0 {
+        cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(16);
+    }
+    let (name, freq, count) = if apple_mask() {
+        // Only the model is spoofed; thread count and clock stay live.
+        ("Apple M1 Pro".to_string(), mhz.clone(), cores)
+    } else {
+        (
+            if model.is_empty() { "Unknown CPU".to_string() } else { model },
+            mhz.clone(),
+            cores,
+        )
+    };
+    let freq = if freq.is_empty() { "3750".to_string() } else { freq };
+    let flags = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb";
+    let mut out = String::new();
+    for cpu in 0..count {
+        let topology = String::new();
+        out.push_str(&format!(
+            "processor\t: {cpu}\nBogoMIPS\t: 50.00\nFeatures\t: {flags}\nCPU implementer\t: 0x41\nCPU architecture: 8\nCPU variant\t: 0x0\nCPU part\t: 0xd07\nCPU revision\t: 0\nHardware\t: {name}\nmodel name\t: {name}\ncpu MHz\t\t: {freq}\n{topology}\n"
+        ));
+    }
+    out.into_bytes()
+}
+
+/// A real host disk is identified by its source device, never by where it
+/// happens to be mounted. Root is kept even when overlay/btrfs backs it;
+/// Bedrock strata duplicates and pseudo filesystems are dropped.
+fn is_host_disk_mount(source: &str, target: &str) -> bool {
+    if target.contains("/bedrock/strata/") {
+        return false;
+    }
+    target == "/" || source.starts_with("/dev/")
+}
+
+fn filter_mounts_text(text: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(source), Some(target)) = (fields.next(), fields.next()) else { continue };
+        if is_host_disk_mount(source, target) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+fn virtual_mounts() -> Vec<u8> {
+    let Ok(text) = std::fs::read_to_string("/proc/mounts") else { return Vec::new() };
+    filter_mounts_text(&text)
+}
+
+/// Same source-based filter for libmount's preferred /proc/self/mountinfo.
+fn filter_mountinfo_text(text: &str) -> Vec<u8> {
+    let mut out = String::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        // id parent major:minor root mount_point ...
+        for _ in 0..4 { fields.next(); }
+        let Some(target) = fields.next() else { continue };
+        let Some((_, tail)) = line.split_once(" - ") else { continue };
+        let source = tail.split_whitespace().nth(1).unwrap_or("");
+        if is_host_disk_mount(source, target) {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.into_bytes()
+}
+
+fn virtual_mountinfo() -> Vec<u8> {
+    let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") else { return Vec::new() };
+    filter_mountinfo_text(&text)
+}
+
 fn virtual_content(path: &str) -> Option<Vec<u8>> {
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() && apple_mask() && path.contains("cpu") {
+        eprintln!("[hwtrace] virtual_content {path}");
+    }
+    if path == "/proc/cpuinfo" && state::guest_arch() == GuestArch::AArch64 {
+        return Some(virtual_cpuinfo());
+    }
+    if path == "/proc/mounts" && state::guest_arch() == GuestArch::AArch64 {
+        return Some(virtual_mounts());
+    }
+    if path == "/proc/self/mountinfo" && state::guest_arch() == GuestArch::AArch64 {
+        return Some(virtual_mountinfo());
+    }
+    if apple_mask() && path.contains("/cpufreq/")
+        && (path.ends_with("cpuinfo_max_freq") || path.ends_with("scaling_max_freq")) {
+        return Some(host_max_freq_khz().into_bytes());
+    }
+    if apple_mask() && path == "cpuinfo_max_freq" {
+        // fastfetch reads this relative to the cpufreq directory.
+        return Some(host_max_freq_khz().into_bytes());
+    }
+    if apple_mask() {
+        let leaf = path.rsplit('/').next().unwrap_or("");
+        let masked = match leaf {
+            // fastfetch renders "name (version)"; put the full model in
+            // product_name and leave version empty so the line reads
+            // "Host: MacBook Pro 18,4" without extra parentheses.
+            "product_name" if path.ends_with("/dmi/id/product_name") => Some("MacBook Pro 18,4\n"),
+            "product_version" if path.ends_with("/dmi/id/product_version") => Some("\n"),
+            "sys_vendor" if path.ends_with("/dmi/id/sys_vendor") => Some("Apple Inc.\n"),
+            "board_name" if path.ends_with("/dmi/id/board_name") => Some("MacBook Pro 18,4\n"),
+            _ => None,
+        };
+        if let Some(text) = masked {
+            return Some(text.as_bytes().to_vec());
+        }
+    }
     if path == "/etc/ld.so.cache" {
         // The host cache describes x86-64 libraries. Serve a generated cache
         // of the AArch64 sysroot instead so ld.so resolves the same libc/libm
@@ -256,6 +426,8 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_WAIT4_AARCH64 => Forward { host_nr: raw::SYS_WAIT4, name: "wait4" },
         GUEST_PREAD64_AARCH64 => Forward { host_nr: raw::SYS_PREAD64, name: "pread64" },
         GUEST_PWRITE64_AARCH64 => Forward { host_nr: raw::SYS_PWRITE64, name: "pwrite64" },
+        GUEST_GETDENTS64_AARCH64 => Translate { name: "getdents64" },
+        GUEST_DUP_AARCH64 => Forward { host_nr: raw::SYS_DUP, name: "dup" },
         GUEST_STATFS_AARCH64 => Translate { name: "statfs" },
         // glibc unconditionally registers these at startup. We have no host
         // robust-list/rseq integration; accept the registration so startup is
@@ -322,17 +494,51 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
     })
 }
 
+/// `sched_getaffinity` result for the spoofed 8-CPU Apple M1 Pro.
+unsafe fn spoof_sched_getaffinity(cpusetsize: u64, mask: u64) -> i64 {
+    if cpusetsize == 0 || mask == 0 {
+        return -(EINVAL as i64);
+    }
+    let len = (cpusetsize as usize).min(128);
+    let mut bits = vec![0u8; len];
+    for cpu in 0..8 {
+        bits[cpu / 8] |= 1 << (cpu % 8);
+    }
+    if memory::write_guest(mask, bits.as_ptr(), len) != 0 {
+        return -(EFAULT as i64);
+    }
+    len as i64
+}
+
 /// Central dispatcher. Called by the JIT for every guest `svc #0`.
 ///
 /// # Safety
 /// `ctx` must point to a live, correctly aligned `CpuState`.
 pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
     state::note_syscall(nr);
+    let a = unsafe { let c = &*ctx; [c.x[0], c.x[1], c.x[2], c.x[3], c.x[4], c.x[5]] };
+    // Apple M1 Pro has 8 CPUs from the guest's point of view, regardless of
+    // how many cores the x86-64 host exposes through sched_getaffinity.
+    if nr == g::SCHED_GETAFFINITY && apple_mask() {
+        return spoof_sched_getaffinity(a[1], a[2]);
+    }
+    // libmount rewinds /proc/mounts with lseek. A virtual file fd is not a
+    // host fd, so forwarding that lseek fails and disk enumeration stops at
+    // the root entry.
+    if nr == g::LSEEK && a[0] >= VIRTUAL_FD_BASE && a[0] < VIRTUAL_FD_BASE + 0x1000 {
+        return virtual_lseek(a[0], a[1] as i64, a[2]);
+    }
     let c = &mut *ctx;
-    let a = [
-        c.x[0], c.x[1], c.x[2], c.x[3], c.x[4], c.x[5],
-    ];
     let ret = dispatch_inner(c, nr, &a);
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some()
+        && (nr == GUEST_GETDENTS64_AARCH64 || nr == GUEST_DUP_AARCH64 || nr == GUEST_STATX_AARCH64) {
+        eprintln!("[hwtrace] syscall {nr} args={a:?} ret={ret}");
+        if nr == GUEST_STATX_AARCH64 {
+            if let Ok(p) = memory::read_cstring(a[1], 4096) {
+                eprintln!("[hwtrace] statx path={}", String::from_utf8_lossy(&p));
+            }
+        }
+    }
     state::note_syscall_result(ret);
     // AArch64 Linux: errors are negative errno values in X0. NZCV is
     // untouched; the carry flag is not part of the error convention.
@@ -359,6 +565,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
         SyscallAction::Translate { name } => match name {
             "read" => handle_rw(a[0], a[1], a[2], true),
             "write" => handle_rw(a[0], a[1], a[2], false),
+            "getdents64" => handle_getdents64(a[0], a[1], a[2]),
             "openat" => handle_openat(a),
             "close" => unsafe_close(a[0] as i32),
             "set_robust_list" => 0,
@@ -471,6 +678,7 @@ const UTSNAME_MACHINE_OFF: usize = 4 * UTSNAME_FIELD;
 fn patch_utsname_machine(buf: &mut [u8; 6 * UTSNAME_FIELD]) {
     let off = UTSNAME_MACHINE_OFF;
     buf[off..].fill(0);
+    // Guest ABI is AArch64; nodename/release/version stay exactly the host's.
     buf[off..off + b"aarch64".len()].copy_from_slice(b"aarch64");
 }
 
@@ -513,6 +721,24 @@ fn passthrough_host_device(path: &[u8]) -> bool {
     path.starts_with(b"/dev/dri/") || path.starts_with(b"/dev/nvidia")
 }
 
+/// AArch64 and x86-64 swap the O_DIRECTORY/O_DIRECT bit values and place
+/// O_NOFOLLOW differently. glibc's `opendir` depends on O_DIRECTORY: without
+/// this translation fastfetch cannot enumerate /sys/class/drm and loses every
+/// GPU and non-root disk.
+fn guest_open_flags(flags: u64) -> rustix::fs::OFlags {
+    const A_DIRECTORY: u64 = 0x4000;
+    const A_NOFOLLOW: u64 = 0x8000;
+    const A_DIRECT: u64 = 0x10000;
+    const X_DIRECTORY: u64 = 0x10000;
+    const X_NOFOLLOW: u64 = 0x20000;
+    const X_DIRECT: u64 = 0x4000;
+    let mut host = flags & !(A_DIRECTORY | A_NOFOLLOW | A_DIRECT);
+    if flags & A_DIRECTORY != 0 { host |= X_DIRECTORY; }
+    if flags & A_NOFOLLOW != 0 { host |= X_NOFOLLOW; }
+    if flags & A_DIRECT != 0 { host |= X_DIRECT; }
+    rustix::fs::OFlags::from_bits_retain(host as u32)
+}
+
 unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     let path = match memory::read_cstring(a[1], 8192) {
         Ok(p) => p,
@@ -526,6 +752,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     // loader asks for a bare SONAME, resolving it through that cache yields
     // host stubs ("file too short"). Prefer the guest's AArch64 sysroot.
     let name = cstr.to_string_lossy();
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some()
+        && name.starts_with('/') && !name.contains(".so") && !name.contains("/tmp/.mount") {
+        eprintln!("[hwtrace] openat {name}");
+    }
     // Only shared-object SONAMEs need redirection into the aarch64 sysroot;
     // bare config/data files must stay relative to the guest's CWD.
     if is_fdcwd(a[0]) && !name.contains('/') && name.contains(".so")
@@ -540,7 +770,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
             let full = format!("{dir}/{name}");
             if let Ok(owned) = rustix::fs::open(
                 full.as_str(),
-                rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+                guest_open_flags(a[2]),
                 rustix::fs::Mode::from_bits_retain(a[3] as u32),
             ) {
                 return owned.into_raw_fd() as i64;
@@ -558,7 +788,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         let exe = GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner());
         if let Ok(owned) = rustix::fs::open(
             exe.as_slice(),
-            rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+            guest_open_flags(a[2]),
             rustix::fs::Mode::from_bits_retain(a[3] as u32),
         ) {
             return owned.into_raw_fd() as i64;
@@ -577,7 +807,24 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     }
     // Device nodes are never virtual files: opening /dev/dri/card0 or
     // /dev/nvidia0 must produce a real host fd for the DRM ioctl bridge.
-    if is_fdcwd(a[0]) && !passthrough_host_device(cstr.to_bytes()) {
+    if apple_mask() {
+        let path = cstr.to_bytes();
+        let dir_data = if matches!(path, b"/sys/devices/system/cpu" | b"/sys/devices/system/cpu/") {
+            Some(apple_cpu_dirents())
+        } else {
+            None
+        };
+        if let Some(data) = dir_data {
+            let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+            let mut fd = VIRTUAL_FD_BASE;
+            while files.contains_key(&fd) { fd += 1; }
+            files.insert(fd, VirtualFile { data, pos: 0 });
+            return fd as i64;
+        }
+    }
+    let virtual_path = is_fdcwd(a[0])
+        || (apple_mask() && cstr.to_bytes() == b"cpuinfo_max_freq");
+    if virtual_path && !passthrough_host_device(cstr.to_bytes()) {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
             let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
             // Never reuse a descriptor just because one was closed: stale fd
@@ -597,7 +844,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         return match rustix::fs::openat(
             fd,
             cstr,
-            rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+            guest_open_flags(a[2]),
             rustix::fs::Mode::from_bits_retain(a[3] as u32),
         ) {
             Ok(owned) => owned.into_raw_fd() as i64,
@@ -607,12 +854,132 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     match rustix::fs::openat(
         dirfd,
         cstr,
-        rustix::fs::OFlags::from_bits_retain(a[2] as u32),
+        guest_open_flags(a[2]),
         rustix::fs::Mode::from_bits_retain(a[3] as u32),
     ) {
         Ok(owned) => owned.into_raw_fd() as i64,
         Err(e) => -(e.raw_os_error() as i64),
     }
+}
+
+fn dirent64(name: &[u8], ino: u64, kind: u8, offset: u64) -> Vec<u8> {
+    let reclen = ((19 + name.len() + 1 + 7) / 8) * 8;
+    let mut out = vec![0u8; reclen];
+    out[0..8].copy_from_slice(&ino.to_le_bytes());
+    out[8..16].copy_from_slice(&offset.to_le_bytes());
+    out[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+    out[18] = kind;
+    out[19..19 + name.len()].copy_from_slice(name);
+    out
+}
+
+/// /sys/devices/system/cpu as seen by the spoofed 8-core Apple M1 Pro.
+fn apple_cpu_dirents() -> Vec<u8> {
+    let names: &[(&[u8], u8)] = &[
+        (b".", 4), (b"..", 4),
+        (b"cpu0", 4), (b"cpu1", 4), (b"cpu2", 4), (b"cpu3", 4),
+        (b"cpu4", 4), (b"cpu5", 4), (b"cpu6", 4), (b"cpu7", 4),
+        (b"cpufreq", 4), (b"cpuidle", 4), (b"kernel_max", 8),
+        (b"modalias", 8), (b"offline", 8), (b"online", 8),
+        (b"possible", 8), (b"present", 8), (b"uevent", 8),
+    ];
+    let mut out = Vec::new();
+    for (i, (name, kind)) in names.iter().enumerate() {
+        out.extend_from_slice(&dirent64(name, (i + 2) as u64, *kind, (i + 1) as u64));
+    }
+    out
+}
+
+fn apple_cpufreq_dirents() -> Vec<u8> {
+    let names: &[(&[u8], u8)] = &[
+        (b".", 4), (b"..", 4), (b"boost", 8), (b"schedutil", 4),
+        (b"policy0", 4), (b"policy1", 4), (b"policy2", 4), (b"policy3", 4),
+        (b"policy4", 4), (b"policy5", 4), (b"policy6", 4), (b"policy7", 4),
+    ];
+    let mut out = Vec::new();
+    for (i, (name, kind)) in names.iter().enumerate() {
+        out.extend_from_slice(&dirent64(name, (i + 2) as u64, *kind, (i + 1) as u64));
+    }
+    out
+}
+
+unsafe fn handle_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
+    if buf == 0 && len != 0 {
+        return -(EFAULT as i64);
+    }
+    {
+        let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(v) = files.get_mut(&fd) {
+            let n = (len as usize).min(v.data.len().saturating_sub(v.pos));
+            if n != 0 {
+                core::ptr::copy_nonoverlapping(v.data[v.pos..].as_ptr(), buf as *mut u8, n);
+                v.pos += n;
+            }
+            return n as i64;
+        }
+    }
+    // libdrm enumeration in the AArch64 build follows raw readdir order,
+    // which on this host puts card1 (NVIDIA) before card0 (AMD). The x86-64
+    // build sorts DRM nodes by name; do the same generically so both report
+    // the same GPU order without hardcoding a vendor or card name.
+    {
+        let is_drm_dir = std::fs::read_link(format!("/proc/self/fd/{fd}"))
+            .map(|p| p == std::path::Path::new("/sys/class/drm"))
+            .unwrap_or(false);
+        if is_drm_dir {
+            let mut tmp = vec![0u8; len as usize];
+            let n = raw::syscall3(raw::SYS_GETDENTS64, fd, tmp.as_mut_ptr() as u64, len);
+            if n <= 0 {
+                return n;
+            }
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+            let mut off = 0usize;
+            while off + 19 <= n as usize {
+                let reclen = u16::from_le_bytes([tmp[off + 16], tmp[off + 17]]) as usize;
+                if reclen == 0 || off + reclen > n as usize {
+                    break;
+                }
+                let name_end = off + 19 + tmp[off + 19..off + reclen]
+                    .iter().position(|&b| b == 0).unwrap_or(reclen - 19);
+                entries.push((tmp[off + 19..name_end].to_vec(), tmp[off..off + reclen].to_vec()));
+                off += reclen;
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut out = Vec::with_capacity(n as usize);
+            for (i, (_, mut entry)) in entries.into_iter().enumerate() {
+                entry[8..16].copy_from_slice(&(i as u64 + 1).to_le_bytes());
+                out.extend_from_slice(&entry);
+            }
+            if !out.is_empty() {
+                core::ptr::copy_nonoverlapping(out.as_ptr(), buf as *mut u8, out.len());
+            }
+            return out.len() as i64;
+        }
+    }
+    raw::syscall3(raw::SYS_GETDENTS64, fd, buf, len)
+}
+
+/// lseek for the in-memory virtual files created by openat. libmount rewinds
+/// /proc/mounts while enumerating disks; forwarding this to the host fd would
+/// return EBADF and silently truncate the mount list to the root entry.
+unsafe fn virtual_lseek(fd: u64, offset: i64, whence: u64) -> i64 {
+    const SEEK_SET: u64 = 0;
+    const SEEK_CUR: u64 = 1;
+    const SEEK_END: u64 = 2;
+    let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(v) = files.get_mut(&fd) else { return -(9i64) };
+    let len = v.data.len() as i64;
+    let pos = match whence {
+        SEEK_SET => offset,
+        SEEK_CUR => v.pos as i64 + offset,
+        SEEK_END => len + offset,
+        _ => return -(22i64),
+    };
+    if pos < 0 {
+        return -(22i64);
+    }
+    v.pos = pos as usize;
+    pos
 }
 
 unsafe fn unsafe_close(fd: i32) -> i64 {
@@ -695,6 +1062,11 @@ unsafe fn handle_fstat(fd: i32, out: u64) -> i64 {
 unsafe fn handle_statfs(a: &[u64; 6]) -> i64 {
     if a[1] == 0 {
         return -(EFAULT as i64);
+    }
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+        if let Ok(p) = memory::read_cstring(a[0], 4096) {
+            eprintln!("[hwtrace] statfs {}", String::from_utf8_lossy(&p));
+        }
     }
     let mut h = HostStatfs::default();
     let ret = raw::syscall2(raw::SYS_STATFS, a[0], &mut h as *mut HostStatfs as u64);
@@ -1245,6 +1617,35 @@ mod tests {
     }
 
     #[test]
+    fn disk_mounts_are_selected_by_source_not_mountpoint() {
+        let mounts = [
+            "/dev/sdb2 / btrfs rw 0 0",
+            "/dev/sdz9 /some/unusual/place ntfs3 rw 0 0",
+            "tmpfs /tmp tmpfs rw 0 0",
+            "/dev/sdz9 /bedrock/strata/bedrock/some/unusual/place ntfs3 rw 0 0",
+        ].join("\n");
+        let mounts_out = filter_mounts_text(&mounts);
+        let out = String::from_utf8_lossy(&mounts_out);
+        assert!(out.contains("/some/unusual/place"));
+        assert!(out.contains(" / "));
+        assert!(!out.contains("tmpfs"));
+        assert!(!out.contains("/bedrock/strata/"));
+
+        let info = [
+            "40 1 8:1 / / rw,relatime - btrfs /dev/sdb2 rw",
+            "41 1 8:9 / /some/unusual/place rw,relatime - ntfs3 /dev/sdz9 rw",
+            "42 1 0:5 / /tmp rw - tmpfs tmpfs rw",
+            "43 1 8:9 / /bedrock/strata/bedrock/some/unusual/place rw - ntfs3 /dev/sdz9 rw",
+        ].join("\n");
+        let info_out = filter_mountinfo_text(&info);
+        let out = String::from_utf8_lossy(&info_out);
+        assert!(out.contains("/some/unusual/place"));
+        assert!(out.contains(" - btrfs /dev/sdb2 "));
+        assert!(!out.contains("tmpfs"));
+        assert!(!out.contains("/bedrock/strata/"));
+    }
+
+    #[test]
     fn host_clone_never_receives_guest_tls_or_vfork() {
         let flags = CLONE_SETTLS | CLONE_VFORK | 0x0010_0000 /* CLONE_THREAD */;
         assert_eq!(host_clone_flags(flags), 0x0010_0000);
@@ -1413,7 +1814,8 @@ mod tests {
         assert_eq!(virtual_content("/proc/self/maps").unwrap(),
                    b"00400000-00439000 r-xp 00000000 00:00 0 /app/ai.opencode\n");
         assert_eq!(virtual_content("/proc/self/auxv").unwrap(), b"");
-        assert_eq!(virtual_content("/sys/devices/system/cpu/online").unwrap(), b"0-15\n");
+        let expected = host_cpu_range().into_bytes();
+        assert_eq!(virtual_content("/sys/devices/system/cpu/online").unwrap(), expected);
         assert!(virtual_content("/etc/passwd").is_none());
     }
 
@@ -1478,17 +1880,34 @@ mod tests {
 
     #[test]
     fn uname_keeps_host_release_and_only_overrides_machine() {
+        let host_field = |path: &str| {
+            std::fs::read_to_string(path).unwrap_or_default().trim().to_string()
+        };
+        let hostname = host_field("/proc/sys/kernel/hostname");
+        let release = host_field("/proc/sys/kernel/osrelease");
+        let version = host_field("/proc/version");
+        let host_machine = std::env::consts::ARCH;
         let mut uts = [0u8; 6 * UTSNAME_FIELD];
+        let mut pos = 0usize;
+        for field in ["Linux", hostname.as_str(), release.as_str(), version.as_str()] {
+            let bytes = field.as_bytes();
+            let n = bytes.len().min(UTSNAME_FIELD - 1);
+            uts[pos..pos + n].copy_from_slice(&bytes[..n]);
+            pos += UTSNAME_FIELD;
+        }
         let off = UTSNAME_MACHINE_OFF;
-        let prefix = b"Linux\0server\07.3.3-1-cachyos\0#1 SMP PREEMPT\0";
-        uts[..prefix.len()].copy_from_slice(prefix);
-        uts[off..off + 6].copy_from_slice(b"x86_64");
+        let n = host_machine.len().min(UTSNAME_FIELD - 1);
+        uts[off..off + n].copy_from_slice(&host_machine.as_bytes()[..n]);
         patch_utsname_machine(&mut uts);
         let s = String::from_utf8_lossy(&uts);
-        assert!(s.contains("7.3.3-1-cachyos"));
-        assert!(!s.contains("x86_64"));
-        assert!(s.contains("aarch64"));
-        assert!(!s.contains("6.6.0"));
+        assert!(s.contains(&format!("{hostname}\0")), "nodename must stay the live host name");
+        assert!(s.contains(&format!("{release}\0")), "release must stay the live host release");
+        assert!(!s.contains(host_machine), "host machine string must be replaced");
+        assert!(s.contains("aarch64"), "guest ABI string");
+        let dmi_name = String::from_utf8_lossy(
+            &virtual_content("/sys/class/dmi/id/product_name").unwrap_or_default()
+        ).trim().to_string();
+        assert!(!s.contains(&dmi_name), "DMI spoof must not leak into utsname");
     }
 
     #[test]
@@ -1582,6 +2001,7 @@ mod tests {
             (g::READV, Some(SyscallAction::Forward { host_nr: raw::SYS_READV, name: "readv" })),
             (g::WRITEV, Some(SyscallAction::Forward { host_nr: raw::SYS_WRITEV, name: "writev" })),
             (g::GETRUSAGE, Some(SyscallAction::Forward { host_nr: raw::SYS_GETRUSAGE, name: "getrusage" })),
+            (GUEST_GETDENTS64_AARCH64, Some(SyscallAction::Translate { name: "getdents64" })),
         ];
         for (guest, expected) in pairs {
             assert_eq!(map_syscall(guest), expected, "nr={guest}");

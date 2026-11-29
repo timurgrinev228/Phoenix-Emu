@@ -20,6 +20,10 @@ pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_READV: u64 = 19;
 pub const SYS_WRITEV: u64 = 20;
+/// x86-64 `getdents64`; AArch64 generic number is 61. Layouts are identical.
+pub const SYS_GETDENTS64: u64 = 217;
+/// x86-64 `dup`; AArch64 generic number is 23.
+pub const SYS_DUP: u64 = 32;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_FSTAT: u64 = 5;
