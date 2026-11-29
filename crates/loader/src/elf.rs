@@ -602,27 +602,8 @@ pub fn try_load_elf(
     // Static TLS block (AArch64 TLS variant I: TCB is 16 bytes, data follows).
     let (tls, tls_len) = setup_tls(&bytes, &elf, load_bias, &mut mappings)?;
 
-    // Initial stack. qemu-user places the guest stack in the high half of the
-    // AArch64 user range; mirror that here so pointers formed from SP carry
-    // the same upper bits (JSC uses bit 50 as a tag). Keep the old anonymous
-    // placement as a fallback in case the fixed range is unavailable.
-    const STACK_BASES: &[usize] = &[
-        0x0000_7fff_b000_0000,
-        0x0000_7fff_c000_0000,
-        0x0000_7fff_a000_0000,
-    ];
-    let stack_len = STACK_SIZE + STACK_HEADROOM;
-    let mut stack = None;
-    for base in STACK_BASES {
-        if let Ok(m) = Mapping::new(stack_len, ProtFlags::READ | ProtFlags::WRITE, Some(*base)) {
-            stack = Some(m);
-            break;
-        }
-    }
-    let stack = match stack {
-        Some(m) => m,
-        None => Mapping::new(stack_len, ProtFlags::READ | ProtFlags::WRITE, None)?,
-    };
+    // Initial stack.
+    let stack = Mapping::new(STACK_SIZE + STACK_HEADROOM, ProtFlags::READ | ProtFlags::WRITE, None)?;
     let stack_top = (stack.base + STACK_SIZE) as u64;
     let phdr_vaddr = if let Some(p) = elf.program_headers.iter().find(|p| p.p_type == PT_PHDR) {
         p.p_vaddr.checked_add(load_bias).ok_or(LoadError::Overflow)?
