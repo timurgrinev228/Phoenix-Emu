@@ -1892,6 +1892,23 @@ fn load_64_preserves_js_tagged_pointer_high_bits() {
 }
 
 #[test]
+fn add_imm_from_tagged_sp_keeps_upper_bits() {
+    // ld.so writes SP+64 into the TLS slot that later decides the `tbnz x0,#50`
+    // branch. Keep all 64 bits of the stack pointer when it is used as data.
+    const TAGGED_SP: u64 = 0x7fffbff47fc77fbf;
+    let mut state = CpuState::new(0x1000, TAGGED_SP, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![
+        IrOp::AddImm { rd: 1, rn: 32, imm: 64, flags: FlagInfo { flags_read: false, flags_written: false, carry_inverted: false }, wide: true },
+    ]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[1], TAGGED_SP + 64);
+    assert_eq!((state.x[1] >> 50) & 1, 1);
+}
+
+#[test]
 fn cmp_b_ge_uses_signed_comparison() {
     let branch = || vec![
         IrOp::Cmp { rn: 23, rm: 22, wide: true, shift_kind: 0, amount: 0, negate: false },
