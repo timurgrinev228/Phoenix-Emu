@@ -1404,6 +1404,11 @@ mod tls_variant_i_tests {
         b[104..112].copy_from_slice(&128u64.to_le_bytes());
         b[112..120].copy_from_slice(&16u64.to_le_bytes());
         for i in 0..128 { b[128 + i] = 0x5a; }
+        // A JSC-style tagged pointer in the initializer: the upper 16 bits
+        // are a tag, not padding. setup_tls must copy all eight bytes, or the
+        // guest's later tbnz on bit 50 observes the wrong value.
+        const TAGGED: u64 = 0x7fffbff47fc77fff;
+        b[128..136].copy_from_slice(&TAGGED.to_le_bytes());
         let elf = goblin::elf::Elf::parse(&b).unwrap();
         let mut maps = Vec::new();
         let (tp, len) = setup_tls(&b, &elf, 0, &mut maps).unwrap();
@@ -1411,6 +1416,7 @@ mod tls_variant_i_tests {
         assert_eq!(unsafe { *(tp as *const u64) }, tp, "TCB word 0 must point at TP");
         // AArch64 Variant I: glibc reads TLS variables at [tp, #-40].
         assert_eq!(unsafe { *((tp - 40) as *const u8) }, 0x5a);
+        assert_eq!(unsafe { *((tp - 128) as *const u64) }, TAGGED, "TLS copy must keep upper tag bits");
     }
 }
 
