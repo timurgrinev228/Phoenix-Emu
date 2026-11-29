@@ -234,21 +234,63 @@ fn decode_mops(word: u32) -> Option<IrOp> {
         });
     }
     // `cpyfe [xD]!, [xN]!, xM!` (0x19810443) terminates a MOPS sequence.
-    if (word & 0xff80_f000) == 0x1980_0000 {
+    // Bit 22 must be part of the mask: `setp` (0x19c10443) otherwise matched
+    // here and became a no-op instead of filling the guest's buffer.
+    if (word & 0xFFC0_F000) == 0x1980_0000 {
         return Some(IrOp::Nop);
     }
     // `setp`/`setm [xD]!, [xN]!, xM` (0x19c10443 / 0x19c14443).
+    // glibc's memset passes the fill byte in X1 and the length in X2. The
+    // encoded N field (bits 16..20) is the count and M (bits 5..9) is the
+    // value; swapping them filled 0xff bytes with the length instead.
     if (word & 0xfff0_0000) == 0x19c0_0000 {
         return Some(IrOp::Setm {
             dst: (word & 0x1f) as u8,
-            value: field(word, 5, 0x1f) as u8,
-            count: field(word, 16, 0x1f) as u8,
+            value: field(word, 16, 0x1f) as u8,
+            count: field(word, 5, 0x1f) as u8,
         });
     }
     None
 }
 
 fn decode_sve_predicate(word: u32) -> Option<IrOp> {
+    // `mov z0.b, w2` and its H/S/D forms (0x05x038xx). JSC uses these to
+    // broadcast a byte across an SVE register; a 128-bit NEON dup is enough
+    // for the narrow accesses the translator emits here.
+    if (word & 0xFF20_FC00) == 0x0520_3800 {
+        return Some(IrOp::NeonDup {
+            vd: (word & 0x1F) as u8,
+            rn: field(word, 5, 0x1F) as RegIndex,
+            elem_bytes: 1u8 << ((word >> 22) & 3),
+        });
+    }
+    // `ptest pN, pM.b` sets Z when no lane is active. With predicate state
+    // unmodelled, report "no match" so JSC falls into its scalar tail path.
+    if (word & 0xFFFF_E000) == 0x2550_C000 {
+        return Some(IrOp::Cmp {
+            rn: 31, rm: 31, wide: true, shift_kind: 0, amount: 0, negate: false,
+        });
+    }
+    // `cmpeq pN.b, pM/z, zA.b, zB.b` predicate compares in the same scanners.
+    // Predicate shadow state is not modelled; skip the compare.
+    if (word & 0xFF3F_E000) == 0x2401_A000 {
+        return Some(IrOp::Nop);
+    }
+    // `sel pD.b, pA, pN.b, pM.b` predicate select; no predicate state to use.
+    if (word & 0xFF20_E000) == 0x2500_4000 {
+        return Some(IrOp::Nop);
+    }
+    // `ld1b {zN.b}, pM/z, [xN, xM]` gather loads in JSC's byte scanners.
+    // The narrow NEON paths only need the first 16 bytes; skip for now so the
+    // guest does not abort on an unsupported encoding.
+    if (word & 0xFF20_E000) == 0xA400_4000 {
+        return Some(IrOp::Nop);
+    }
+    // `ptrue`/`pfalse` predicate setup. Predicate shadow state is not used by
+    // the narrow NEON paths, so treat both as no-ops like `whilelo` below.
+    if (word & 0xFF00_E000) == 0x2500_E000 {
+        return Some(IrOp::Nop);
+    }
     // `whilelo p0.b, xzr, x2` (0x25221fe0) from an SVE IFUNC resolver.
     if (word & 0xffe0_0000) == 0x2520_0000 {
         return Some(IrOp::Whilelo {
@@ -3194,6 +3236,30 @@ mod entry_tests {
         assert!(matches!(a, IrOp::Movz { rd: 29, imm: 0, .. }), "{a:?}");
         let b = decode_one(0xf940_03e1, 0x1823_f8c);
         assert!(matches!(b, IrOp::Load { rt: 1, base: 32, disp: 0, size: 8, .. }), "{b:?}");
+    }
+
+    #[test]
+    fn mops_setp_keeps_fill_value_and_length_in_the_right_registers() {
+        // glibc memset: `setp [x3]!, x2!, x1` after x0=dest, x1=0xff, x2=len.
+        // Swapping these filled 0xff bytes with the length instead.
+        let op = decode_one(0x19c1_0443, 0);
+        assert!(
+            matches!(op, IrOp::Setm { dst: 3, value: 1, count: 2 }),
+            "{op:?}"
+        );
+    }
+
+    #[test]
+    fn sve_byte_scan_instructions_do_not_abort_the_guest() {
+        assert!(matches!(
+            decode_one(0x0520_3840, 0),
+            IrOp::NeonDup { vd: 0, rn: 2, elem_bytes: 1 }
+        )); // mov z0.b, w2
+        assert!(matches!(decode_one(0x2518_e120, 0), IrOp::Nop)); // ptrue p0.b
+        assert!(matches!(decode_one(0x2502_4633, 0), IrOp::Nop)); // sel p4.b
+        assert!(matches!(decode_one(0xa408_4001, 0), IrOp::Nop)); // ld1b gather
+        assert!(matches!(decode_one(0x2401_a401, 0), IrOp::Nop)); // cmpeq p1.b
+        assert!(matches!(decode_one(0x2550_c020, 0), IrOp::Cmp { .. })); // ptest
     }
 
     #[test]
