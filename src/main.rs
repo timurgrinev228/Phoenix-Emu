@@ -395,6 +395,15 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
             ExitReason::BlockEnd(pc) => ctx.pc = pc,
             ExitReason::Miss(pc) => {
                 let pc = untag_pc(pc);
+                // The JIT can publish a garbage miss target after a clone
+                // child exits (0x7fffffffffff in the fastfetch repro). The
+                // loop-top guard only sees ctx.pc, so validate the raw miss
+                // PC before compiling it.
+                if !guest_pc_in_range(pc) {
+                    let msg = format!("phoenix-emu: signal resume: bad miss pc {pc:#x}; terminating thread\n");
+                    signal_log(msg.as_ptr(), msg.len());
+                    terminate_guest_thread();
+                }
                 // A miss can follow a mapping-change flush or a newly created
                 // guest thread. Compile and retry instead of killing the task.
                 if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, pc) {
@@ -1363,6 +1372,8 @@ mod tests {
         assert!(guest_pc_in_range(0xf51b_0354));
         // A stale clone-child frame after wait4/waitid must not reach the JIT.
         assert!(!guest_pc_in_range(0x7fff_ffff_ffff));
+        assert!(!guest_pc_in_range(untag_pc(0x7fff_ffff_ffff)));
+        assert!(!guest_pc_in_range(untag_pc(u64::MAX)));
         assert!(!guest_pc_in_range(0));
         assert!(!guest_pc_in_range(0xffff_8000_0000_0000));
     }
