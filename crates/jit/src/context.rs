@@ -108,9 +108,72 @@ pub(crate) type RawEntry = extern "C" fn(*mut CpuState, *mut JitContext) -> Exit
 /// never collide with a real target (unlike 0, which is a valid guest PC).
 const ICACHE_EMPTY: u64 = u64::MAX;
 
+/// Host helper addresses used by generated code.
+///
+/// Generated blocks must never embed an absolute host address: with a fixed
+/// PIE load bias (`setarch -R`) a cached block compiled by an older binary can
+/// survive a rebuild and then call whatever now occupies that address. The
+/// emitter loads these pointers from `JitContext` at run time instead, so a
+/// block blob is position independent and safe to cache across processes.
+#[repr(C)]
+pub struct HostHelpers {
+    pub phoenix_ccmp_reg: u64,
+    pub phoenix_movi16: u64,
+    pub phoenix_vfrint: u64,
+    pub phoenix_vfdiv: u64,
+    pub phoenix_fcvtzu: u64,
+    pub phoenix_fcvtzs: u64,
+    pub phoenix_frint: u64,
+    pub phoenix_ucvtf: u64,
+    pub phoenix_vushl: u64,
+    pub phoenix_fmul_elem: u64,
+    pub phoenix_ld1r: u64,
+    pub phoenix_xtn: u64,
+    pub phoenix_vshl: u64,
+    pub phoenix_vshr: u64,
+    pub phoenix_umlal: u64,
+    pub phoenix_umaxv: u64,
+    pub phoenix_trunc_f64: u64,
+    pub phoenix_fminmax_f64: u64,
+    pub phoenix_fminmax_f32: u64,
+    pub phoenix_mops_copy: u64,
+    pub phoenix_mops_set: u64,
+}
+
+impl HostHelpers {
+    fn new() -> Self {
+        macro_rules! addr {
+            ($f:ident) => { $f as *const () as u64 };
+        }
+        Self {
+            phoenix_ccmp_reg: addr!(phoenix_ccmp_reg),
+            phoenix_movi16: addr!(phoenix_movi16),
+            phoenix_vfrint: addr!(phoenix_vfrint),
+            phoenix_vfdiv: addr!(phoenix_vfdiv),
+            phoenix_fcvtzu: addr!(phoenix_fcvtzu),
+            phoenix_fcvtzs: addr!(phoenix_fcvtzs),
+            phoenix_frint: addr!(phoenix_frint),
+            phoenix_ucvtf: addr!(phoenix_ucvtf),
+            phoenix_vushl: addr!(phoenix_vushl),
+            phoenix_fmul_elem: addr!(phoenix_fmul_elem),
+            phoenix_ld1r: addr!(phoenix_ld1r),
+            phoenix_xtn: addr!(phoenix_xtn),
+            phoenix_vshl: addr!(phoenix_vshl),
+            phoenix_vshr: addr!(phoenix_vshr),
+            phoenix_umlal: addr!(phoenix_umlal),
+            phoenix_umaxv: addr!(phoenix_umaxv),
+            phoenix_trunc_f64: addr!(phoenix_trunc_f64),
+            phoenix_fminmax_f64: addr!(phoenix_fminmax_f64),
+            phoenix_fminmax_f32: addr!(phoenix_fminmax_f32),
+            phoenix_mops_copy: addr!(phoenix_mops_copy),
+            phoenix_mops_set: addr!(phoenix_mops_set),
+        }
+    }
+}
+
 /// Runtime scratch state not present in the shared `CpuState` (which must not
 /// be edited by this crate). Contains the software return-address stack, the
-/// indirect-branch cache, helper function pointers and the NEON register file.
+/// indirect-branch cache, host helper addresses and the NEON register file.
 #[repr(C)]
 #[derive(Clone)]
 pub struct JitContext {
@@ -136,6 +199,12 @@ pub struct JitContext {
     pub _pad0: u32,
     /// NEON register file: 32 x 16 bytes (V0..V31), local extension.
     pub vregs: [u8; 512],
+    /// Host helper addresses, resolved at run time rather than baked into
+    /// generated code (which is AOT-cached and may outlive a rebuild).
+    pub helpers: *const HostHelpers,
+    /// Byte population count table used by NEON CNT, kept here so emitted
+    /// code never needs a static host address.
+    pub cnt_lut: [u8; 16],
     /// Pointer to the block registry owned by `Jit`.
     pub registry: *mut BlockRegistry,
 }
@@ -150,6 +219,8 @@ pub(crate) const CTX_DISPATCH_FN: usize = core::mem::offset_of!(JitContext, disp
 pub(crate) const CTX_ICACHE_PC: usize = core::mem::offset_of!(JitContext, icache_pc);
 pub(crate) const CTX_ICACHE_ADDR: usize = core::mem::offset_of!(JitContext, icache_addr);
 pub(crate) const CTX_VREGS: usize = core::mem::offset_of!(JitContext, vregs);
+pub(crate) const CTX_HELPERS: usize = core::mem::offset_of!(JitContext, helpers);
+pub(crate) const CTX_CNT_LUT: usize = core::mem::offset_of!(JitContext, cnt_lut);
 
 extern "C" fn default_syscall(_: *mut CpuState, _: u64) -> i64 {
     // -ENOSYS, matching Linux AArch64 errno conventions.
@@ -228,6 +299,8 @@ impl JitContext {
             features: crate::CpuFeatures::detect().bits(),
             _pad0: 0,
             vregs: [0; 512],
+            helpers: Box::into_raw(Box::new(HostHelpers::new())),
+            cnt_lut: [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4],
             registry,
         }
     }
