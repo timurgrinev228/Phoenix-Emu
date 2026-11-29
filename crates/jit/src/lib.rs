@@ -207,11 +207,16 @@ fn debug_bad_exit(reason: &ExitReason, state: &CpuState) {
     } else {
         0
     };
-    eprintln!("[badpc] reason={reason:?} block_pc={:#x} insn={word:#010x}", state.pc);
+    let tid = unsafe { sys::raw::syscall0(sys::raw::SYS_GETTID) };
+    let last_syscall = sys::state::last_syscall();
+    let thread = std::thread::current();
+    eprintln!(
+        "[badpc] reason={reason:?} block_pc={:#x} insn={word:#010x} tid={tid} thread={:?} last_syscall={last_syscall}",
+        state.pc,
+        thread.name()
+    );
     for (i, value) in state.x.iter().enumerate() {
-        if *value == pc || *value == u64::MAX || *value == u32::MAX as u64 {
-            eprintln!("[badpc]   x{i}={value:#x}");
-        }
+        eprintln!("[badpc]   x{i}={value:#x}");
     }
     eprintln!("[badpc]   lr={:#x} sp={:#x}", state.x[30], state.sp);
 }

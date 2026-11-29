@@ -446,7 +446,7 @@ fn terminate_guest_thread() -> ! {
 /// Create a real host thread for a guest clone child. The thread gets its
 /// own pthread TCB (host FS base), so glibc malloc is safe, while the guest
 /// register frame still comes from our preallocated pool.
-unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
+unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
     let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
     let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
@@ -457,6 +457,9 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
     unsafe {
         *child_ptr = (*parent).clone();
         (*child_ptr).x[0] = 0;
+        if child_sp != 0 {
+            (*child_ptr).sp = child_sp;
+        }
         (*child_ptr).tpidr_el0 = sys::state::clone_child_tls();
         let jit = &mut *JIT_PTR.load(Ordering::Acquire);
         *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
@@ -489,9 +492,6 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
 /// Child half of a guest `clone`: give the new host thread its own register
 /// frame, GS base and current context before it re-enters JIT code.
 unsafe extern "C" fn clone_child_hook() -> i32 {
-    // The child inherits the parent's thread-local context pointer even with
-    // CLONE_VM/CLONE_THREAD. A process-global pointer would be overwritten in
-    // shared memory and corrupt the parent's frame after the child exits.
     let parent_ptr = sys::state::current_context();
     let parent = unsafe { &*parent_ptr };
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");

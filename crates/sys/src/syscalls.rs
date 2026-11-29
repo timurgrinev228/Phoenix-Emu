@@ -322,6 +322,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
 /// # Safety
 /// `ctx` must point to a live, correctly aligned `CpuState`.
 pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
+    state::note_syscall(nr);
     let c = &mut *ctx;
     let a = [
         c.x[0], c.x[1], c.x[2], c.x[3], c.x[4], c.x[5],
@@ -1046,6 +1047,7 @@ unsafe fn handle_brk(request: u64) -> i64 {
 /// guest TLS pointer is a guest virtual address, not a valid host FS base.
 /// CLONE_VFORK cannot be honoured either, because the host-thread emulation
 /// has no way to suspend the parent until the child execs or exits.
+const CLONE_VM: u64 = 0x0010_0000;
 const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
 
@@ -1056,13 +1058,32 @@ fn host_clone_flags(flags: u64) -> u64 {
 unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // AArch64: (flags, stack, ptid, tls, ctid); x86-64: (ctid, tls) swapped.
     let x = crate::layout::clone_args_x86([a[0], a[1], a[2], a[3], a[4]]);
+    let parent = crate::state::current_context();
     let tls = if x[4] != 0 {
         x[4]
+    } else if parent.is_null() {
+        0
     } else {
-        let parent = crate::state::current_context();
-        if parent.is_null() { 0 } else { unsafe { (*parent).tpidr_el0 } }
+        unsafe { (*parent).tpidr_el0 }
     };
     crate::state::set_clone_child_tls(tls);
+    // A CLONE_VM thread on a raw host clone would share the parent's host TLS
+    // with it, so the child's clone hook would overwrite the parent's
+    // CpuState pointer and a later wait4 could resume with the child's frame.
+    // Give such threads a real host thread (with its own TCB) instead.
+    // CLONE_VFORK still needs the raw clone: its parent must stay suspended
+    // until the child execs or exits, and the guest waits for its real PID.
+    if x[0] & CLONE_VM != 0 && x[0] & CLONE_VFORK == 0 {
+        if let Some(spawn) = crate::state::clone_thread_fn() {
+            return unsafe { spawn(parent, x[1]) };
+        }
+    }
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+        eprintln!(
+            "[clonetrace] clone guest_flags={:#x} host_flags={:#x} tls={:#x} parent_ctx={:p}",
+            x[0], x[0] & !CLONE_SETTLS, tls, parent
+        );
+    }
     // The host puts the child on the *guest* stack it was given. The JIT
     // block we return into will pop its callee-saved frame from the host
     // stack, so the child must switch back before leaving this helper.
@@ -1095,6 +1116,9 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     if memory::read_guest(a[0], &mut args as *mut CloneArgs as *mut u8, size) != 0 {
         return -(EFAULT as i64);
     }
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+        eprintln!("[clonetrace] clone3 size={size} flags={:#x} tls={:#x}", args.flags, args.tls);
+    }
     // CLONE_VFORK children rely on the parent being suspended until exec/exit;
     // the host-thread emulation cannot provide that yet. Report ENOSYS so
     // glibc falls back to its plain vfork path.
@@ -1118,7 +1142,13 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
             unsafe { (*parent).tpidr_el0 }
         };
         crate::state::set_clone_child_tls(tls);
-        return unsafe { spawn(parent) };
+        if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+            eprintln!(
+                "[clonetrace] clone3 spawn flags={:#x} tls={:#x} parent_ctx={:p}",
+                args.flags, tls, parent
+            );
+        }
+        return unsafe { spawn(parent, args.stack) };
     }
     // Keep the host stack pointer in a register across the syscall: the
     // child starts on the guest stack, so a Rust local would be unreadable

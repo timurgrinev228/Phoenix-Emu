@@ -50,14 +50,16 @@ static CLONE_CHILD_TLS: core::sync::atomic::AtomicU64 =
 static CLONE_THREAD_FN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
-pub fn set_clone_thread_fn(f: unsafe extern "C" fn(*mut CpuState) -> i64) {
+pub fn set_clone_thread_fn(f: unsafe extern "C" fn(*mut CpuState, u64) -> i64) {
     CLONE_THREAD_FN.store(f as usize as u64, Ordering::Release);
 }
 
 #[inline]
-pub fn clone_thread_fn() -> Option<unsafe extern "C" fn(*mut CpuState) -> i64> {
+pub fn clone_thread_fn() -> Option<unsafe extern "C" fn(*mut CpuState, u64) -> i64> {
     let p = CLONE_THREAD_FN.load(Ordering::Acquire);
-    (p != 0).then(|| unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(*mut CpuState) -> i64>(p as usize) })
+    (p != 0).then(|| unsafe {
+        core::mem::transmute::<usize, unsafe extern "C" fn(*mut CpuState, u64) -> i64>(p as usize)
+    })
 }
 
 static CLONE_IN_PROGRESS: core::sync::atomic::AtomicBool =
@@ -118,8 +120,8 @@ thread_local! {
 }
 
 /// Register the `CpuState` that the currently running guest thread is using.
-/// The JIT driver must call this before entering generated code and after each
-/// dispatch, so a host fault can find the guest register file.
+/// The JIT driver calls this before entering generated code and before
+/// resuming from a signal, so a host fault finds the right register file.
 #[inline]
 pub fn set_current_context(ctx: *mut CpuState) {
     CURRENT_CTX.with(|c| c.set(ctx as u64));
@@ -146,6 +148,19 @@ pub fn sigreturn_context() -> *mut CpuState {
 /// executing. A host signal arriving with this marker belongs to the guest;
 /// everything else with a host RIP outside JIT code is a real host fault.
 static GUEST_RAISED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Last guest syscall number, kept for JIT fault diagnostics.
+static LAST_SYSCALL: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+pub fn note_syscall(nr: u64) {
+    LAST_SYSCALL.store(nr, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn last_syscall() -> u64 {
+    LAST_SYSCALL.load(Ordering::Relaxed)
+}
 
 #[inline]
 pub fn set_guest_raised_signal(sig: i32) {
@@ -366,5 +381,34 @@ impl HostCallbacks {
     #[inline]
     pub unsafe fn write(self, addr: u64, src: *const u8, len: usize) -> i32 {
         (self.write_guest)(addr, src, len)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn contexts_are_per_host_thread() {
+        let (tx, rx) = mpsc::channel();
+        let parent = Box::into_raw(Box::new(CpuState::new(0x1000, 0x2000, 0)));
+        set_current_context(parent);
+        assert_eq!(current_context(), parent);
+
+        let child = std::thread::spawn(move || {
+            let own = Box::into_raw(Box::new(CpuState::new(0x3000, 0x4000, 0)));
+            set_current_context(own);
+            tx.send(current_context() as u64).unwrap();
+        });
+        let child_ctx = rx.recv().unwrap() as *mut CpuState;
+        child.join().unwrap();
+        assert_ne!(child_ctx, parent);
+        // The child published its own slot; the parent's slot is untouched.
+        assert_eq!(current_context(), parent);
+        unsafe {
+            drop(Box::from_raw(parent));
+            drop(Box::from_raw(child_ctx));
+        }
     }
 }
