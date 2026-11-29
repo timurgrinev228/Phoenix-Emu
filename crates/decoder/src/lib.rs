@@ -117,7 +117,59 @@ fn bitmask_immediate(sf: bool, n: u32, immr: u32, imms: u32) -> Option<u64> {
     Some(if sf { value } else { value & 0xFFFF_FFFF })
 }
 
+/// ARMv8.5 memory-tagging extensions. We do not track allocation tags: the
+/// guest's tag bits live above the address range we can map on x86-64 anyway.
+/// Treating tag stores as no-ops and tag loads as zero keeps JSC/Bun's MTE
+/// fast paths from being decoded as `Raw` (which aborts the whole guest).
+fn decode_mte(word: u32) -> Option<IrOp> {
+    let rd = (word & 0x1F) as RegIndex;
+    let rn = sp_operand(field(word, 5, 0x1F) as RegIndex);
+    // LDG / STG / STZG / ST2G / STZ2G: 0xd9x0_xxxx with bit 21 set.
+    if (word & 0xFF20_0000) == 0xD920_0000 {
+        return Some(if word & 0x800 != 0 {
+            IrOp::Nop // tag store
+        } else {
+            IrOp::Movz { rd, imm: 0, shift: 0, wide: true } // LDG: no tags
+        });
+    }
+    // ADDG / SUBG: tag bias is ignored, the address delta is imm6 << 4.
+    let delta = ((field(word, 16, 0x3F) as u64) << 4).min(u32::MAX as u64);
+    if (word & 0xFFE0_0000) == 0x9180_0000 {
+        return Some(IrOp::AddImm { rd, rn, imm: delta, flags: flags_none(), wide: true });
+    }
+    if (word & 0xFFE0_0000) == 0xD180_0000 {
+        return Some(IrOp::SubImm { rd, rn, imm: delta, flags: flags_none(), wide: true });
+    }
+    // IRG inserts a tag into an address; without tags it is a plain copy.
+    if (word & 0xFFFF_FC00) == 0x9A10_2000 {
+        return Some(IrOp::Orr {
+            rd, rn: 31, rm: rn, flags: flags_none(), wide: true, invert_rm: false,
+        });
+    }
+    // SUBP / SUBPS compare addresses with tag bits ignored.
+    let rm = sp_operand(field(word, 16, 0x1F) as RegIndex);
+    if (word & 0xFFFF_FC00) == 0x9AC2_0000 {
+        return Some(IrOp::SubReg { rd, rn, rm, flags: flags_none(), wide: true });
+    }
+    if (word & 0xFFFF_FC00) == 0xBAC2_0000 {
+        return Some(IrOp::SubReg {
+            rd, rn, rm, flags: flags_set(true), wide: true,
+        });
+    }
+    // GMI merges tag bytes from Xm; with no tags this is just the OR of the
+    // two address operands, which keeps JSC's tag-masking paths moving.
+    if (word & 0xFFFF_FC00) == 0x9AC2_1400 {
+        return Some(IrOp::Orr {
+            rd, rn, rm, flags: flags_none(), wide: true, invert_rm: false,
+        });
+    }
+    None
+}
+
 pub fn decode_one(word: u32, pc: u64) -> IrOp {
+    if let Some(op) = decode_mte(word) {
+        return op;
+    }
     if let Some(op) = decode_mops(word) {
         return op;
     }
@@ -3142,5 +3194,26 @@ mod entry_tests {
         assert!(matches!(a, IrOp::Movz { rd: 29, imm: 0, .. }), "{a:?}");
         let b = decode_one(0xf940_03e1, 0x1823_f8c);
         assert!(matches!(b, IrOp::Load { rt: 1, base: 32, disp: 0, size: 8, .. }), "{b:?}");
+    }
+
+    #[test]
+    fn mte_tag_instructions_do_not_abort_the_guest() {
+        // JSC/Bun use MTE to tag heap pointers. An undecodable `ldg` used to
+        // exit the whole guest with "unsupported guest opcode 0xd9600000".
+        assert!(matches!(decode_one(0xd960_0000, 0), IrOp::Movz { rd: 0, imm: 0, .. }));
+        assert!(matches!(decode_one(0xd920_0820, 0), IrOp::Nop)); // stg
+        assert!(matches!(decode_one(0x9a10_2020, 0), IrOp::Orr { rd: 0, rm: 1, .. })); // irg
+        assert!(matches!(
+            decode_one(0x9181_0c20, 0),
+            IrOp::AddImm { rd: 0, rn: 1, imm: 0x10, .. }
+        )); // addg x0, x1, #16, #3
+        assert!(matches!(
+            decode_one(0xd181_0c20, 0),
+            IrOp::SubImm { rd: 0, rn: 1, imm: 0x10, .. }
+        )); // subg x0, x1, #16, #3
+        assert!(matches!(
+            decode_one(0x9ac2_0020, 0),
+            IrOp::SubReg { rd: 0, rn: 1, rm: 2, .. }
+        )); // subp x0, x1, x2
     }
 }
