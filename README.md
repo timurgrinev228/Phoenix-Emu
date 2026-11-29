@@ -102,19 +102,16 @@ to completion.
 Run `cargo test --workspace` for the current verified baseline; the `exit(42)`
 smoke test confirms end-to-end JIT execution on a minimal static guest.
 
-## Inspiration
+## Credits
 
-The core idea comes from **Phoenix** — a translation-based Apple Silicon layer for
-x86-64 PCs. Phoenix is a UEFI boot program with an `arm64e` → x86-64 translator, a
-Metal driver for NVIDIA GPUs and a model of Apple Silicon hardware, allowing
-macOS 27 to boot on Intel machines that present themselves as an M2 Mac mini.
+The only third-party code in this project is the AArch64 → x86-64 translation
+core in `crates/translator`, vendored from **Stela** and licensed
+**GPL-2.0-or-later**. Everything else — the user-mode runner, loader, JIT/AOT
+pipeline, syscall/filesystem/signal layers, hardware modelling and the
+virtual-KVM skeleton — is written from scratch for Phoenix-Emu.
 
-Phoenix-Emu takes the same architectural idea — translate the guest ISA on the
-fly and model whatever hardware the guest expects — but applies it as a
-**pure-Rust, user-mode Linux runner** rather than a UEFI bootloader. No Phoenix
-code is reused; Phoenix is GPL-2.0-or-later and this project is a separate
-implementation. The user-mode runner and the virtual-KVM skeleton explore the
-same "guest thinks it is on its native host" approach at the system level.
+See `CREDITS.md` and `third_party.md` for the full attribution and license
+details.
 
 ## Roadmap
 
@@ -127,14 +124,17 @@ same "guest thinks it is on its native host" approach at the system level.
 
 ## Acknowledgements
 
-Architecture ideas for the syscall, filesystem and signal layers were studied
-from [FEX-Emu](https://github.com/FEX-Emu/FEX) (MIT license), in particular its
-`ThunkLibs` interface policies, `Source/Tools/LinuxEmulation` procfs/auxv and
-signal-delegation patterns, and `FEXCore` translation-cache invalidation.
-No FEX source code was copied: the guest/CPU context layouts are different
-(FEX emulates x86 on ARM64; Phoenix-Emu does the reverse), so these are
-reimplemented as clean Rust modules with our own AArch64 guest state.
+No source code was taken from FEX-Emu. Architectural ideas for the syscall,
+filesystem and signal layers were studied from
+[FEX-Emu](https://github.com/FEX-Emu/FEX) (MIT), in particular its `ThunkLibs`
+interface policies, procfs/auxv handling and signal-delegation patterns. The
+guest/CPU context layouts differ (FEX emulates x86 on ARM64; Phoenix-Emu does
+the reverse), so these are reimplemented as clean Rust modules with our own
+AArch64 guest state. The AMX model in the vendored translator derives from
+Peter Cawley's work (MIT, 2022), as noted in its source headers.
 
 ## License
 
-GPL-3.0-or-later. See `LICENSE` for details.
+Phoenix-Emu itself is GPL-3.0-or-later; see `LICENSE`. The vendored translation
+core in `crates/translator` comes from Stela and remains GPL-2.0-or-later; see
+`third_party.md` and its crate manifest.

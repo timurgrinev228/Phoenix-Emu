@@ -2,8 +2,8 @@
 name = "translator"
 version = "0.1.0"
 edition = "2024"
-license = "GPL-3.0-or-later"
-description = "AArch64 to x86-64 translation core vendored into Phoenix-Emu"
+license = "GPL-2.0-or-later"
+description = "AArch64 to x86-64 translation core vendored from Stela"
 repository = "https://github.com/timurgrinev228/Phoenix-Emu"
 rust-version = "1.99"
 publish = false
