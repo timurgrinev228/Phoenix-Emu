@@ -506,6 +506,13 @@ unsafe fn handle_readlinkat(a: &[u64; 6]) -> i64 {
     raw::syscall4(raw::SYS_READLINKAT, a[0], a[1], a[2], a[3])
 }
 
+/// Paths that must always reach the real host filesystem. Guest virtual
+/// addresses equal host addresses in the flat memory backend, so DRM/NVIDIA
+/// device nodes are opened directly and their ioctls forwarded to the host.
+fn passthrough_host_device(path: &[u8]) -> bool {
+    path.starts_with(b"/dev/dri/") || path.starts_with(b"/dev/nvidia")
+}
+
 unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     let path = match memory::read_cstring(a[1], 8192) {
         Ok(p) => p,
@@ -568,7 +575,9 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
             }
         }
     }
-    if is_fdcwd(a[0]) {
+    // Device nodes are never virtual files: opening /dev/dri/card0 or
+    // /dev/nvidia0 must produce a real host fd for the DRM ioctl bridge.
+    if is_fdcwd(a[0]) && !passthrough_host_device(cstr.to_bytes()) {
         if let Some(data) = virtual_content(&cstr.to_string_lossy()) {
             let mut files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
             // Never reuse a descriptor just because one was closed: stale fd
@@ -1225,6 +1234,15 @@ fn log_unsupported_name(nr: u64, name: &str) {
 mod tests {
     use super::*;
     use ir::syscalls as g;
+
+    #[test]
+    fn device_nodes_are_never_virtualized() {
+        assert!(passthrough_host_device(b"/dev/dri/card0"));
+        assert!(passthrough_host_device(b"/dev/dri/renderD128"));
+        assert!(passthrough_host_device(b"/dev/nvidia0"));
+        assert!(!passthrough_host_device(b"/proc/self/maps"));
+        assert!(!passthrough_host_device(b"/etc/ld.so.cache"));
+    }
 
     #[test]
     fn host_clone_never_receives_guest_tls_or_vfork() {

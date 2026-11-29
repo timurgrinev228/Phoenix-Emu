@@ -122,6 +122,16 @@ pub fn is_kvm_request(request: u64) -> bool {
     ((request >> 8) & 0xff) as u32 == KVMIO
 }
 
+/// DRM ioctls use the arch-neutral `'d'` group. Every DRM structure exported
+/// to user space is fixed-width and has the same layout on x86-64 and
+/// AArch64, so these requests can go straight to the host device.
+const DRM_IOCTL_MAGIC: u8 = b'd';
+
+#[inline]
+pub fn is_drm_request(request: u64) -> bool {
+    ((request >> 8) & 0xff) as u8 == DRM_IOCTL_MAGIC
+}
+
 /// Opaque ioctl descriptor for a raw KVM request, implemented on top of the
 /// safe-ish `rustix::ioctl::ioctl` API.
 struct RawKvmIoctl {
@@ -287,8 +297,14 @@ pub unsafe fn forward_ioctl(fd: i32, request: u64, arg: u64) -> i64 {
         };
     }
 
-    // Non-KVM device ioctls are architecture-independent for the subset we
-    // support (TIOC*, FION*, ...): invoke the host syscall directly.
+    // DRM (and the usual TIOC*/FION* device requests) are arch-neutral on
+    // LP64. `openat("/dev/dri/cardN")` returns a real host fd, so forward the
+    // ioctl unchanged to that device. KVM above stays emulated/user-space.
+    if is_drm_request(request) {
+        return raw::syscall3(raw::SYS_IOCTL, fd as u64, request, arg);
+    }
+
+    // Other non-KVM device ioctls are architecture-independent too.
     raw::syscall3(raw::SYS_IOCTL, fd as u64, request, arg)
 }
 
@@ -306,6 +322,22 @@ mod tests {
         assert!(is_kvm_request(KVM_CREATE_VM as u64));
         assert!(is_kvm_request(0x8000_ae03)); // KVM_RUN = _IO(0xAE, 3) | dir
         assert!(!is_kvm_request(0x5412)); // FIONREAD group 'T'... actually 0x5412
+    }
+
+    #[test]
+    fn drm_requests_are_arch_neutral_and_not_kvm() {
+        // Values from both x86-64 and AArch64 <drm/drm.h> (LP64 layout).
+        for request in [
+            0xc040_6400u64, // DRM_IOCTL_VERSION
+            0xc010_640c,    // DRM_IOCTL_GET_CAP
+            0xc018_643a,    // DRM_IOCTL_WAIT_VBLANK
+            0xc068_64a1,    // DRM_IOCTL_MODE_GETCRTC
+            0xc050_64a7,    // DRM_IOCTL_MODE_GETCONNECTOR
+            0xc014_64a6,    // DRM_IOCTL_MODE_GETENCODER
+        ] {
+            assert!(is_drm_request(request), "DRM opcode {request:#x}");
+            assert!(!is_kvm_request(request), "DRM opcode must not be KVM");
+        }
     }
 
     #[test]
