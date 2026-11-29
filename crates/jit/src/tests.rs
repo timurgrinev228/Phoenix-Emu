@@ -1873,6 +1873,25 @@ fn ldr_d_cmlt_fmov_scan_detects_negative_byte() {
 }
 
 #[test]
+fn load_64_preserves_js_tagged_pointer_high_bits() {
+    // Bun stores a tagged object pointer in the TLS slot read by libc's
+    // __getauxval-style helper. The upper tag bits (0x7fff) decide bit 50 of
+    // the value later tested by tbnz; a 32-bit load would silently drop them.
+    let tagged = 0x7fffbff47fc77fffu64;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = &tagged as *const u64 as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![
+        IrOp::Load { rt: 0, base: 1, disp: 0, size: 8, signed: false },
+    ]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], tagged);
+    assert_eq!((state.x[0] >> 50) & 1, 1);
+}
+
+#[test]
 fn cmp_b_ge_uses_signed_comparison() {
     let branch = || vec![
         IrOp::Cmp { rn: 23, rm: 22, wide: true, shift_kind: 0, amount: 0, negate: false },
