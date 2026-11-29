@@ -30,10 +30,6 @@ struct Options {
 
 /// Detailed translator output goes to stderr unless --quiet is given.
 #[no_mangle]
-pub static mut PHOENIX_CTX_ADDR: u64 = 0;
-#[no_mangle]
-pub static mut PHOENIX_STACK_END: u64 = 0;
-#[no_mangle]
 pub static mut PHOENIX_JIT_ADDR: u64 = 0;
 
 static GUEST_EXEC_RANGE: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
@@ -151,7 +147,6 @@ fn print_help() {
 // Atomic pointers (not `static mut`): the signal path loads them while the
 // main loop is suspended, which must not create a data race.
 static JIT_PTR: AtomicPtr<Jit> = AtomicPtr::new(ptr::null_mut());
-static CTX_PTR: AtomicPtr<CpuState> = AtomicPtr::new(ptr::null_mut());
 static IMAGE_PTR: AtomicPtr<LoadedImage> = AtomicPtr::new(ptr::null_mut());
 
 /// One published code range. All fields are atomic so a signal handler can
@@ -334,7 +329,34 @@ unsafe extern "C" fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
     0
 }
 
-unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
+/// AArch64 guest PCs are canonical user addresses. The last page and the
+/// non-canonical half of the 64-bit range can never hold translated code;
+/// a PC there means the register frame was corrupted (for example by a
+/// clone child exiting while its parent still holds a stale frame).
+fn guest_pc_in_range(pc: u64) -> bool {
+    let pc = untag_pc(pc);
+    const USER_MAX: u64 = 0x0000_7fff_ffff_ffff;
+    pc >= 0x1000 && pc <= USER_MAX - 0x1000
+}
+
+/// Re-enter the JIT with the register frame of the calling host thread.
+///
+/// The context comes from the callback argument (or this thread's TLS for a
+/// signal trampoline), never from a process-global pointer: with CLONE_VM a
+/// child would otherwise overwrite its parent's frame during `wait4`/`waitid`
+/// and the parent would resume with the child's PC (e.g. `0x7fffffffffff`).
+unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
+    let ctx_ptr = if ctx_ptr.is_null() {
+        sys::state::current_context()
+    } else {
+        ctx_ptr
+    };
+    if ctx_ptr.is_null() {
+        let msg = b"phoenix-emu: signal resume: no guest context\n";
+        signal_log(msg.as_ptr(), msg.len());
+        terminate_guest_thread();
+    }
+    set_current_context(ctx_ptr);
     // A signal handler returns via X30 (the synthetic restorer). Clear stale
     // software-RAS entries once, before entering its block.
     {
@@ -343,11 +365,16 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
     }
     loop {
         let jit = &mut *JIT_PTR.load(Ordering::Acquire);
-        let ctx = &mut *CTX_PTR.load(Ordering::Acquire);
+        let ctx = &mut *ctx_ptr;
+        if !guest_pc_in_range(ctx.pc) {
+            let msg = format!("phoenix-emu: signal resume: guest pc {:#x} outside guest range; terminating thread\n", ctx.pc);
+            signal_log(msg.as_ptr(), msg.len());
+            terminate_guest_thread();
+        }
         if ctx.pending_signal != 0 {
             let signo = ctx.pending_signal as i32;
             ctx.pending_signal = 0;
-            unsafe { sys::signal::deliver_pending_signal(ctx, signo) };
+            sys::signal::deliver_pending_signal(ctx, signo);
         }
         if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
             jit.invalidate_all();
@@ -356,8 +383,9 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
             // A guest signal handler or a clone child may start at a PC that
             // was never reached by normal dispatch; compile it here.
             if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, ctx.pc) {
-                eprintln!("phoenix-emu: signal resume: compile at {:#x}: {e}", ctx.pc);
-                std::process::exit(1);
+                let msg = format!("phoenix-emu: signal resume: compile at {:#x}: {e}\n", ctx.pc);
+                signal_log(msg.as_ptr(), msg.len());
+                terminate_guest_thread();
             }
         }
         match jit.enter(ctx) {
@@ -370,21 +398,40 @@ unsafe extern "C" fn resume_guest(_ctx: *mut CpuState) -> ! {
                 // A miss can follow a mapping-change flush or a newly created
                 // guest thread. Compile and retry instead of killing the task.
                 if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, pc) {
-                    eprintln!("phoenix-emu: signal resume: compile at {pc:#x}: {e}");
-                    std::process::exit(1);
+                    let msg = format!("phoenix-emu: signal resume: compile at {pc:#x}: {e}\n");
+                    signal_log(msg.as_ptr(), msg.len());
+                    terminate_guest_thread();
                 }
                 ctx.pc = pc;
             }
             ExitReason::Unsupported(op) => {
-                eprintln!(
-                    "phoenix-emu: signal resume: unsupported guest opcode {op:#010x} at {:#x}",
+                let msg = format!(
+                    "phoenix-emu: signal resume: unsupported guest opcode {op:#010x} at {:#x}\n",
                     ctx.pc
                 );
-                std::process::exit(1);
+                signal_log(msg.as_ptr(), msg.len());
+                terminate_guest_thread();
             }
         }
     }
-    std::process::exit(0)
+    exit_guest_thread(0)
+}
+
+/// Leave a guest thread without taking down unrelated guests. The initial
+/// thread must use `exit_group`: returning into the dispatcher after a host
+/// fault would re-execute the faulting instruction forever.
+fn exit_guest_thread(code: i32) -> ! {
+    let pid = unsafe { libc_syscall3(39, 0, 0, 0) }; // SYS_getpid
+    let tid = unsafe { libc_syscall3(186, 0, 0, 0) }; // SYS_gettid
+    if tid == pid {
+        unsafe { sys::raw::exit_group(code) }
+    } else {
+        unsafe { sys::raw::exit(code) }
+    }
+}
+
+fn terminate_guest_thread() -> ! {
+    exit_guest_thread(1)
 }
 
 /// Create a real host thread for a guest clone child. The thread gets its
@@ -433,15 +480,17 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState) -> i64 {
 /// Child half of a guest `clone`: give the new host thread its own register
 /// frame, GS base and current context before it re-enters JIT code.
 unsafe extern "C" fn clone_child_hook() -> i32 {
-    let parent = unsafe { &*(PHOENIX_CTX_ADDR as *const CpuState) };
+    // The child inherits the parent's thread-local context pointer even with
+    // CLONE_VM/CLONE_THREAD. A process-global pointer would be overwritten in
+    // shared memory and corrupt the parent's frame after the child exits.
+    let parent_ptr = sys::state::current_context();
+    let parent = unsafe { &*parent_ptr };
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
     let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed) % frames.len();
     let child_ptr = frames[slot] as *mut CpuState;
     let child = unsafe { &mut *child_ptr };
     *child = parent.clone();
     child.x[0] = 0; // clone returns 0 in the child
-    PHOENIX_CTX_ADDR = child_ptr as u64;
-    CTX_PTR.store(child_ptr, Ordering::Release);
     unsafe {
         let _ = set_gs_base(&*child_ptr);
     }
@@ -713,8 +762,6 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     let state_ptr = Box::into_raw(state_box);
     unsafe {
-        PHOENIX_CTX_ADDR = state_ptr as u64;
-        PHOENIX_STACK_END = image.stack_top + 1024 * 1024;
         if let Err(e) = set_gs_base(&*state_ptr) {
             eprintln!("phoenix-emu: arch_prctl(ARCH_SET_GS) failed: {e:?}");
             return 1;
@@ -754,8 +801,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     unsafe {
         (*jit_ptr).set_syscall_handler(syscall_shim);
         JIT_PTR.store(jit_ptr, Ordering::Release);
-    unsafe { PHOENIX_JIT_ADDR = jit_ptr as u64; }
-        CTX_PTR.store(state_ptr, Ordering::Release);
+        PHOENIX_JIT_ADDR = jit_ptr as u64;
     }
 
     // Run IFUNC resolvers as guest code before the main dispatch loop. Their
@@ -866,14 +912,6 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             // its `ret` back to the abort site instead.
             jit.clear_ras();
             unsafe { sys::signal::deliver_pending_signal(state, signo) };
-        }
-        let end = unsafe { PHOENIX_STACK_END };
-        if end != 0 {
-            for (i, v) in state.x.iter().enumerate() {
-                if *v == end {
-                    eprintln!("[stackend] after {at:#x} x{i}={end:#x} reason={reason:?}");
-                }
-            }
         }
         let next_pc = state.pc;
         trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
@@ -1316,6 +1354,18 @@ impl Options {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn resume_rejects_out_of_range_guest_pcs() {
+        // Typical guest text and a JSC compressed pointer are valid.
+        assert!(guest_pc_in_range(0x0000_7f12_3456_7000));
+        assert!(guest_pc_in_range(0x0000_0000_0040_1000));
+        assert!(guest_pc_in_range(0xf51b_0354));
+        // A stale clone-child frame after wait4/waitid must not reach the JIT.
+        assert!(!guest_pc_in_range(0x7fff_ffff_ffff));
+        assert!(!guest_pc_in_range(0));
+        assert!(!guest_pc_in_range(0xffff_8000_0000_0000));
+    }
 
     #[test]
     fn virtual_counter_is_monotonic() {
