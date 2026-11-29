@@ -11,7 +11,7 @@
 
 use crate::layout::{
     host_epoll_to_guest, guest_epoll_to_host, CloneArgs, GuestEpollEvent, GuestKernelSigAction,
-    GuestSigAction, GuestStat, HostEpollEvent,
+    GuestSigAction, GuestStat, GuestStatfs, HostEpollEvent, HostStatfs,
 };
 use crate::{exec, kvm, memory, raw, signal};
 use crate::state::{self, GuestArch};
@@ -33,12 +33,22 @@ fn is_fdcwd(fd: u64) -> bool { fd == AT_FDCWD || fd == u64::MAX }
 
 pub const GUEST_FSTAT_AARCH64: u64 = 80;
 
+/// AArch64 generic syscall numbers for the fastfetch set. x86-64 differs for
+/// every one of them except `getuid`/`getppid` values (102/110 on host).
+pub const GUEST_STATFS_AARCH64: u64 = 43;
+pub const GUEST_PIPE2_AARCH64: u64 = 59;
+pub const GUEST_GETPPID_AARCH64: u64 = 173;
+pub const GUEST_GETUID_AARCH64: u64 = 174;
+pub const GUEST_SOCKET_AARCH64: u64 = 198;
+pub const GUEST_STATX_AARCH64: u64 = 291;
+
 // Legacy x86-64 numbers. These are NOT valid for an AArch64 guest: in
 // asm-generic/unistd.h 232 is mincore, 233 is madvise and 291 is statx.
-// Kept only for source compatibility; map_syscall deliberately ignores them.
+// Kept only for source compatibility; map_syscall deliberately ignores the
+// first two. 291 is now mapped as AArch64 `statx`, not `epoll_create1`.
 pub const GUEST_EPOLL_WAIT_ALT: u64 = 232;
 pub const GUEST_EPOLL_CTL_ALT: u64 = 233;
-pub const GUEST_EPOLL_CREATE1_ALT: u64 = 291;
+pub const GUEST_EPOLL_CREATE1_ALT: u64 = GUEST_STATX_AARCH64;
 
 // phoenix-emu-ir already uses the correct AArch64 numbers for these two. The
 // aliases stay in the public API but are defined in terms of the IR constants
@@ -86,19 +96,15 @@ pub fn set_guest_process_info(exe: &str, args: &[String]) {
     *GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner()) = exe.as_bytes().to_vec();
 }
 
-fn virtual_content(path: &str) -> Option<Vec<u8>> {
-    if path == "/etc/ld.so.cache" {
-        // The host cache describes x86-64 libraries. Serve a generated cache
-        // of the AArch64 sysroot instead so ld.so resolves the same libc/libm
-        // the qemu reference does.
-        return Some(include_bytes!("../../../assets/ld.so.cache.aarch64").to_vec());
-    }
-    let text = match path {
+/// Paths that describe the guest rather than the host. They stay virtual even
+/// when the host has a file with the same name.
+fn guest_specific_procfs(path: &str) -> Option<Vec<u8>> {
+    match path {
         "/proc/self/cmdline" => {
-            return Some(GUEST_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            Some(GUEST_CMDLINE.lock().unwrap_or_else(|e| e.into_inner()).clone())
         }
         "/proc/self/exe" => {
-            return Some(GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner()).clone())
+            Some(GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner()).clone())
         }
         "/proc/self/maps" => {
             let exe = String::from_utf8_lossy(&GUEST_EXE.lock().unwrap_or_else(|e| e.into_inner())).to_string();
@@ -108,9 +114,33 @@ fn virtual_content(path: &str) -> Option<Vec<u8>> {
             if base != 0 && top > base {
                 out.push_str(&format!("{base:x}-{top:x} rw-p 00000000 00:00 0 [stack]\n"));
             }
-            out
+            Some(out.into_bytes())
         }
-        "/proc/self/auxv" => String::new(),
+        "/proc/self/auxv" => Some(Vec::new()),
+        _ => None,
+    }
+}
+
+/// Host procfs files whose contents are passed through verbatim. Guest VAs are
+/// host VAs in the flat memory backend, so a direct host read is what qemu
+/// with `-L` exposes to the guest. Fall back to synthetic values only when the
+/// host file is unavailable.
+fn host_procfs(path: &str) -> Option<Vec<u8>> {
+    if !matches!(path,
+        "/proc/version" | "/proc/cpuinfo" | "/proc/self/statm" | "/proc/self/stat"
+        | "/proc/meminfo" | "/proc/uptime"
+    ) {
+        return None;
+    }
+    match std::fs::read(path) {
+        Ok(v) if !v.is_empty() => Some(v),
+        _ => None,
+    }
+}
+
+fn synthetic_procfs(path: &str) -> Option<Vec<u8>> {
+    let text = match path {
+        "/proc/version" => "Linux version 0.0.0-phoenix-emu\n".to_string(),
         "/proc/cpuinfo" => {
             let flags = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb";
             let mut out = String::new();
@@ -121,13 +151,32 @@ fn virtual_content(path: &str) -> Option<Vec<u8>> {
             }
             out
         }
+        "/proc/self/statm" => "1 1 1 1 0 0 0\n".to_string(),
+        "/proc/self/stat" => "1 (phoenix-emu) S 0 0 0 0 -1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0\n".to_string(),
+        "/proc/meminfo" => "MemTotal:       32768 kB\nMemAvailable:   32768 kB\n".to_string(),
+        "/proc/uptime" => "0.00 0.00\n".to_string(),
         "/sys/devices/system/cpu/possible" => "0-15\n".to_string(),
         "/sys/devices/system/cpu/online" => "0-15\n".to_string(),
         "/sys/devices/system/cpu/present" => "0-15\n".to_string(),
-        "/proc/version" => "Linux version 6.6.0-aarch64\n".to_string(),
         _ => return None,
     };
     Some(text.into_bytes())
+}
+
+fn virtual_content(path: &str) -> Option<Vec<u8>> {
+    if path == "/etc/ld.so.cache" {
+        // The host cache describes x86-64 libraries. Serve a generated cache
+        // of the AArch64 sysroot instead so ld.so resolves the same libc/libm
+        // the qemu reference does.
+        return Some(include_bytes!("../../../assets/ld.so.cache.aarch64").to_vec());
+    }
+    if let Some(data) = guest_specific_procfs(path) {
+        return Some(data);
+    }
+    if let Some(data) = host_procfs(path) {
+        return Some(data);
+    }
+    synthetic_procfs(path)
 }
 
 /// What the dispatcher does with a guest syscall number.
@@ -154,6 +203,15 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::OPENAT => Translate { name: "openat" },
         g::CLOSE => Translate { name: "close" },
         GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
+        // AArch64 generic numbers for the fastfetch syscall set. Only the
+        // trivial scalar calls can be forwarded 1:1; `pipe2` uses a different
+        // x86-64 number and `statfs` needs a struct conversion.
+        GUEST_GETUID_AARCH64 => Forward { host_nr: raw::SYS_GETUID, name: "getuid" },
+        GUEST_GETPPID_AARCH64 => Forward { host_nr: raw::SYS_GETPPID, name: "getppid" },
+        GUEST_PIPE2_AARCH64 => Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" },
+        GUEST_SOCKET_AARCH64 => Forward { host_nr: raw::SYS_SOCKET, name: "socket" },
+        GUEST_STATX_AARCH64 => Forward { host_nr: raw::SYS_STATX, name: "statx" },
+        GUEST_STATFS_AARCH64 => Translate { name: "statfs" },
         // glibc unconditionally registers these at startup. We have no host
         // robust-list/rseq integration; accept the registration so startup is
         // quiet, and report rseq as unsupported without spamming the log.
@@ -274,6 +332,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "readlinkat" => handle_readlinkat(a),
             "brk" => handle_brk(a[0]),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
+            "statfs" => handle_statfs(a),
             "faccessat" => handle_faccessat(a),
             "newfstatat" => handle_newfstatat(a),
             "ioctl" => handle_ioctl(a),
@@ -354,32 +413,31 @@ unsafe fn handle_rw(fd: u64, buf: u64, len: u64, is_read: bool) -> i64 {
     }
 }
 
-/// Host `uname` has the same field layout but reports `x86_64`; overwrite the
-/// machine name so the guest sees an AArch64 system.
+/// Host `uname` has the same layout as AArch64 `struct utsname` (six 65-byte
+/// fields). Keep the host release/version/nodename so fastfetch reports the
+/// real kernel, and overwrite only `machine` with `aarch64` — exactly what
+/// qemu-aarch64 does. The old fake 6.6.0 release is gone.
+const UTSNAME_FIELD: usize = 65;
+const UTSNAME_MACHINE_OFF: usize = 4 * UTSNAME_FIELD;
+
+/// Patch a host `struct utsname` into the guest-visible form.
+fn patch_utsname_machine(buf: &mut [u8; 6 * UTSNAME_FIELD]) {
+    let off = UTSNAME_MACHINE_OFF;
+    buf[off..].fill(0);
+    buf[off..off + b"aarch64".len()].copy_from_slice(b"aarch64");
+}
+
 unsafe fn handle_uname(a: &[u64; 6]) -> i64 {
     if a[0] == 0 {
         return -(EFAULT as i64);
     }
-    let ret = raw::syscall1(raw::SYS_UNAME, a[0]);
+    let mut host = [0u8; 6 * UTSNAME_FIELD];
+    let ret = raw::syscall1(raw::SYS_UNAME, host.as_mut_ptr() as u64);
     if ret < 0 {
         return ret;
     }
-    // Build the guest-visible utsname explicitly. Forwarding the host
-    // syscall leaves x86-64 strings and the host kernel release in the guest
-    // buffer; writing "aarch64" at 130 clobbers `release`, which made guest
-    // see "Kernel v0.0.0". All five fields are 65 bytes in both ABIs, machine
-    // is at offset 4 * 65 = 260.
-    let mut buf = [0u8; 5 * 65];
-    for (off, text) in [
-        (0usize, b"Linux".as_slice()),
-        (65, b"phoenix-emu".as_slice()),
-        (130, b"6.6.0".as_slice()),
-        (195, b"#1 SMP PREEMPT".as_slice()),
-        (260, b"aarch64".as_slice()),
-    ] {
-        buf[off..off + text.len()].copy_from_slice(text);
-    }
-    if memory::write_guest(a[0], buf.as_ptr(), buf.len()) != 0 {
+    patch_utsname_machine(&mut host);
+    if memory::write_guest(a[0], host.as_ptr(), host.len()) != 0 {
         return -(EFAULT as i64);
     }
     ret
@@ -570,6 +628,39 @@ unsafe fn handle_fstat(fd: i32, out: u64) -> i64 {
     };
     let g = host_stat_to_guest(&h);
     if memory::write_guest(out, &g as *const GuestStat as *const u8, core::mem::size_of::<GuestStat>()) != 0 {
+        return -(EFAULT as i64);
+    }
+    0
+}
+
+/// AArch64 `statfs`: the kernel structs have identical field offsets on both
+/// architectures, but go through an explicit conversion so signedness and any
+/// future ABI drift are handled in one place (as qemu-user does).
+unsafe fn handle_statfs(a: &[u64; 6]) -> i64 {
+    if a[1] == 0 {
+        return -(EFAULT as i64);
+    }
+    let mut h = HostStatfs::default();
+    let ret = raw::syscall2(raw::SYS_STATFS, a[0], &mut h as *mut HostStatfs as u64);
+    if ret < 0 {
+        return ret;
+    }
+    let g = GuestStatfs {
+        f_type: h.f_type as u64,
+        f_bsize: h.f_bsize as u64,
+        f_blocks: h.f_blocks,
+        f_bfree: h.f_bfree,
+        f_bavail: h.f_bavail,
+        f_files: h.f_files,
+        f_ffree: h.f_ffree,
+        f_fsid: h.f_fsid,
+        f_namelen: h.f_namelen as u64,
+        f_frsize: h.f_frsize as u64,
+        f_flags: h.f_flags as u64,
+        f_spare: h.f_spare.map(|v| v as u64),
+    };
+    let bytes = core::mem::size_of::<GuestStatfs>();
+    if memory::write_guest(a[1], &g as *const GuestStatfs as *const u8, bytes) != 0 {
         return -(EFAULT as i64);
     }
     0
@@ -1165,7 +1256,7 @@ mod tests {
     }
 
     #[test]
-    fn uname_is_translated_and_procfs_is_virtualized_cpu() {
+    fn uname_is_translated_and_guest_procfs_stays_virtual() {
         assert_eq!(
             map_syscall(g::UNAME),
             Some(SyscallAction::Translate { name: "uname" })
@@ -1176,14 +1267,49 @@ mod tests {
             b"/app/ai.opencode\0--flag\0"
         );
         assert_eq!(virtual_content("/proc/self/exe").unwrap(), b"/app/ai.opencode");
-        let cpu = String::from_utf8(virtual_content("/proc/cpuinfo").unwrap()).unwrap();
-        assert!(cpu.contains("ARMv8") && cpu.contains("atomics"));
-        assert_eq!(cpu.matches("processor\t:").count(), 16, "guest must see 16 CPUs like qemu");
+        assert_eq!(virtual_content("/proc/self/maps").unwrap(),
+                   b"00400000-00439000 r-xp 00000000 00:00 0 /app/ai.opencode\n");
+        assert_eq!(virtual_content("/proc/self/auxv").unwrap(), b"");
         assert_eq!(virtual_content("/sys/devices/system/cpu/online").unwrap(), b"0-15\n");
-        assert!(virtual_content("/proc/self/statm").is_none(), "statm stays on host");
-        let ver = String::from_utf8(virtual_content("/proc/version").unwrap()).unwrap();
-        assert!(ver.contains("aarch64"));
         assert!(virtual_content("/etc/passwd").is_none());
+    }
+
+    #[test]
+    fn host_procfs_is_passed_through_to_the_guest() {
+        for path in ["/proc/version", "/proc/cpuinfo", "/proc/self/statm",
+                     "/proc/self/stat", "/proc/meminfo", "/proc/uptime"] {
+            let guest = virtual_content(path);
+            assert!(guest.is_some(), "virtual file missing: {path}");
+            if let Ok(host) = std::fs::read(path) {
+                if !host.is_empty() {
+                    assert_eq!(guest.unwrap(), host, "host passthrough failed: {path}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn virtual_proc_version_uses_the_real_host_release() {
+        let ver = String::from_utf8(virtual_content("/proc/version").unwrap()).unwrap();
+        assert!(ver.starts_with("Linux version "), "got: {ver}");
+        assert!(!ver.contains("6.6.0"), "stale fake release leaked: {ver}");
+        if let Ok(host) = std::fs::read_to_string("/proc/version") {
+            assert_eq!(ver.trim_end(), host.trim_end());
+        }
+    }
+
+    #[test]
+    fn uname_keeps_host_release_and_only_overrides_machine() {
+        let mut uts = [0u8; 6 * UTSNAME_FIELD];
+        let off = UTSNAME_MACHINE_OFF;
+        uts[..off].copy_from_slice(b"Linux\0server\07.3.3-1-cachyos\0#1 SMP PREEMPT\0");
+        uts[off..off + 6].copy_from_slice(b"x86_64");
+        patch_utsname_machine(&mut uts);
+        let s = String::from_utf8_lossy(&uts);
+        assert!(s.contains("7.3.3-1-cachyos"));
+        assert!(!s.contains("x86_64"));
+        assert!(s.contains("aarch64"));
+        assert!(!s.contains("6.6.0"));
     }
 
     #[test]
@@ -1241,7 +1367,10 @@ mod tests {
         // x86-64 numbers collide with aarch64 mincore/madvise/statx.
         assert_eq!(map_syscall(GUEST_EPOLL_WAIT_ALT), None);
         assert_eq!(map_syscall(GUEST_EPOLL_CTL_ALT), Some(SyscallAction::Translate { name: "madvise" }));
-        assert_eq!(map_syscall(GUEST_EPOLL_CREATE1_ALT), None);
+        // 291 is AArch64 statx; the old x86-64 epoll_create1 alias must not be
+        // treated as epoll_create1 any more.
+        assert_eq!(map_syscall(GUEST_EPOLL_CREATE1_ALT),
+                   Some(SyscallAction::Forward { host_nr: raw::SYS_STATX, name: "statx" }));
     }
 
     #[test]
@@ -1253,6 +1382,23 @@ mod tests {
         assert_eq!(map_syscall(101), Some(SyscallAction::Forward { host_nr: raw::SYS_NANOSLEEP, name: "nanosleep" }));
         assert_eq!(map_syscall(115), Some(SyscallAction::Forward { host_nr: raw::SYS_CLOCK_NANOSLEEP, name: "clock_nanosleep" }));
         assert_eq!(map_syscall(124), Some(SyscallAction::Forward { host_nr: raw::SYS_SCHED_YIELD, name: "sched_yield" }));
+    }
+
+    #[test]
+    fn fastfetch_syscalls_use_explicit_host_numbers() {
+        let pairs = [
+            (GUEST_GETUID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETUID, name: "getuid" })),
+            (GUEST_GETPPID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETPPID, name: "getppid" })),
+            (GUEST_PIPE2_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" })),
+            (GUEST_SOCKET_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_SOCKET, name: "socket" })),
+            (GUEST_STATX_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_STATX, name: "statx" })),
+            (GUEST_STATFS_AARCH64, Some(SyscallAction::Translate { name: "statfs" })),
+        ];
+        for (guest, expected) in pairs {
+            assert_eq!(map_syscall(guest), expected, "nr={guest}");
+        }
+        assert_eq!(raw::SYS_PIPE2, 293, "x86-64 pipe2 is 293, not 59");
+        assert_eq!(raw::SYS_STATFS, 137, "x86-64 statfs is 137, fstatfs is 138");
     }
 
     #[test]

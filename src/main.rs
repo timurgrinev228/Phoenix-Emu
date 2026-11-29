@@ -13,7 +13,6 @@ use sys::{
 use std::collections::HashMap;
 use std::fs;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
@@ -126,7 +125,14 @@ fn parse_args() -> Result<Options, String> {
 fn print_help() {
     println!("Phoenix-Emu — pure-Rust AArch64 user-mode emulator");
     println!();
-    println!("Usage: phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]");
+    println!("Usage: phoenix-emu [--cores N] [--ram M] [--quiet] <target.AppImage | target_arm64_elf> [args...]");
+    println!("   or: phoenix-emu [options] -- <aarch64_binary> [args...]");
+    println!();
+    println!("Example:");
+    println!("  phoenix-emu --quiet -- /path/to/aarch64-binary --version");
+    println!();
+    println!("The guest binary must be AArch64. An x86-64 /bin/fastfetch from the");
+    println!("host will not run; use an AArch64 build (e.g. fastfetch-linux-aarch64).");
     println!();
     println!("Options:");
     println!("  --cores N   Limit guest CPUs via cgroups v2 + sched_setaffinity");
@@ -1221,14 +1227,10 @@ fn main() {
     VERBOSE.store(!opts.quiet, Ordering::Relaxed);
     TRACE_BLOCKS.store(opts.trace_blocks, Ordering::Relaxed);
 
-    // Ordinary binaries are executed natively with their arguments intact.
-    if !is_aarch64_elf(&target) {
-        trace!("native exec: {} {:?}", target.display(), opts.args);
-        let error = std::process::Command::new(&target).args(&opts.args).exec();
-        eprintln!("phoenix-emu: cannot execute {}: {error}", target.display());
-        std::process::exit(1);
-    }
-
+    // Every target passed to the emulator is treated as AArch64 guest code.
+    // Never exec an x86-64 host binary: this tool is an emulator, not a
+    // passthrough launcher. A non-AArch64 ELF will be rejected by the loader
+    // with a clear diagnostic below, which is the correct behaviour.
     trace!("guest: {} {:?}", target.display(), opts.args);
     // AArch64 dynamic loaders need to find guest libraries, not host x86-64
     // ones. The cross sysroot installed on this machine is a useful fallback.

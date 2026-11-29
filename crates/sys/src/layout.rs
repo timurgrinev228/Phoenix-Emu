@@ -240,6 +240,57 @@ const _: () = assert!(offset_of!(GuestStat, st_blksize) == 56);
 const _: () = assert!(offset_of!(GuestStat, st_blocks) == 64);
 
 // ---------------------------------------------------------------------------
+// struct statfs
+// ---------------------------------------------------------------------------
+
+/// AArch64 `struct statfs` (`asm-generic/statfs.h`, `__NR3264_statfs`).
+/// All words are 64-bit; `f_fsid` is `__kernel_fsid_t` (two 32-bit values).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct GuestStatfs {
+    pub f_type: u64,
+    pub f_bsize: u64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: u64,
+    pub f_frsize: u64,
+    pub f_flags: u64,
+    pub f_spare: [u64; 4],
+}
+const _: () = assert!(size_of::<GuestStatfs>() == 120);
+const _: () = assert!(offset_of!(GuestStatfs, f_fsid) == 56);
+const _: () = assert!(offset_of!(GuestStatfs, f_namelen) == 64);
+const _: () = assert!(offset_of!(GuestStatfs, f_spare) == 88);
+
+/// x86-64 `struct statfs` (`asm/statfs.h`). `f_type`, `f_bsize`, `f_namelen`,
+/// `f_frsize`, `f_flags` and `f_spare` are `long`, i.e. 64-bit; block counts
+/// are `u64`. Same field offsets as [`GuestStatfs`], but conversion is done
+/// field-by-field so a future ABI difference cannot be silently forwarded.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostStatfs {
+    pub f_type: i64,
+    pub f_bsize: i64,
+    pub f_blocks: u64,
+    pub f_bfree: u64,
+    pub f_bavail: u64,
+    pub f_files: u64,
+    pub f_ffree: u64,
+    pub f_fsid: [i32; 2],
+    pub f_namelen: i64,
+    pub f_frsize: i64,
+    pub f_flags: i64,
+    pub f_spare: [i64; 4],
+}
+const _: () = assert!(size_of::<HostStatfs>() == 120);
+const _: () = assert!(offset_of!(HostStatfs, f_fsid) == 56);
+const _: () = assert!(offset_of!(HostStatfs, f_namelen) == 64);
+
+// ---------------------------------------------------------------------------
 // epoll_event
 // ---------------------------------------------------------------------------
 

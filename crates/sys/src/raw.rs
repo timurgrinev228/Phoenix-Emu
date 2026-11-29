@@ -48,6 +48,17 @@ pub const SYS_GETRUSAGE: u64 = 98;
 pub const SYS_MSYNC: u64 = 26;
 pub const SYS_PROCESS_VM_READV: u64 = 310;
 pub const SYS_GETPID: u64 = 39;
+/// x86-64 `getuid` / `getppid` (`unistd_64.h` 102 / 110); AArch64 uses 174 / 173.
+pub const SYS_GETUID: u64 = 102;
+pub const SYS_GETPPID: u64 = 110;
+/// x86-64 `pipe2` is **293** (`unistd_64.h`). 59 is `execve`; AArch64 `pipe2`
+/// is 59, so the two architectures collide and must not be forwarded 1:1.
+pub const SYS_PIPE2: u64 = 293;
+/// x86-64 `socket` / `statfs` / `statx` (41 / 137 / 332). AArch64 generic
+/// numbers are 198 / 43 / 291; 138 is `fstatfs`, not `statfs`.
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_STATFS: u64 = 137;
+pub const SYS_STATX: u64 = 332;
 pub const SYS_CLONE: u64 = 56;
 pub const SYS_EXECVE: u64 = 59;
 pub const SYS_EXIT: u64 = 60;
@@ -121,6 +132,11 @@ pub unsafe fn syscall0(nr: u64) -> i64 {
 #[inline(always)]
 pub unsafe fn syscall1(nr: u64, a0: u64) -> i64 {
     syscall6(nr, a0, 0, 0, 0, 0, 0)
+}
+
+#[inline(always)]
+pub unsafe fn syscall2(nr: u64, a0: u64, a1: u64) -> i64 {
+    syscall6(nr, a0, a1, 0, 0, 0, 0)
 }
 
 #[inline(always)]
