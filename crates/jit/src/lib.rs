@@ -189,6 +189,33 @@ fn decode_exit(info: ExitInfo) -> ExitReason {
     }
 }
 
+/// Opt-in trace for the `0x7fffffffffff` / all-ones PC seen in fastfetch.
+/// Off by default so a normal guest run stays silent.
+fn debug_bad_exit(reason: &ExitReason, state: &CpuState) {
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_none() {
+        return;
+    }
+    let pc = match reason {
+        ExitReason::Miss(pc) | ExitReason::BlockEnd(pc) => *pc,
+        _ => return,
+    };
+    if pc != 0x7fff_ffff_ffff && pc != u64::MAX && pc != u32::MAX as u64 {
+        return;
+    }
+    let word = if state.pc != 0 {
+        unsafe { std::ptr::read_unaligned(state.pc as *const u32) }
+    } else {
+        0
+    };
+    eprintln!("[badpc] reason={reason:?} block_pc={:#x} insn={word:#010x}", state.pc);
+    for (i, value) in state.x.iter().enumerate() {
+        if *value == pc || *value == u64::MAX || *value == u32::MAX as u64 {
+            eprintln!("[badpc]   x{i}={value:#x}");
+        }
+    }
+    eprintln!("[badpc]   lr={:#x} sp={:#x}", state.x[30], state.sp);
+}
+
 /// Emitter invariant: one IR instruction advances the guest PC by 4 bytes.
 /// Cached blobs do not carry `fallthrough_pc`, so recompute it here instead of
 /// silently reporting the block start (which would break caller fallthrough).
@@ -534,6 +561,12 @@ impl Jit {
 
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
+        let reason = self.enter_inner(state);
+        debug_bad_exit(&reason, state);
+        reason
+    }
+
+    fn enter_inner(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
         if !self.is_native_only(pc) {
         if let Some(block) = self.translator_blocks.get(&pc).cloned() {

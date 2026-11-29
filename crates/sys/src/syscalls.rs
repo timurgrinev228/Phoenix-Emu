@@ -1042,6 +1042,17 @@ unsafe fn handle_brk(request: u64) -> i64 {
     b.cur as i64
 }
 
+/// Host-visible clone flags. CLONE_SETTLS must never reach the kernel: the
+/// guest TLS pointer is a guest virtual address, not a valid host FS base.
+/// CLONE_VFORK cannot be honoured either, because the host-thread emulation
+/// has no way to suspend the parent until the child execs or exits.
+const CLONE_VFORK: u64 = 0x0000_4000;
+const CLONE_SETTLS: u64 = 0x0008_0000;
+
+fn host_clone_flags(flags: u64) -> u64 {
+    flags & !(CLONE_VFORK | CLONE_SETTLS)
+}
+
 unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // AArch64: (flags, stack, ptid, tls, ctid); x86-64: (ctid, tls) swapped.
     let x = crate::layout::clone_args_x86([a[0], a[1], a[2], a[3], a[4]]);
@@ -1057,7 +1068,9 @@ unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // stack, so the child must switch back before leaving this helper.
     let host_rsp: u64;
     core::arch::asm!("mov {}, rsp", out(reg) host_rsp);
-    let ret = raw::syscall5(raw::SYS_CLONE, x[0], x[1], x[2], x[3], x[4]);
+    // Pass a zero TLS argument too: with CLONE_SETTLS cleared the kernel
+    // ignores it, but a guest pointer must never appear in a host syscall.
+    let ret = raw::syscall5(raw::SYS_CLONE, x[0] & !CLONE_SETTLS, x[1], x[2], x[3], 0);
     if ret == 0 {
         // Give the new guest thread its own state before we re-enter the
         // shared block: the embedder copies CpuState, installs a fresh GS base
@@ -1085,7 +1098,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     // CLONE_VFORK children rely on the parent being suspended until exec/exit;
     // the host-thread emulation cannot provide that yet. Report ENOSYS so
     // glibc falls back to its plain vfork path.
-    if args.flags & 0x0000_4000 != 0 {
+    if args.flags & CLONE_VFORK != 0 {
         return -(ENOSYS as i64);
     }
     // A real host clone with CLONE_VM leaves the child sharing glibc's heap
@@ -1120,7 +1133,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     // The guest TLS pointer is a guest virtual address, not a valid host FS
     // base. Letting the host apply CLONE_SETTLS would break libc in the child;
     // keep the guest value in CpuState.tpidr_el0 instead.
-    args.flags &= !0x0008_0000; // CLONE_SETTLS
+    args.flags = host_clone_flags(args.flags);
     crate::state::clone_begin();
     let mut nr = raw::SYS_CLONE3 as i64;
     let ret: i64;
@@ -1176,6 +1189,13 @@ fn log_unsupported_name(nr: u64, name: &str) {
 mod tests {
     use super::*;
     use ir::syscalls as g;
+
+    #[test]
+    fn host_clone_never_receives_guest_tls_or_vfork() {
+        let flags = CLONE_SETTLS | CLONE_VFORK | 0x0010_0000 /* CLONE_THREAD */;
+        assert_eq!(host_clone_flags(flags), 0x0010_0000);
+        assert_eq!(host_clone_flags(0x0001_0000 /* CLONE_VM */), 0x0001_0000);
+    }
 
     #[test]
     fn getcwd_is_forwarded_to_the_host() {
@@ -1349,16 +1369,44 @@ mod tests {
                      "/proc/self/stat", "/proc/meminfo", "/proc/uptime"] {
             let guest = virtual_content(path);
             assert!(guest.is_some(), "virtual file missing: {path}");
+            let guest = guest.unwrap();
             if let Ok(host) = std::fs::read(path) {
                 if !host.is_empty() {
                     // cpuinfo/uptime contain live values that change between
                     // reads; the first line is enough to prove passthrough.
-                    fn first_line(b: &[u8]) -> &[u8] {
-                        let n = b.iter().position(|&c| c == b'\n').map_or(b.len(), |i| i + 1);
-                        &b[..n]
+                    // /proc/self/stat is a single line whose later fields
+                    // (guest_time, delay counters) live-update even between
+                    // two reads of the same process, so compare only its
+                    // stable pid/comm/state prefix.
+                    fn prefix(b: &[u8], fields: usize) -> &[u8] {
+                        let mut seen = 0;
+                        let mut end = 0;
+                        // The comm field is parenthesised and may contain
+                        // spaces, so skip to its closing ')' first.
+                        if let Some(close) = b.iter().position(|&c| c == b')') {
+                            seen = 2;
+                            end = close + 1;
+                        }
+                        for (i, &c) in b[end..].iter().enumerate() {
+                            if c.is_ascii_whitespace() {
+                                seen += 1;
+                                if seen > fields {
+                                    return &b[..end + i];
+                                }
+                            }
+                        }
+                        b
                     }
-                    assert_eq!(first_line(&guest.unwrap()), first_line(&host),
-                               "host passthrough failed: {path}");
+                    fn first_line(v: &[u8]) -> &[u8] {
+                        let n = v.iter().position(|&c| c == b'\n').map_or(v.len(), |i| i + 1);
+                        &v[..n]
+                    }
+                    let (a, b) = if path == "/proc/self/stat" {
+                        (prefix(&guest, 3), prefix(&host, 3))
+                    } else {
+                        (first_line(&guest), first_line(&host))
+                    };
+                    assert_eq!(a, b, "host passthrough failed: {path}");
                 }
             }
         }
