@@ -163,6 +163,10 @@ pub fn decode_one(word: u32, pc: u64) -> IrOp {
 }
 
 fn decode_mops(word: u32) -> Option<IrOp> {
+    // Bit 26 distinguishes the `cpyfp`/`setp` forms (0x19...) from the
+    // `cpyp`/`setgp` forms (0x1d...) emitted by glibc's Memcpy.S.
+    // They share operands and post-increment semantics for our purposes.
+    let word = word & !(1u32 << 26);
     // `cpyfp [xD]!, [xN]!, xM!` (0x19010443 in glibc's memcpyfp path).
     if (word & 0xff80_f000) == 0x1900_0000 {
         // bit 14 selects the mid-sequence form (`cpyfm`), which merely
@@ -3015,6 +3019,9 @@ mod mops_tests {
     #[test]
     fn mops_copy_and_whilelo_decode() {
         assert!(matches!(decode_mops(0x1901_0443),
+            Some(IrOp::Cpyfp { dst: 3, src: 1, count: 2 })));
+        // cpyp: same operands as cpyfp with bit 24 set (glibc Memcpy.S).
+        assert!(matches!(decode_mops(0x1d01_0443),
             Some(IrOp::Cpyfp { dst: 3, src: 1, count: 2 })));
         assert!(matches!(decode_mops(0x1981_0443), Some(IrOp::Nop)));
         assert!(matches!(decode_mops(0x19c1_4443), Some(IrOp::Setm { .. })));
