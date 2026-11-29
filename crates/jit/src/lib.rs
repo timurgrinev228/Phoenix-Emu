@@ -189,7 +189,15 @@ fn decode_exit(info: ExitInfo) -> ExitReason {
     }
 }
 
-/// Opt-in trace for the `0x7fffffffffff` / all-ones PC seen in fastfetch.
+/// AArch64 code stores `-1` in LR when there is no return address (typically
+/// after a failed execve in a spawned child). A `blr x30` on that sentinel
+/// means "this thread is done", not "compile code at the sentinel address".
+fn is_termination_sentinel(pc: u64) -> bool {
+    pc == u64::MAX || pc == 0xffff_ffff || pc == 0x7fff_ffff_ffff
+        || (pc >= 0xffff_0000 && pc <= 0xffff_ffff)
+}
+
+/// Opt-in trace for implausible guest PCs (`0x7fffffffffff`, `0x4`, ...).
 /// Off by default so a normal guest run stays silent.
 fn debug_bad_exit(reason: &ExitReason, state: &CpuState) {
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_none() {
@@ -199,7 +207,8 @@ fn debug_bad_exit(reason: &ExitReason, state: &CpuState) {
         ExitReason::Miss(pc) | ExitReason::BlockEnd(pc) => *pc,
         _ => return,
     };
-    if pc != 0x7fff_ffff_ffff && pc != u64::MAX && pc != u32::MAX as u64 {
+    const USER_MAX: u64 = 0x0000_7fff_ffff_ffff;
+    if pc >= 0x1000 && pc <= USER_MAX - 0x1000 {
         return;
     }
     let word = if state.pc != 0 {
@@ -209,9 +218,10 @@ fn debug_bad_exit(reason: &ExitReason, state: &CpuState) {
     };
     let tid = unsafe { sys::raw::syscall0(sys::raw::SYS_GETTID) };
     let last_syscall = sys::state::last_syscall();
+    let last_ret = sys::state::last_syscall_result();
     let thread = std::thread::current();
     eprintln!(
-        "[badpc] reason={reason:?} block_pc={:#x} insn={word:#010x} tid={tid} thread={:?} last_syscall={last_syscall}",
+        "[badpc] reason={reason:?} block_pc={:#x} insn={word:#010x} tid={tid} thread={:?} last_syscall={last_syscall} last_ret={last_ret}",
         state.pc,
         thread.name()
     );
@@ -566,7 +576,12 @@ impl Jit {
 
     /// Enter the block whose start equals `state.pc`.
     pub fn enter(&mut self, state: &mut CpuState) -> ExitReason {
-        let reason = self.enter_inner(state);
+        let reason = match self.enter_inner(state) {
+            // `blr x30` with LR == -1 after a failed execve: end this guest
+            // thread cleanly instead of trying to compile a bogus PC.
+            ExitReason::Miss(pc) if is_termination_sentinel(pc) => ExitReason::Stop,
+            other => other,
+        };
         debug_bad_exit(&reason, state);
         reason
     }

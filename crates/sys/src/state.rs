@@ -149,17 +149,31 @@ pub fn sigreturn_context() -> *mut CpuState {
 /// everything else with a host RIP outside JIT code is a real host fault.
 static GUEST_RAISED_SIGNAL: AtomicI32 = AtomicI32::new(0);
 
-/// Last guest syscall number, kept for JIT fault diagnostics.
-static LAST_SYSCALL: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Last guest syscall number/result, per host thread, for JIT fault traces.
+/// A process-global value mixes unrelated guest threads and clone children.
+thread_local! {
+    static LAST_SYSCALL: Cell<u64> = const { Cell::new(u64::MAX) };
+    static LAST_SYSCALL_RET: Cell<i64> = const { Cell::new(0) };
+}
 
 #[inline]
 pub fn note_syscall(nr: u64) {
-    LAST_SYSCALL.store(nr, Ordering::Relaxed);
+    LAST_SYSCALL.with(|c| c.set(nr));
+}
+
+#[inline]
+pub fn note_syscall_result(ret: i64) {
+    LAST_SYSCALL_RET.with(|c| c.set(ret));
 }
 
 #[inline]
 pub fn last_syscall() -> u64 {
-    LAST_SYSCALL.load(Ordering::Relaxed)
+    LAST_SYSCALL.with(|c| c.get())
+}
+
+#[inline]
+pub fn last_syscall_result() -> i64 {
+    LAST_SYSCALL_RET.with(|c| c.get())
 }
 
 #[inline]

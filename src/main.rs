@@ -336,6 +336,11 @@ unsafe extern "C" fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
 fn guest_pc_in_range(pc: u64) -> bool {
     let pc = untag_pc(pc);
     const USER_MAX: u64 = 0x0000_7fff_ffff_ffff;
+    // The top 64 KiB of the low 32-bit range is the `-1`/LR sentinel area;
+    // no guest text is mapped there.
+    if pc >= 0xffff_0000 && pc <= 0xffff_ffff {
+        return false;
+    }
     pc >= 0x1000 && pc <= USER_MAX - 0x1000
 }
 
@@ -400,7 +405,19 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                 // loop-top guard only sees ctx.pc, so validate the raw miss
                 // PC before compiling it.
                 if !guest_pc_in_range(pc) {
-                    let msg = format!("phoenix-emu: signal resume: bad miss pc {pc:#x}; terminating thread\n");
+                    let tid = sys::raw::syscall0(sys::raw::SYS_GETTID);
+                    let mut msg = format!(
+                        "phoenix-emu: signal resume: bad miss pc {pc:#x}; terminating thread tid={tid} last_syscall={} last_ret={} block_pc={:#x} lr={:#x} sp={:#x}\n",
+                        sys::state::last_syscall(),
+                        sys::state::last_syscall_result(),
+                        ctx.pc,
+                        ctx.x[30],
+                        ctx.sp
+                    );
+                    for (i, value) in ctx.x.iter().enumerate() {
+                        msg.push_str(&format!(" x{i}={value:#x}"));
+                    }
+                    msg.push('\n');
                     signal_log(msg.as_ptr(), msg.len());
                     terminate_guest_thread();
                 }
@@ -665,10 +682,13 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
 fn untag_pc(pc: GuestVaddr) -> GuestVaddr {
     if pc >> 56 != 0 {
         pc & 0x00ff_ffff_ffff_ffff
-    } else if pc <= 0xffff_ffff && pc >> 24 >= 0x80 {
+    } else if pc <= 0xffff_ffff && pc >> 24 >= 0x80 && pc != 0xffff_ffff {
         // JSC compressed code pointers carry only the low 32 bits of a guest
         // address; the upper bits come from the JIT arena base (0x7ffff000...
         // with ASLR disabled). 0xf51b0354 -> 0x7ffff51b0354.
+        // 0xffffffff is `-1`, not a code pointer: AArch64 code uses it as a
+        // "no return address" sentinel in LR. Expanding it produced the bogus
+        // 0x7fffffffffff PC in fastfetch's vfork/execve path.
         pc | 0x0000_7fff_f000_0000
     } else {
         pc
@@ -1374,6 +1394,8 @@ mod tests {
         assert!(!guest_pc_in_range(0x7fff_ffff_ffff));
         assert!(!guest_pc_in_range(untag_pc(0x7fff_ffff_ffff)));
         assert!(!guest_pc_in_range(untag_pc(u64::MAX)));
+        assert_eq!(untag_pc(0xffff_ffff), 0xffff_ffff, "-1 must stay a sentinel");
+        assert!(!guest_pc_in_range(0xffff_ffff));
         assert!(!guest_pc_in_range(0));
         assert!(!guest_pc_in_range(0xffff_8000_0000_0000));
     }

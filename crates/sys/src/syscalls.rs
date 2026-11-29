@@ -63,6 +63,9 @@ pub const GUEST_DUP3_AARCH64: u64 = 24;
 pub const GUEST_PPOLL_AARCH64: u64 = 73;
 pub const GUEST_WAITID_AARCH64: u64 = 95;
 pub const GUEST_WAIT4_AARCH64: u64 = 260;
+/// AArch64 generic file-I/O numbers that differ from the x86-64 host.
+pub const GUEST_PREAD64_AARCH64: u64 = 67;
+pub const GUEST_PWRITE64_AARCH64: u64 = 68;
 
 // Legacy x86-64 numbers. These are NOT valid for an AArch64 guest: in
 // asm-generic/unistd.h 232 is mincore, 233 is madvise and 291 is statx.
@@ -251,6 +254,8 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_PPOLL_AARCH64 => Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" },
         GUEST_WAITID_AARCH64 => Forward { host_nr: raw::SYS_WAITID, name: "waitid" },
         GUEST_WAIT4_AARCH64 => Forward { host_nr: raw::SYS_WAIT4, name: "wait4" },
+        GUEST_PREAD64_AARCH64 => Forward { host_nr: raw::SYS_PREAD64, name: "pread64" },
+        GUEST_PWRITE64_AARCH64 => Forward { host_nr: raw::SYS_PWRITE64, name: "pwrite64" },
         GUEST_STATFS_AARCH64 => Translate { name: "statfs" },
         // glibc unconditionally registers these at startup. We have no host
         // robust-list/rseq integration; accept the registration so startup is
@@ -328,6 +333,7 @@ pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
         c.x[0], c.x[1], c.x[2], c.x[3], c.x[4], c.x[5],
     ];
     let ret = dispatch_inner(c, nr, &a);
+    state::note_syscall_result(ret);
     // AArch64 Linux: errors are negative errno values in X0. NZCV is
     // untouched; the carry flag is not part of the error convention.
     c.x[0] = ret as u64;
@@ -1552,6 +1558,12 @@ mod tests {
             (GUEST_PPOLL_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" })),
             (GUEST_WAITID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_WAITID, name: "waitid" })),
             (GUEST_WAIT4_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_WAIT4, name: "wait4" })),
+            (GUEST_PREAD64_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PREAD64, name: "pread64" })),
+            (GUEST_PWRITE64_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PWRITE64, name: "pwrite64" })),
+            (g::LSEEK, Some(SyscallAction::Forward { host_nr: raw::SYS_LSEEK, name: "lseek" })),
+            (g::READV, Some(SyscallAction::Forward { host_nr: raw::SYS_READV, name: "readv" })),
+            (g::WRITEV, Some(SyscallAction::Forward { host_nr: raw::SYS_WRITEV, name: "writev" })),
+            (g::GETRUSAGE, Some(SyscallAction::Forward { host_nr: raw::SYS_GETRUSAGE, name: "getrusage" })),
         ];
         for (guest, expected) in pairs {
             assert_eq!(map_syscall(guest), expected, "nr={guest}");

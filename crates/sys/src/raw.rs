@@ -15,6 +15,9 @@ pub const SYS_READ: u64 = 0;
 /// x86-64 `uname`; AArch64 guest number is 160.
 pub const SYS_UNAME: u64 = 63;
 pub const SYS_WRITE: u64 = 1;
+/// x86-64 `pread64` / `pwrite64`; AArch64 generic numbers are 67 / 68.
+pub const SYS_PREAD64: u64 = 17;
+pub const SYS_PWRITE64: u64 = 18;
 pub const SYS_READV: u64 = 19;
 pub const SYS_WRITEV: u64 = 20;
 pub const SYS_OPENAT: u64 = 257;
