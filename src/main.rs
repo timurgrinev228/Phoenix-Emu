@@ -627,9 +627,7 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
     // whole guest window to the vendored translator instead of trapping.
     // PHOENIX_TRANSLATOR_ALL routes every block through the vendored backend so we
     // can A/B test our own decoder/emitter without changing the default path.
-    if block.ops.iter().any(|op| matches!(op, ir::IrOp::AtomicRmw { .. }))
-        && std::env::var_os("PHOENIX_EMU_NO_LSE_TRANSLATOR").is_none()
-    {
+    if block.ops.iter().any(|op| matches!(op, ir::IrOp::AtomicRmw { .. })) {
         FORCE_TRANSLATOR.store(true, Ordering::Relaxed);
     }
     if !jit.is_native_only(pc)
