@@ -181,8 +181,8 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
     };
 
     let mut new_argv: Vec<std::ffi::CString> = Vec::with_capacity(argv.len() + 2);
-    new_argv.push(self_c);
-    new_argv.push(target_c);
+    new_argv.push(self_c.clone());
+    new_argv.push(target_c.clone());
     for arg in argv.iter().skip(1) {
         match as_cstring(arg.clone()) {
             Ok(s) => new_argv.push(s),
@@ -212,7 +212,7 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
         raw::syscall5(
             raw::SYS_EXECVEAT,
             c.x[3], // dirfd
-            path_addr,
+            self_c.as_ptr() as u64,
             argv_ptrs.as_ptr() as u64,
             envp_ptrs.as_ptr() as u64,
             c.x[4], // AT_EMPTY_PATH etc.
@@ -220,7 +220,7 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
     } else {
         raw::syscall3(
             raw::SYS_EXECVE,
-            path_addr,
+            self_c.as_ptr() as u64,
             argv_ptrs.as_ptr() as u64,
             envp_ptrs.as_ptr() as u64,
         )

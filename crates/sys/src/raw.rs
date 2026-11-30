@@ -57,6 +57,9 @@ pub const SYS_PROCESS_VM_READV: u64 = 310;
 pub const SYS_GETPID: u64 = 39;
 /// x86-64 `getuid` / `getppid` (`unistd_64.h` 102 / 110); AArch64 uses 174 / 173.
 pub const SYS_GETUID: u64 = 102;
+pub const SYS_GETGID: u64 = 104;
+pub const SYS_GETEUID: u64 = 107;
+pub const SYS_GETEGID: u64 = 108;
 pub const SYS_GETPPID: u64 = 110;
 /// x86-64 `pipe2` is **293** (`unistd_64.h`). 59 is `execve`; AArch64 `pipe2`
 /// is 59, so the two architectures collide and must not be forwarded 1:1.

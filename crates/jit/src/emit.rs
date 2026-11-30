@@ -1697,8 +1697,14 @@ impl Emitter {
                 let i = self.load_reg(&mut a, *index, rcx)?;
                 a.mov(rdx, b)?;
                 a.mov(rcx, i)?;
+                // Scaling the index uses SHL, which clobbers EFLAGS. AArch64
+                // `ldr [Xn, Xm, lsl #k]` does not, and a following BCond reads
+                // the flags set by an earlier CMP in the same block.
+                let preserve = self.flags_live;
+                if preserve { a.pushfq()?; }
                 extend_index(&mut a, *extend, *amount)?;
                 a.lea(rdx, rdx + rcx)?;
+                if preserve { a.popfq()?; }
                 load_mem(&mut a, rax, rdx, 0, *size, *signed)?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
@@ -1709,8 +1715,11 @@ impl Emitter {
                 a.mov(rdx, b)?;
                 a.mov(rcx, i)?;
                 a.mov(rax, v)?;
+                let preserve = self.flags_live;
+                if preserve { a.pushfq()?; }
                 extend_index(&mut a, *extend, *amount)?;
                 a.lea(rdx, rdx + rcx)?;
+                if preserve { a.popfq()?; }
                 store_mem(&mut a, rdx, 0, rax, *size)?;
             }
             IrOp::Store { rt, base, disp, size } => {

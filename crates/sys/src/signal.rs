@@ -225,7 +225,7 @@ unsafe fn silent_dump(sig: i32, info: *mut KernelSigInfo, uc: *mut KernelUContex
             guest_pc = m.guest_pc;
         }
     }
-    let mut line = [b'0'; 320];
+    let mut line = [b'0'; 1024];
     let mut len = 0usize;
     for (tag, v) in [
         (b" sig ".as_slice(), sig as u64), (b" code ".as_slice(), code),

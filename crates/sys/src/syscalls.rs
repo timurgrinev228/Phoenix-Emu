@@ -49,6 +49,9 @@ pub const GUEST_STATFS_AARCH64: u64 = 43;
 pub const GUEST_PIPE2_AARCH64: u64 = 59;
 pub const GUEST_GETPPID_AARCH64: u64 = 173;
 pub const GUEST_GETUID_AARCH64: u64 = 174;
+pub const GUEST_GETEUID_AARCH64: u64 = 175;
+pub const GUEST_GETGID_AARCH64: u64 = 176;
+pub const GUEST_GETEGID_AARCH64: u64 = 177;
 pub const GUEST_SOCKET_AARCH64: u64 = 198;
 pub const GUEST_STATX_AARCH64: u64 = 291;
 
@@ -412,6 +415,9 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         // trivial scalar calls can be forwarded 1:1; `pipe2` uses a different
         // x86-64 number and `statfs` needs a struct conversion.
         GUEST_GETUID_AARCH64 => Forward { host_nr: raw::SYS_GETUID, name: "getuid" },
+        GUEST_GETEUID_AARCH64 => Forward { host_nr: raw::SYS_GETEUID, name: "geteuid" },
+        GUEST_GETGID_AARCH64 => Forward { host_nr: raw::SYS_GETGID, name: "getgid" },
+        GUEST_GETEGID_AARCH64 => Forward { host_nr: raw::SYS_GETEGID, name: "getegid" },
         GUEST_GETPPID_AARCH64 => Forward { host_nr: raw::SYS_GETPPID, name: "getppid" },
         GUEST_PIPE2_AARCH64 => Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" },
         GUEST_SOCKET_AARCH64 => Forward { host_nr: raw::SYS_SOCKET, name: "socket" },
@@ -739,10 +745,14 @@ fn guest_open_flags(flags: u64) -> rustix::fs::OFlags {
     const A_DIRECTORY: u64 = 0x4000;
     const A_NOFOLLOW: u64 = 0x8000;
     const A_DIRECT: u64 = 0x10000;
+    /// AArch64 O_LARGEFILE is 0x20000, which x86-64 interprets as O_NOFOLLOW.
+    /// On a 64-bit host it is a no-op and must be stripped, otherwise symlink
+    /// opens such as an AppImage's .desktop file fail with ELOOP.
+    const A_LARGEFILE: u64 = 0x20000;
     const X_DIRECTORY: u64 = 0x10000;
     const X_NOFOLLOW: u64 = 0x20000;
     const X_DIRECT: u64 = 0x4000;
-    let mut host = flags & !(A_DIRECTORY | A_NOFOLLOW | A_DIRECT);
+    let mut host = flags & !(A_DIRECTORY | A_NOFOLLOW | A_DIRECT | A_LARGEFILE);
     if flags & A_DIRECTORY != 0 { host |= X_DIRECTORY; }
     if flags & A_NOFOLLOW != 0 { host |= X_NOFOLLOW; }
     if flags & A_DIRECT != 0 { host |= X_DIRECT; }
