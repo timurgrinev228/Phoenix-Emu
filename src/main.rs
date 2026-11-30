@@ -28,12 +28,12 @@ struct Options {
     trace_blocks: bool,
 }
 
-/// Detailed translator output goes to stderr unless --quiet is given.
+/// Detailed translator output is off by default; `--trace` enables it.
 #[no_mangle]
 pub static mut PHOENIX_JIT_ADDR: u64 = 0;
 
 static GUEST_EXEC_RANGE: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
-static VERBOSE: AtomicBool = AtomicBool::new(true);
+static VERBOSE: AtomicBool = AtomicBool::new(false);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
@@ -72,7 +72,7 @@ fn parse_args() -> Result<Options, String> {
     let mut raw = std::env::args().skip(1);
     let mut cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut ram_mb = 4096usize;
-    let mut quiet = false;
+    let mut quiet = true;
     let mut trace_blocks = false;
     let mut positional = Vec::<String>::new();
 
@@ -121,11 +121,11 @@ fn parse_args() -> Result<Options, String> {
 fn print_help() {
     println!("Phoenix-Emu — pure-Rust AArch64 user-mode emulator");
     println!();
-    println!("Usage: phoenix-emu [--cores N] [--ram M] [--quiet] <target.AppImage | target_arm64_elf> [args...]");
+    println!("Usage: phoenix-emu [--cores N] [--ram M] [--trace] <target.AppImage | target_arm64_elf> [args...]");
     println!("   or: phoenix-emu [options] -- <aarch64_binary> [args...]");
     println!();
     println!("Example:");
-    println!("  phoenix-emu --quiet -- /path/to/aarch64-binary --version");
+    println!("  phoenix-emu -- /path/to/aarch64-binary --version");
     println!();
     println!("The guest binary must be AArch64. An x86-64 /bin/fastfetch from the");
     println!("host will not run; use an AArch64 build (e.g. fastfetch-linux-aarch64).");
@@ -133,8 +133,8 @@ fn print_help() {
     println!("Options:");
     println!("  --cores N   Limit guest CPUs via cgroups v2 + sched_setaffinity");
     println!("  --ram M     Memory limit in MiB (cgroups v2 memory.max)");
-    println!("  --quiet     Suppress the detailed translator trace on stderr");
-    println!("  --trace     Re-enable the trace after --quiet");
+    println!("  --quiet     Suppress the detailed translator trace (default)");
+    println!("  --trace     Show the detailed translator trace on stderr");
     println!("  --trace-blocks Log every compiled block enter/exit (very verbose)");
     println!("  --          Pass all remaining arguments to the guest unchanged");
     println!("  -h, --help  Show this help");
