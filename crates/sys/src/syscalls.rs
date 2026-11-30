@@ -1095,8 +1095,12 @@ unsafe fn handle_statfs(a: &[u64; 6]) -> i64 {
 }
 
 unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
-    // a = (dirfd, path, statbuf, flags). Resolve via openat + fstat so the
-    // guest struct layout stays in host_stat_to_guest().
+    // a = (dirfd, path, statbuf, flags). Use the real fstatat syscall: an
+    // openat + fstat emulation fails with EACCES on block devices such as
+    // /dev/sda3, which made fastfetch drop every non-root disk.
+    if a[2] == 0 {
+        return -(EFAULT as i64);
+    }
     let path = match memory::read_cstring(a[1], 8192) {
         Ok(p) => p,
         Err(e) => return e as i64,
@@ -1122,16 +1126,8 @@ unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
         // SAFETY: the guest supplied the fd; validity is its own concern.
         BorrowedFd::borrow_raw(a[0] as i32)
     };
-    let file = match rustix::fs::openat(
-        dirfd,
-        cstr,
-        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    ) {
-        Ok(f) => f,
-        Err(e) => return -(e.raw_os_error() as i64),
-    };
-    let h = match rustix::fs::fstat(&file) {
+    let flags = rustix::fs::AtFlags::from_bits_retain(a[3] as u32);
+    let h = match rustix::fs::statat(dirfd, cstr, flags) {
         Ok(s) => s,
         Err(e) => return -(e.raw_os_error() as i64),
     };
