@@ -130,11 +130,29 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
         Ok(p) => p,
         Err(e) => return e as i64,
     };
+    // A guest rootfs maps absolute guest paths onto real AArch64 binaries.
+    // Recursive exec must use the resolved path: fastfetch then runs the
+    // actual guest `fish --version` through the JIT instead of a host helper.
+    let guest_path = String::from_utf8_lossy(&path).trim_end_matches('\0').to_string();
+    let resolved: Vec<u8> = match std::env::var_os("PHOENIX_ROOTFS") {
+        Some(root) if guest_path.starts_with('/') => {
+            let candidate = std::path::Path::new(&root).join(guest_path.trim_start_matches('/'));
+            if candidate.is_file() {
+                let mut bytes = candidate.to_string_lossy().as_bytes().to_vec();
+                bytes.push(0);
+                bytes
+            } else {
+                path.clone()
+            }
+        }
+        _ => path.clone(),
+    };
+
     // `execveat` resolves a relative path against dirfd; detection must do the
     // same or the child is misclassified and never rewrapped.
     let dirfd = if is_execveat { c.x[3] as i64 } else { AT_FDCWD };
     let aarch64 = state::guest_arch() == GuestArch::AArch64
-        && unsafe { is_aarch64_elf_at(dirfd, &path) };
+        && unsafe { is_aarch64_elf_at(dirfd, &resolved) };
     if !aarch64 {
         // Not our binary: hand it straight to the host kernel with the
         // original argv/envp. Reading them first would fault on pointers the
@@ -175,7 +193,7 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
         Ok(s) => s,
         Err(_) => return -22,
     };
-    let target_c = match as_cstring(path.clone()) {
+    let target_c = match as_cstring(resolved.clone()) {
         Ok(s) => s,
         Err(e) => return e as i64,
     };

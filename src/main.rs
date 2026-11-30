@@ -1,6 +1,6 @@
 //! Phoenix-Emu — pure-Rust user-mode AArch64 -> x86_64 emulator for Linux.
 //!
-//! Usage: phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
+//! Usage: phoenix [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
 
 mod lkm;
 
@@ -49,6 +49,7 @@ struct Options {
     cores: usize,
     ram_mb: usize,
     lkm: Option<PathBuf>,
+    rootfs: Option<PathBuf>,
     target: PathBuf,
     args: Vec<String>,
     quiet: bool,
@@ -96,10 +97,11 @@ macro_rules! trace {
 }
 
 fn parse_args() -> Result<Options, String> {
-    let mut raw = std::env::args().skip(1);
+    let mut raw = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned());
     let mut cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut ram_mb = 4096usize;
     let mut lkm = None;
+    let mut rootfs = None;
     let mut quiet = true;
     let mut trace_blocks = false;
     let mut positional = Vec::<String>::new();
@@ -125,6 +127,9 @@ fn parse_args() -> Result<Options, String> {
                     return Err("--ram must be greater than zero".to_string());
                 }
             }
+            "--rootfs" => {
+                rootfs = Some(PathBuf::from(raw.next().ok_or("--rootfs requires a path")?));
+            }
             "--lkm" => {
                 lkm = Some(PathBuf::from(raw.next().ok_or("--lkm requires a path")?));
             }
@@ -146,17 +151,17 @@ fn parse_args() -> Result<Options, String> {
     }
     let target = positional.first().map(PathBuf::from).unwrap_or_default();
     let args = if positional.is_empty() { Vec::new() } else { positional[1..].to_vec() };
-    Ok(Options { cores, ram_mb, lkm, target, args, quiet, trace_blocks })
+    Ok(Options { cores, ram_mb, lkm, rootfs, target, args, quiet, trace_blocks })
 }
 
 fn print_help() {
     println!("Phoenix-Emu — pure-Rust AArch64 user-mode emulator");
     println!();
-    println!("Usage: phoenix-emu [--cores N] [--ram M] [--trace] <target.AppImage | target_arm64_elf> [args...]");
-    println!("   or: phoenix-emu [options] -- <aarch64_binary> [args...]");
+    println!("Usage: phoenix [--cores N] [--ram M] [--trace] <target.AppImage | target_arm64_elf> [args...]");
+    println!("   or: phoenix [options] -- <aarch64_binary> [args...]");
     println!();
     println!("Example:");
-    println!("  phoenix-emu -- /path/to/aarch64-binary --version");
+    println!("  phoenix -- /path/to/aarch64-binary --version");
     println!();
     println!("The guest binary must be AArch64. An x86-64 /bin/fastfetch from the");
     println!("host will not run; use an AArch64 build (e.g. fastfetch-linux-aarch64).");
@@ -369,7 +374,7 @@ unsafe extern "C" fn write_guest(addr: u64, src: *const u8, len: usize) -> i32 {
     let (lo, hi) = *GUEST_EXEC_RANGE.lock().unwrap_or_else(|e| e.into_inner());
     if lo != 0 && addr >= lo && addr < hi {
         eprintln!(
-            "phoenix-emu: refused guest write into executable text at {addr:#x} (len {len:#x})"
+            "phoenix: refused guest write into executable text at {addr:#x} (len {len:#x})"
         );
         return -22;
     }
@@ -405,7 +410,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
         ctx_ptr
     };
     if ctx_ptr.is_null() {
-        let msg = b"phoenix-emu: signal resume: no guest context\n";
+        let msg = b"phoenix: signal resume: no guest context\n";
         signal_log(msg.as_ptr(), msg.len());
         terminate_guest_thread();
     }
@@ -420,7 +425,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
         let jit = &mut *JIT_PTR.load(Ordering::Acquire);
         let ctx = &mut *ctx_ptr;
         if !guest_pc_in_range(ctx.pc) {
-            let msg = format!("phoenix-emu: signal resume: guest pc {:#x} outside guest range; terminating thread\n", ctx.pc);
+            let msg = format!("phoenix: signal resume: guest pc {:#x} outside guest range; terminating thread\n", ctx.pc);
             signal_log(msg.as_ptr(), msg.len());
             terminate_guest_thread();
         }
@@ -436,7 +441,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
             // A guest signal handler or a clone child may start at a PC that
             // was never reached by normal dispatch; compile it here.
             if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, ctx.pc) {
-                let msg = format!("phoenix-emu: signal resume: compile at {:#x}: {e}\n", ctx.pc);
+                let msg = format!("phoenix: signal resume: compile at {:#x}: {e}\n", ctx.pc);
                 signal_log(msg.as_ptr(), msg.len());
                 terminate_guest_thread();
             }
@@ -455,7 +460,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                 if !guest_pc_in_range(pc) {
                     let tid = sys::raw::syscall0(sys::raw::SYS_GETTID);
                     let mut msg = format!(
-                        "phoenix-emu: signal resume: bad miss pc {pc:#x}; terminating thread tid={tid} last_syscall={} last_ret={} block_pc={:#x} lr={:#x} sp={:#x}\n",
+                        "phoenix: signal resume: bad miss pc {pc:#x}; terminating thread tid={tid} last_syscall={} last_ret={} block_pc={:#x} lr={:#x} sp={:#x}\n",
                         sys::state::last_syscall(),
                         sys::state::last_syscall_result(),
                         ctx.pc,
@@ -472,7 +477,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                 // A miss can follow a mapping-change flush or a newly created
                 // guest thread. Compile and retry instead of killing the task.
                 if let Err(e) = compile_at(jit, unsafe { &*IMAGE_PTR.load(Ordering::Acquire) }, pc) {
-                    let msg = format!("phoenix-emu: signal resume: compile at {pc:#x}: {e}\n");
+                    let msg = format!("phoenix: signal resume: compile at {pc:#x}: {e}\n");
                     signal_log(msg.as_ptr(), msg.len());
                     terminate_guest_thread();
                 }
@@ -480,7 +485,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
             }
             ExitReason::Unsupported(op) => {
                 let msg = format!(
-                    "phoenix-emu: signal resume: unsupported guest opcode {op:#010x} at {:#x}\n",
+                    "phoenix: signal resume: unsupported guest opcode {op:#010x} at {:#x}\n",
                     ctx.pc
                 );
                 signal_log(msg.as_ptr(), msg.len());
@@ -565,6 +570,11 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
     let child = unsafe { &mut *child_ptr };
     *child = parent.clone();
     child.x[0] = 0; // clone returns 0 in the child
+    let child_stack = sys::state::clone_child_stack();
+    sys::state::set_clone_child_stack(0);
+    if child_stack != 0 {
+        child.sp = child_stack;
+    }
 
     unsafe {
         let _ = set_gs_base(&*child_ptr);
@@ -807,7 +817,7 @@ fn guest_early_alloc(bytes: usize) -> u64 {
             None => return 0,
         };
         if next > heap.len() {
-            eprintln!("phoenix-emu: early allocator exhausted ({need} bytes at {off:#x})");
+            eprintln!("phoenix: early allocator exhausted ({need} bytes at {off:#x})");
             return 0;
         }
         GUEST_EARLY_OFF = next;
@@ -909,7 +919,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     let state_ptr = Box::into_raw(state_box);
     unsafe {
         if let Err(e) = set_gs_base(&*state_ptr) {
-            eprintln!("phoenix-emu: arch_prctl(ARCH_SET_GS) failed: {e:?}");
+            eprintln!("phoenix: arch_prctl(ARCH_SET_GS) failed: {e:?}");
             return 1;
         }
     }
@@ -935,7 +945,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         log: Some(signal_log),
     };
     if let Err(e) = install_handlers(callbacks) {
-        eprintln!("phoenix-emu: cannot install signal handlers: {e:?}");
+        eprintln!("phoenix: cannot install signal handlers: {e:?}");
         return 1;
     }
 
@@ -974,7 +984,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
                 if jit.lookup(state.pc).is_none() {
                     if let Err(e) = compile_at(jit, image, state.pc) {
-                        eprintln!("phoenix-emu: IFUNC compile at {:#x}: {e}", state.pc);
+                        eprintln!("phoenix: IFUNC compile at {:#x}: {e}", state.pc);
                         break;
                     }
                 }
@@ -987,17 +997,17 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                     ExitReason::Miss(0) => break, // returned through the zero LR
                     ExitReason::Miss(pc) => state.pc = untag_pc(pc),
                     other => {
-                        eprintln!("phoenix-emu: IFUNC resolver {resolver:#x}: unexpected exit {other:?}");
+                        eprintln!("phoenix: IFUNC resolver {resolver:#x}: unexpected exit {other:?}");
                         break;
                     }
                 }
                 if steps > 10_000 {
-                    eprintln!("phoenix-emu: IFUNC resolver {resolver:#x} exceeded step limit");
+                    eprintln!("phoenix: IFUNC resolver {resolver:#x} exceeded step limit");
                     break;
                 }
             }
             let resolved = state.x[0];
-            eprintln!("phoenix-emu: IFUNC {resolver:#x} -> {resolved:#x} (GOT {slot:#x})");
+            eprintln!("phoenix: IFUNC {resolver:#x} -> {resolved:#x} (GOT {slot:#x})");
             unsafe { std::ptr::write_unaligned(slot as *mut u64, resolved) };
         }
         unsafe { *state_ptr = saved };
@@ -1037,7 +1047,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
         if jit.lookup(at).is_none() && !jit.has_translator(at) {
             if let Err(e) = compile_at(jit, image, at) {
-                eprintln!("phoenix-emu: {e}");
+                eprintln!("phoenix: {e}");
                 break;
             }
         }
@@ -1085,12 +1095,12 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                 }
             }
             ExitReason::Unsupported(op) => {
-                eprintln!("phoenix-emu: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
+                eprintln!("phoenix: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
                 code = 1;
                 break;
             }
             ExitReason::Brk(imm) => {
-                eprintln!("phoenix-emu: guest BRK #{imm} at {:#x}", state.pc);
+                eprintln!("phoenix: guest BRK #{imm} at {:#x}", state.pc);
                 code = 1;
                 break;
             }
@@ -1099,7 +1109,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
                     // No host graphics/audio thunk is installed yet. Skipping
                     // the stub is not a correct emulation: make it loud.
                     eprintln!(
-                        "phoenix-emu: skipped graphics/audio thunk stub at {:#x} (no host bridge installed); returning via LR",
+                        "phoenix: skipped graphics/audio thunk stub at {:#x} (no host bridge installed); returning via LR",
                         state.pc
                     );
                     // The stub is a call: control must return to the guest
@@ -1383,7 +1393,7 @@ fn main() {
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("phoenix-emu: {e}");
+            eprintln!("phoenix: {e}");
             std::process::exit(2);
         }
     };
@@ -1391,17 +1401,35 @@ fn main() {
     if let Some(module) = &opts.lkm {
         std::process::exit(lkm::run(module.to_str().unwrap_or("")));
     }
+    if let Some(rootfs) = &opts.rootfs {
+        std::env::set_var("PHOENIX_ROOTFS", rootfs);
+    }
 
-    let is_appimage = opts
-        .target
+    let target_path = {
+        let p = &opts.target;
+        let s = p.to_string_lossy();
+        let mapped = match std::env::var_os("PHOENIX_ROOTFS") {
+            Some(root) if s.starts_with('/') && !s.starts_with("/proc")
+                && !s.starts_with("/sys") && !s.starts_with("/dev")
+                && !s.starts_with("/run") && !s.starts_with("/tmp")
+                && !s.starts_with("/home") => {
+                let candidate = PathBuf::from(root).join(s.trim_start_matches('/'));
+                if candidate.exists() { candidate } else { p.clone() }
+            }
+            _ => p.clone(),
+        };
+        mapped
+    };
+
+    let is_appimage = target_path
         .extension()
         .and_then(|s| s.to_str())
         .map_or(false, |s| s.eq_ignore_ascii_case("AppImage"));
     let target = if is_appimage {
-        let dir = match try_open_appimage(&opts.target) {
+        let dir = match try_open_appimage(&target_path) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("phoenix-emu: AppImage extract failed: {e}");
+                eprintln!("phoenix: AppImage extract failed: {e}");
                 std::process::exit(1);
             }
         };
@@ -1411,12 +1439,12 @@ fn main() {
         match find_guest_elf(dir.appdir()) {
             Some(p) => p,
             None => {
-                eprintln!("phoenix-emu: no AArch64 ELF found in {}", dir.appdir().display());
+                eprintln!("phoenix: no AArch64 ELF found in {}", dir.appdir().display());
                 std::process::exit(1);
             }
         }
     } else {
-        opts.target.clone()
+        target_path
     };
 
     // AArch64 ET_REL objects are kernel modules, not userspace executables.
@@ -1442,6 +1470,21 @@ fn main() {
         .filter(|d| d.is_dir())
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/usr/aarch64-linux-gnu/lib".to_string());
+    let extra = match std::env::var_os("PHOENIX_ROOTFS") {
+        Some(root) => {
+            let root = PathBuf::from(root);
+            let mut dirs = Vec::new();
+            for d in ["usr/lib/aarch64-linux-gnu", "lib/aarch64-linux-gnu", "usr/lib", "lib"] {
+                let candidate = root.join(d);
+                if candidate.is_dir() {
+                    dirs.push(candidate.to_string_lossy().into_owned());
+                }
+            }
+            dirs.push(extra);
+            dirs.join(":")
+        }
+        None => extra,
+    };
     if Path::new(&extra).is_dir() {
         let extra = extra.as_str();
         let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
@@ -1454,9 +1497,14 @@ fn main() {
     }
     // Do not leak emulator-internal markers or the host's native-architecture
     // toolchain hints into the guest environment.
-    let envp: Vec<String> = std::env::vars()
-        .filter(|(k, _)| !k.starts_with("PHOENIX_EMU_"))
-        .map(|(k, v)| format!("{k}={v}"))
+    let envp: Vec<String> = std::env::vars_os()
+        .filter(|(k, _)| !k.to_string_lossy().starts_with("PHOENIX_EMU_"))
+        .map(|(k, v)| {
+            let mut entry = k.to_string_lossy().into_owned();
+            entry.push('=');
+            entry.push_str(&v.to_string_lossy());
+            entry
+        })
         .collect();
     // AArch64 entry ABI requires argc >= 1: argv[0] is the guest path itself.
     // Without it glibc's startup skips a NULL and finds auxv 8 bytes off.
@@ -1466,7 +1514,7 @@ fn main() {
     let image = match try_load_elf(&target, &guest_argv, &envp, opts.cores, opts.ram_mb) {
         Ok(i) => i,
         Err(e) => {
-            eprintln!("phoenix-emu: ELF load failed: {e}");
+            eprintln!("phoenix: ELF load failed: {e}");
             std::process::exit(1);
         }
     };
@@ -1479,7 +1527,7 @@ fn main() {
                 .map(|p| PathBuf::from(p).display().to_string())
                 .unwrap_or_default();
             eprintln!(
-                "phoenix-emu: guest requests dynamic loader {interp}, but no AArch64 ELF was loaded{}",
+                "phoenix: guest requests dynamic loader {interp}, but no AArch64 ELF was loaded{}",
                 if override_path.is_empty() {
                     String::new()
                 } else {

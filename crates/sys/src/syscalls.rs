@@ -20,6 +20,7 @@ use ir::CpuState;
 use core::ffi::CStr;
 use rustix::fd::{BorrowedFd, IntoRawFd};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -287,6 +288,37 @@ fn virtual_cpuinfo() -> Vec<u8> {
 /// A real host disk is identified by its source device, never by where it
 /// happens to be mounted. Root is kept even when overlay/btrfs backs it;
 /// Bedrock strata duplicates and pseudo filesystems are dropped.
+/// Overlay mapping. Reads check the rootfs first and fall back to the host;
+/// writes always land in the rootfs. Host namespaces and user files stay on
+/// the host, so hardware passthrough and paneer's config keep working.
+fn rootfs_path(path: &[u8], write: bool) -> Vec<u8> {
+    let guest = String::from_utf8_lossy(path).trim_end_matches('\0').to_string();
+    let Some(root) = std::env::var_os("PHOENIX_ROOTFS") else { return path.to_vec() };
+    let root = PathBuf::from(root);
+    let root_s = root.to_string_lossy();
+    if !guest.starts_with('/') || guest.starts_with(root_s.as_ref())
+        || guest.starts_with("/proc") || guest.starts_with("/sys")
+        || guest.starts_with("/dev") || guest.starts_with("/run")
+        || guest.starts_with("/tmp") || guest.starts_with("/home")
+    {
+        return path.to_vec();
+    }
+    let overlay = guest.starts_with("/bin") || guest.starts_with("/usr")
+        || guest.starts_with("/lib") || guest.starts_with("/etc")
+        || guest.starts_with("/var") || guest.starts_with("/opt")
+        || guest.starts_with("/root") || guest.starts_with("/srv");
+    if !overlay {
+        return path.to_vec();
+    }
+    let candidate = root.join(guest.trim_start_matches('/'));
+    if !write && !candidate.exists() {
+        return path.to_vec();
+    }
+    let mut out = candidate.to_string_lossy().as_bytes().to_vec();
+    out.push(0);
+    out
+}
+
 fn is_host_disk_mount(source: &str, target: &str) -> bool {
     if target.contains("/bedrock/strata/") {
         return false;
@@ -435,7 +467,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_SHUTDOWN_AARCH64 => Forward { host_nr: raw::SYS_SHUTDOWN, name: "shutdown" },
         GUEST_SENDMSG_AARCH64 => Forward { host_nr: raw::SYS_SENDMSG, name: "sendmsg" },
         GUEST_RECVMSG_AARCH64 => Forward { host_nr: raw::SYS_RECVMSG, name: "recvmsg" },
-        GUEST_STATX_AARCH64 => Forward { host_nr: raw::SYS_STATX, name: "statx" },
+        GUEST_STATX_AARCH64 => Translate { name: "statx" },
         GUEST_DUP3_AARCH64 => Forward { host_nr: raw::SYS_DUP3, name: "dup3" },
         GUEST_PPOLL_AARCH64 => Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" },
         GUEST_WAITID_AARCH64 => Forward { host_nr: raw::SYS_WAITID, name: "waitid" },
@@ -582,6 +614,15 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "read" => handle_rw(a[0], a[1], a[2], true),
             "write" => handle_rw(a[0], a[1], a[2], false),
             "getdents64" => handle_getdents64(a[0], a[1], a[2]),
+            "statx" => {
+                let path = match memory::read_cstring(a[1], 8192) {
+                    Ok(p) => p,
+                    Err(e) => return e as i64,
+                };
+                let mapped = rootfs_path(&path, false);
+                raw::syscall6(raw::SYS_STATX, a[0], mapped.as_ptr() as u64,
+                              a[2], a[3], a[4], a[5])
+            }
             "openat" => handle_openat(a),
             "close" => unsafe_close(a[0] as i32),
             "set_robust_list" => 0,
@@ -727,6 +768,20 @@ unsafe fn handle_readlinkat(a: &[u64; 6]) -> i64 {
         }
         return n as i64;
     }
+    let mapped = rootfs_path(&path, false);
+    let trimmed = mapped.strip_suffix(b"\0").unwrap_or(&mapped);
+    if trimmed != path.strip_suffix(b"\0").unwrap_or(&path) {
+        use std::os::unix::ffi::OsStrExt;
+        let target = std::path::Path::new(std::ffi::OsStr::from_bytes(trimmed));
+        if let Ok(link) = std::fs::read_link(target) {
+            let bytes = link.as_os_str().as_bytes();
+            let n = bytes.len().min(a[3] as usize);
+            if n != 0 && memory::write_guest(a[2], bytes.as_ptr(), n) != 0 {
+                return -(EFAULT as i64);
+            }
+            return n as i64;
+        }
+    }
     raw::syscall4(raw::SYS_READLINKAT, a[0], a[1], a[2], a[3])
 }
 
@@ -855,6 +910,10 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
             return fd as i64;
         }
     }
+    // Read overlay: rootfs first. Write overlay: always redirect into rootfs.
+    let write = (a[2] & 0x3) != 0 || (a[2] & 0x40) != 0 || (a[2] & 0x200) != 0;
+    let mapped = rootfs_path(&path, write);
+    let mapped_cstr = CStr::from_bytes_until_nul(&mapped).unwrap_or(cstr);
     let dirfd = if is_fdcwd(a[0]) {
         rustix::fs::CWD
     } else {
@@ -863,7 +922,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         // BorrowedFd has the lifetime of this call only; openat uses it now.
         return match rustix::fs::openat(
             fd,
-            cstr,
+            mapped_cstr,
             guest_open_flags(a[2]),
             rustix::fs::Mode::from_bits_retain(a[3] as u32),
         ) {
@@ -873,7 +932,7 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     };
     match rustix::fs::openat(
         dirfd,
-        cstr,
+        mapped_cstr,
         guest_open_flags(a[2]),
         rustix::fs::Mode::from_bits_retain(a[3] as u32),
     ) {
@@ -1147,7 +1206,9 @@ unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
         BorrowedFd::borrow_raw(a[0] as i32)
     };
     let flags = rustix::fs::AtFlags::from_bits_retain(a[3] as u32);
-    let h = match rustix::fs::statat(dirfd, cstr, flags) {
+    let mapped = rootfs_path(&path, false);
+    let mapped_cstr = CStr::from_bytes_until_nul(&mapped).unwrap_or(cstr);
+    let h = match rustix::fs::statat(dirfd, mapped_cstr, flags) {
         Ok(s) => s,
         Err(e) => return -(e.raw_os_error() as i64),
     };
@@ -1563,6 +1624,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
         if parent.is_null() { 0 } else { unsafe { (*parent).tpidr_el0 } }
     };
     crate::state::set_clone_child_tls(tls);
+    crate::state::set_clone_child_stack(args.stack);
     // The guest TLS pointer is a guest virtual address, not a valid host FS
     // base. Keep it in CpuState.tpidr_el0 instead. A vfork child needs the
     // real CLONE_VM|CLONE_VFORK semantics (shared memory + suspended parent),
@@ -1988,7 +2050,7 @@ mod tests {
         // 291 is AArch64 statx; the old x86-64 epoll_create1 alias must not be
         // treated as epoll_create1 any more.
         assert_eq!(map_syscall(GUEST_EPOLL_CREATE1_ALT),
-                   Some(SyscallAction::Forward { host_nr: raw::SYS_STATX, name: "statx" }));
+                   Some(SyscallAction::Translate { name: "statx" }));
     }
 
     #[test]
@@ -2009,7 +2071,7 @@ mod tests {
             (GUEST_GETPPID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETPPID, name: "getppid" })),
             (GUEST_PIPE2_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" })),
             (GUEST_SOCKET_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_SOCKET, name: "socket" })),
-            (GUEST_STATX_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_STATX, name: "statx" })),
+            (GUEST_STATX_AARCH64, Some(SyscallAction::Translate { name: "statx" })),
             (GUEST_STATFS_AARCH64, Some(SyscallAction::Translate { name: "statfs" })),
             (GUEST_DUP3_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_DUP3, name: "dup3" })),
             (GUEST_PPOLL_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" })),

@@ -71,7 +71,7 @@ fn guest_exit_status_reaches_the_host() {
     let path = dir.join("exit42.elf");
     std::fs::write(&path, minimal_exit_elf()).expect("write ELF");
 
-    let status = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
+    let status = Command::new(env!("CARGO_BIN_EXE_phoenix"))
         .arg(&path)
         .status()
         .expect("run phoenix-emu");
@@ -85,7 +85,7 @@ fn separator_preserves_guest_flags() {
     let dir = temp_dir("separator");
     let elf = dir.join("exit42.elf");
     std::fs::write(&elf, minimal_exit_elf()).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_phoenix"))
         .args(["--quiet", elf.to_str().unwrap(), "--", "--bogus", "value"])
         .output()
         .expect("run phoenix-emu");
@@ -100,7 +100,7 @@ fn separator_preserves_guest_flags() {
 fn host_script_is_not_executed_as_a_native_fallback() {
     let dir = temp_dir("flags");
     let script = echo_args_script(&dir);
-    let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_phoenix"))
         .args(["--quiet", script.to_str().unwrap(), "--no-sandbox", "x"])
         .output()
         .expect("run phoenix-emu");
@@ -115,14 +115,14 @@ fn quiet_toggles_trace() {
     let dir = temp_dir("quiet");
     let elf = dir.join("exit42.elf");
     std::fs::write(&elf, minimal_exit_elf()).unwrap();
-    let quiet = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
+    let quiet = Command::new(env!("CARGO_BIN_EXE_phoenix"))
         .args(["--quiet", elf.to_str().unwrap()])
         .output()
         .expect("run phoenix-emu");
     assert_eq!(quiet.status.code(), Some(42));
     assert!(!String::from_utf8_lossy(&quiet.stderr).contains("[trace]"));
 
-    let loud = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
+    let loud = Command::new(env!("CARGO_BIN_EXE_phoenix"))
         .args(["--quiet", "--trace", elf.to_str().unwrap()])
         .output()
         .expect("run phoenix-emu");
@@ -133,7 +133,7 @@ fn quiet_toggles_trace() {
 
 #[test]
 fn unknown_option_before_target_is_rejected() {
-    let out = Command::new(env!("CARGO_BIN_EXE_phoenix-emu"))
+    let out = Command::new(env!("CARGO_BIN_EXE_phoenix"))
         .args(["--bogus", "/bin/true"])
         .output()
         .expect("run phoenix-emu");

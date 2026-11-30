@@ -1,6 +1,6 @@
 # Phoenix-Emu: Emulate ARM64 Programs on x86-64
 
-**Phoenix-Emu** (`phoenix-emu`) runs 64-bit ARM (`AArch64`)
+**Phoenix-Emu** (`phoenix`) runs 64-bit ARM (`AArch64`)
 applications and games on x86-64 Linux. It is a fast user-mode counterpart to
 [FEX-Emu](https://github.com/FEX-Emu/FEX) and `qemu-user`.
 
@@ -52,7 +52,7 @@ cargo test --workspace
 Run an ARM64 ELF or AppImage:
 
 ```bash
-./target/release/phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
+./target/release/phoenix [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
 ```
 
 - `--cores N` — CPU affinity and `cpuset.cpus` via cgroups v2.

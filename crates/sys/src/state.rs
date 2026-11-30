@@ -87,6 +87,21 @@ pub fn clone_child_tls() -> u64 {
     CLONE_CHILD_TLS.load(Ordering::Relaxed)
 }
 
+/// Guest stack published by clone3 for the raw-clone child. The kernel starts
+/// the child on this stack; the child's CpuState must match it or its stack
+/// arguments (posix_spawn's file actions/argv) are read from the parent's
+/// stack and the spawn path diverges before execve.
+static CLONE_CHILD_STACK: AtomicU64 = AtomicU64::new(0);
+
+pub fn set_clone_child_stack(sp: u64) {
+    CLONE_CHILD_STACK.store(sp, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn clone_child_stack() -> u64 {
+    CLONE_CHILD_STACK.load(Ordering::Relaxed)
+}
+
 pub fn set_clone_child_hook(hook: unsafe extern "C" fn() -> i32) {
     CLONE_CHILD_HOOK.store(hook as usize as u64, Ordering::Release);
 }
