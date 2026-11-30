@@ -110,6 +110,15 @@ mod tests {
     }
 
     #[test]
+    fn wayland_host_symbol_resolves_when_library_present() {
+        let sym = crate::table::resolve("wl_display_connect").unwrap();
+        if crate::host::host_library_present(sym.host_library) {
+            let addr = crate::host::resolve_host_address(&sym);
+            assert!(addr.is_ok() || addr.unwrap() != 0);
+        }
+    }
+
+    #[test]
     fn missing_library_symbol_error() {
         // No load attempted here (the global map may be empty under parallel
         // tests); native_symbol must fail cleanly rather than panic.

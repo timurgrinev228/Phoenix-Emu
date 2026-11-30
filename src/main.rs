@@ -17,6 +17,30 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use thunks::{host, ThunkTable};
+
+/// Runtime-resolved native graphics/session symbols. The thunk table keeps the
+/// declarative AAPCS64 -> SysV signatures; `dlopen`/`dlsym` happen at runtime
+/// through `thunks::host`, never at build time.
+static HOST_THUNKS: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+
+fn host_thunks() -> &'static HashMap<&'static str, usize> {
+    HOST_THUNKS.get_or_init(|| {
+        let mut out = HashMap::new();
+        let table = ThunkTable::with_defaults();
+        for name in [
+            "wl_display_connect", "wl_display_disconnect", "wl_display_dispatch",
+            "wl_display_roundtrip", "wl_proxy_marshal_flags", "wl_proxy_add_listener",
+        ] {
+            if let Some(sym) = table.lookup_symbol(name) {
+                if let Ok(addr) = host::resolve_host_address(&sym) {
+                    out.insert(name, addr);
+                }
+            }
+        }
+        out
+    })
+}
 
 #[derive(Debug)]
 struct Options {
@@ -534,6 +558,7 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
     let child = unsafe { &mut *child_ptr };
     *child = parent.clone();
     child.x[0] = 0; // clone returns 0 in the child
+
     unsafe {
         let _ = set_gs_base(&*child_ptr);
     }
@@ -1355,6 +1380,9 @@ fn find_guest_elf(root: &Path) -> Option<PathBuf> {
 
 fn main() {
     disable_guest_aslr();
+    // Resolve native Wayland/graphics symbols once at startup via the thunk
+    // table; guest programs can be bound to these addresses by the bridge.
+    host_thunks();
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {
