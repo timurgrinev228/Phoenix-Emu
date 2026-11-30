@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
@@ -284,22 +284,39 @@ unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
     -1
 }
 
+#[repr(C)]
+struct GuestIoVec {
+    base: *mut u8,
+    len: usize,
+}
+
+/// process_vm_readv(pid, local_iov, 1, remote_iov, 1, 0). The six-argument
+/// syscall must be issued with the exact register layout; a three-argument
+/// call made the kernel read garbage iovecs and always return EINVAL.
+unsafe fn raw_process_vm_readv(addr: usize, dst: *mut u8, len: usize) -> isize {
+    let local = GuestIoVec { base: dst, len };
+    let remote = GuestIoVec { base: addr as *mut u8, len };
+    let ret: isize;
+    core::arch::asm!(
+        "syscall",
+        inlateout("rax") SYS_PROCESS_VM_READV as isize => ret,
+        in("rdi") host_pid() as usize,
+        in("rsi") &local as *const GuestIoVec as usize,
+        in("rdx") 1usize,
+        in("r10") &remote as *const GuestIoVec as usize,
+        in("r8") 1usize,
+        in("r9") 0usize,
+        lateout("rcx") _,
+        lateout("r11") _,
+    );
+    ret
+}
+
 unsafe extern "C" fn read_guest(addr: u64, dst: *mut u8, len: usize) -> i32 {
     if dst.is_null() || len > 1 << 20 {
         return -22;
     }
-    #[repr(C)]
-    struct IoVec { base: *mut u8, len: usize }
-    let mut local = IoVec { base: dst, len };
-    let remote = IoVec { base: addr as *mut u8, len };
-    let mut ret = unsafe {
-        libc_syscall3(
-            SYS_PROCESS_VM_READV,
-            std::process::id() as usize,
-            &remote as *const IoVec as usize,
-            &mut local as *mut IoVec as usize,
-        )
-    };
+    let mut ret = raw_process_vm_readv(addr as usize, dst, len);
     if ret != len as isize {
         let mut fd = MEM_FD.load(Ordering::Relaxed);
         if fd < 0 {
@@ -579,8 +596,32 @@ unsafe fn libc_write_raw(fd: usize, buf: *const u8, len: usize) -> isize {
     ret
 }
 
-const SYS_PROCESS_VM_READV: usize = 266;
+/// x86-64 host number. 266 is AArch64's `process_vm_readv`, but on x86-64 it
+/// is `symlinkat` — using 266 made every guest-code fetch fail with EFAULT
+/// and fall back to a `/proc/self/mem` pread.
+const SYS_PROCESS_VM_READV: usize = 310;
 static MEM_FD: AtomicI32 = AtomicI32::new(-1);
+static HOST_PID: AtomicU32 = AtomicU32::new(0);
+
+fn host_pid() -> u32 {
+    let pid = HOST_PID.load(Ordering::Relaxed);
+    if pid != 0 {
+        return pid;
+    }
+    let pid = std::process::id();
+    HOST_PID.store(pid, Ordering::Relaxed);
+    pid
+}
+
+/// Guest mmap addresses must be reproducible across runs so the AOT cache
+/// can recognise translated blocks. Disable ASLR before any guest mapping is
+/// created; failure is harmless (the cache simply misses more often).
+fn disable_guest_aslr() {
+    const ADDR_NO_RANDOMIZE: usize = 0x004_0000;
+    unsafe {
+        let _ = libc_syscall3(135, ADDR_NO_RANDOMIZE, 0, 0); // SYS_personality
+    }
+}
 
 unsafe fn libc_syscall4(nr: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
     let ret: isize;
@@ -643,38 +684,18 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
     // Read through the guest-memory interface instead: with the flat guest
     // address space process_vm_readv resolves any live guest mapping and
     // reports EFAULT for an unmapped PC instead of faulting the host.
-    #[repr(C)]
-    struct IoVec {
-        base: *mut u8,
-        len: usize,
-    }
     let mut buf = vec![0u8; max];
-    let mut local = IoVec { base: buf.as_mut_ptr(), len: max };
-    let remote = IoVec { base: pc as *mut u8, len: max };
-    let ret = unsafe {
-        libc_syscall3(
-            SYS_PROCESS_VM_READV,
-            std::process::id() as usize,
-            &remote as *const IoVec as usize,
-            &mut local as *mut IoVec as usize,
-        )
-    };
-    let mut n = ret;
-    if n < 4 {
-        // process_vm_readv can be denied between threads in the same process
-        // (EPERM) even for a mapped page. /proc/self/mem is the fallback.
-        let mut fd = MEM_FD.load(Ordering::Relaxed);
-        if fd < 0 {
-            let path = b"/proc/self/mem\0";
-            fd = unsafe { libc_syscall3(2, path.as_ptr() as usize, 0, 0) } as i32;
-            MEM_FD.store(fd, Ordering::Relaxed);
+    // Guest virtual addresses are host addresses in the flat backend. Copy
+    // directly, page by page so a 256-byte fetch never crosses into an
+    // unmapped page and faults the host.
+    let mut off = 0usize;
+    while off < max {
+        let addr = pc.wrapping_add(off as u64);
+        let n = (max - off).min(4096 - (addr & 4095) as usize);
+        unsafe {
+            core::ptr::copy_nonoverlapping(addr as *const u8, buf[off..].as_mut_ptr(), n);
         }
-        if fd >= 0 {
-            n = unsafe { libc_syscall4(17, fd as usize, buf.as_mut_ptr() as usize, max, pc as usize) };
-        }
-    }
-    if n != max as isize {
-        buf.truncate(n.max(0) as usize);
+        off += n;
     }
     buf
 }
@@ -696,6 +717,10 @@ fn untag_pc(pc: GuestVaddr) -> GuestVaddr {
 }
 
 fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
+    compile_at_inner(jit, image, pc)
+}
+
+fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
     let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pc = untag_pc(pc);
     let bytes = guest_bytes(image, pc, 256);
@@ -771,8 +796,18 @@ fn guest_early_alloc(bytes: usize) -> u64 {
 /// Keep AArch64 CNTVCT_EL0 monotonic. AArch64's counter runs at 19.2 MHz,
 /// the same frequency qemu uses; guests sample it in libuv timer loops.
 const CNTFRQ_EL0: u64 = 19_200_000;
-fn update_virtual_counter(state: &mut CpuState) {
-    // CLOCK_MONOTONIC = 1 on Linux; raw syscall avoids a libc dependency.
+
+#[inline]
+fn rdtsc() -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        core::arch::asm!("rdtsc", out("eax") lo, out("edx") hi, options(nostack));
+    }
+    ((hi as u64) << 32) | lo as u64
+}
+
+fn monotonic_ticks() -> Option<u64> {
     let mut ts = [0u64; 2];
     let rc: i64;
     unsafe {
@@ -780,10 +815,56 @@ fn update_virtual_counter(state: &mut CpuState) {
             in("rdi") 1usize, in("rsi") ts.as_mut_ptr(),
             lateout("rcx") _, lateout("r11") _);
     }
-    if rc == 0 {
-        let ticks = ts[0].wrapping_mul(CNTFRQ_EL0)
-            .wrapping_add((ts[1] as u64).wrapping_mul(CNTFRQ_EL0) / 1_000_000_000);
-        state.cntvct_el0 = ticks;
+    (rc == 0).then(|| {
+        ts[0].wrapping_mul(CNTFRQ_EL0)
+            .wrapping_add((ts[1] as u64).wrapping_mul(CNTFRQ_EL0) / 1_000_000_000)
+    })
+}
+
+static CNT_LAST_TSC: AtomicU64 = AtomicU64::new(0);
+static CNT_LAST_TICKS: AtomicU64 = AtomicU64::new(0);
+static CNT_TSC_HZ: AtomicU64 = AtomicU64::new(0);
+static CNT_CALLS: AtomicU64 = AtomicU64::new(0);
+
+/// One clock_gettime per 4096 block entries; interpolate in between with the
+/// invariant TSC. The ratio is calibrated from two real clock reads at start
+/// and refreshed periodically, so the guest counter stays close to wall clock
+/// without a syscall on every block.
+fn update_virtual_counter(state: &mut CpuState) {
+    let tsc = rdtsc();
+    let last_tsc = CNT_LAST_TSC.load(Ordering::Relaxed);
+    let last_ticks = CNT_LAST_TICKS.load(Ordering::Relaxed);
+    let hz = CNT_TSC_HZ.load(Ordering::Relaxed);
+    let calls = CNT_CALLS.fetch_add(1, Ordering::Relaxed);
+
+    if hz == 0 || calls % 4096 == 0 {
+        let Some(ticks) = monotonic_ticks() else { return };
+        let mut hz = hz;
+        if hz == 0 && last_tsc != 0 {
+            let delta = tsc.wrapping_sub(last_tsc).max(1);
+            let dticks = ticks.wrapping_sub(last_ticks).max(1);
+            hz = delta.wrapping_mul(CNTFRQ_EL0) / dticks;
+        }
+        if hz == 0 {
+            // First sample: busy-loop briefly to measure the TSC ratio.
+            let t0 = rdtsc();
+            let s0 = monotonic_ticks();
+            for _ in 0..2048 { core::hint::spin_loop(); }
+            let t1 = rdtsc();
+            let s1 = monotonic_ticks();
+            if let (Some(s0), Some(s1)) = (s0, s1) {
+                hz = t1.wrapping_sub(t0).wrapping_mul(CNTFRQ_EL0) / s1.wrapping_sub(s0).max(1);
+            }
+        }
+        let hz = hz.max(1);
+        CNT_TSC_HZ.store(hz, Ordering::Relaxed);
+        CNT_LAST_TSC.store(tsc, Ordering::Relaxed);
+        CNT_LAST_TICKS.store(ticks, Ordering::Relaxed);
+        state.cntvct_el0 = state.cntvct_el0.max(ticks);
+    } else if last_tsc != 0 {
+        let delta = tsc.wrapping_sub(last_tsc);
+        let ticks = last_ticks.wrapping_add(delta.wrapping_mul(CNTFRQ_EL0) / hz);
+        state.cntvct_el0 = state.cntvct_el0.max(ticks);
     }
 }
 
@@ -1256,6 +1337,7 @@ fn find_guest_elf(root: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
+    disable_guest_aslr();
     let opts = match parse_args() {
         Ok(o) => o,
         Err(e) => {

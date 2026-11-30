@@ -153,13 +153,11 @@ impl NativeBlock {
         if self.first_pc == 0 {
             return true;
         }
-        let mut bytes = [0u8; 4];
-        // Read through the guest-memory interface: a direct load would fault
-        // if the guest has changed this mapping since the block was compiled.
-        if unsafe { sys::memory::read_guest(self.first_pc, bytes.as_mut_ptr(), 4) } != 0 {
-            return false;
-        }
-        u32::from_le_bytes(bytes) == self.first_word
+        // Guest VAs are host VAs in the flat backend, and any mmap/munmap
+        // invalidates this block before the next enter. A direct load avoids
+        // one process_vm_readv syscall per block enter.
+        let word = unsafe { std::ptr::read_unaligned(self.first_pc as *const u32) };
+        u32::from_le(word) == self.first_word
     }
 
     pub fn entry_addr(&self) -> usize {

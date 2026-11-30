@@ -331,7 +331,10 @@ impl Jit {
             native_only: std::collections::HashSet::new(),
             child_context: None,
             features: CpuFeatures::detect(),
-            cache_enabled: true,
+            // AOT blobs embed absolute guest PCs, which vary with the host's
+            // placement of guest mmap regions; cross-process reuse would be a
+            // miss and writing them on every exit costs I/O for nothing.
+            cache_enabled: false,
         }
     }
 
