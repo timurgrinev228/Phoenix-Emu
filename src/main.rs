@@ -2,6 +2,8 @@
 //!
 //! Usage: phoenix-emu [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
 
+mod lkm;
+
 use decoder::decode_block;
 use ir::{CpuState, GuestVaddr};
 use jit::{ExitReason, Jit, JitContext};
@@ -46,6 +48,7 @@ fn host_thunks() -> &'static HashMap<&'static str, usize> {
 struct Options {
     cores: usize,
     ram_mb: usize,
+    lkm: Option<PathBuf>,
     target: PathBuf,
     args: Vec<String>,
     quiet: bool,
@@ -96,6 +99,7 @@ fn parse_args() -> Result<Options, String> {
     let mut raw = std::env::args().skip(1);
     let mut cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let mut ram_mb = 4096usize;
+    let mut lkm = None;
     let mut quiet = true;
     let mut trace_blocks = false;
     let mut positional = Vec::<String>::new();
@@ -121,6 +125,9 @@ fn parse_args() -> Result<Options, String> {
                     return Err("--ram must be greater than zero".to_string());
                 }
             }
+            "--lkm" => {
+                lkm = Some(PathBuf::from(raw.next().ok_or("--lkm requires a path")?));
+            }
             "--quiet" | "-q" => quiet = true,
             "--trace" | "-v" => quiet = false,
             "--trace-blocks" => trace_blocks = true,
@@ -134,12 +141,12 @@ fn parse_args() -> Result<Options, String> {
             other => positional.push(other.to_string()),
         }
     }
-    if positional.is_empty() {
+    if lkm.is_none() && positional.is_empty() {
         return Err("missing target".to_string());
     }
-    let target = PathBuf::from(&positional[0]);
-    let args = positional[1..].to_vec();
-    Ok(Options { cores, ram_mb, target, args, quiet, trace_blocks })
+    let target = positional.first().map(PathBuf::from).unwrap_or_default();
+    let args = if positional.is_empty() { Vec::new() } else { positional[1..].to_vec() };
+    Ok(Options { cores, ram_mb, lkm, target, args, quiet, trace_blocks })
 }
 
 fn print_help() {
@@ -567,8 +574,7 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
     // The new guest thread needs its own VREGS/RAS/indirect cache. The JIT
     // keeps r14 pointing at a JitContext; make it point at this thread's copy.
     let jit_ctx_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
-    let jit_slot = CHILD_NEXT.load(Ordering::Relaxed).saturating_sub(1) % jit_ctx_frames.len();
-    let jit_ctx_ptr = jit_ctx_frames[jit_slot] as *mut JitContext;
+    let jit_ctx_ptr = jit_ctx_frames[slot] as *mut JitContext;
     let jit = &mut *JIT_PTR.load(Ordering::Acquire);
     let parent_ctx = jit.current_context_ptr();
     unsafe {
@@ -710,17 +716,8 @@ fn guest_bytes(image: &LoadedImage, pc: GuestVaddr, max: usize) -> Vec<u8> {
     // address space process_vm_readv resolves any live guest mapping and
     // reports EFAULT for an unmapped PC instead of faulting the host.
     let mut buf = vec![0u8; max];
-    // Guest virtual addresses are host addresses in the flat backend. Copy
-    // directly, page by page so a 256-byte fetch never crosses into an
-    // unmapped page and faults the host.
-    let mut off = 0usize;
-    while off < max {
-        let addr = pc.wrapping_add(off as u64);
-        let n = (max - off).min(4096 - (addr & 4095) as usize);
-        unsafe {
-            core::ptr::copy_nonoverlapping(addr as *const u8, buf[off..].as_mut_ptr(), n);
-        }
-        off += n;
+    if unsafe { read_guest(pc, buf.as_mut_ptr(), max) } != 0 {
+        buf.clear();
     }
     buf
 }
@@ -1391,6 +1388,10 @@ fn main() {
         }
     };
 
+    if let Some(module) = &opts.lkm {
+        std::process::exit(lkm::run(module.to_str().unwrap_or("")));
+    }
+
     let is_appimage = opts
         .target
         .extension()
@@ -1417,6 +1418,11 @@ fn main() {
     } else {
         opts.target.clone()
     };
+
+    // AArch64 ET_REL objects are kernel modules, not userspace executables.
+    if elf_ident(&target) == Some((1, 183)) {
+        std::process::exit(lkm::run(target.to_str().unwrap_or("")));
+    }
 
     VERBOSE.store(!opts.quiet, Ordering::Relaxed);
     TRACE_BLOCKS.store(opts.trace_blocks, Ordering::Relaxed);
@@ -1488,9 +1494,14 @@ fn main() {
             .iter()
             .filter(|s| matches!(s.prot, loader::Prot::ReadExec))
             .collect();
-        if let Some(s) = execs.first() {
-            *GUEST_EXEC_RANGE.lock().unwrap_or_else(|e| e.into_inner()) =
-                (s.guest_base, s.guest_base + s.len as u64);
+        if let Some((first, rest)) = execs.split_first() {
+            let mut lo = first.guest_base;
+            let mut hi = first.guest_base + first.len as u64;
+            for s in rest {
+                lo = lo.min(s.guest_base);
+                hi = hi.max(s.guest_base + s.len as u64);
+            }
+            *GUEST_EXEC_RANGE.lock().unwrap_or_else(|e| e.into_inner()) = (lo, hi);
         }
     }
     sys::set_guest_stack_range(image.stack_top - 8 * 1024 * 1024, image.stack_top);
