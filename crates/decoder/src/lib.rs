@@ -2313,7 +2313,15 @@ pub fn eliminate_dead_flags(ops: &mut Vec<IrOp>, pc_map: &mut Vec<(u32, GuestVad
         return;
     }
     let mut keep = vec![true; n];
-    let mut live = false;
+    // Flags written before a control-flow transfer escape the block: the
+    // callee/caller or branch target can read NZCV afterwards. Treating the
+    // transfer as a flag sink dropped `cmp` before `ret`, which made AArch64
+    // `b.ne` after a call use stale flags.
+    let escapes = matches!(
+        ops.last(),
+        Some(IrOp::Br { .. } | IrOp::Bl { .. } | IrOp::BR { .. } | IrOp::Blr { .. } | IrOp::Ret { .. })
+    );
+    let mut live = escapes;
     for i in (0..n).rev() {
         let (reads, writes, pure) = flag_behavior(&ops[i]);
         if reads {
@@ -3023,7 +3031,9 @@ mod tests {
             _ => panic!("expected AddImm"),
         }
         match &ops[1] {
-            IrOp::SubImm { flags, .. } => assert!(!flags.flags_written),
+            // The final Br transfers control away; NZCV escapes to the
+            // successor block, so this writer is now live.
+            IrOp::SubImm { flags, .. } => assert!(flags.flags_written),
             _ => panic!("expected SubImm"),
         }
         assert_eq!(map.len(), 3);

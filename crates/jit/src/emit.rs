@@ -544,6 +544,11 @@ impl Emitter {
             // the guest into arbitrary early-heap pointers.
             let mut use_reg = a.create_label();
             let mut have = a.create_label();
+            // The RAS probe uses cmp/sub, which clobber the guest's live
+            // EFLAGS. A `cmp` immediately before `ret` must still control a
+            // `b.ne` in the caller after the block boundary, so save/restore
+            // the flags around the prediction.
+            a.pushfq()?;
             a.cmp(ctx(CTX_SRAS_SP), 0i32)?;
             a.je(use_reg)?;
             a.mov(rax, ctx(CTX_SRAS_SP))?;
@@ -559,6 +564,7 @@ impl Emitter {
             a.set_label(&mut use_reg)?;
             self.load_reg(a, reg, rsi)?;
             a.set_label(&mut have)?;
+            a.popfq()?;
         } else {
             self.load_reg(a, reg, rsi)?;
         }
