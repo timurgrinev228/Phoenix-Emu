@@ -1530,36 +1530,28 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
         eprintln!("[clonetrace] clone3 size={size} flags={:#x} tls={:#x}", args.flags, args.tls);
     }
-    // CLONE_VFORK children rely on the parent being suspended until exec/exit;
-    // the host-thread emulation cannot provide that yet. Report ENOSYS so
-    // glibc falls back to its plain vfork path.
-    if args.flags & CLONE_VFORK != 0 {
-        return -(ENOSYS as i64);
-    }
-    // A real host clone with CLONE_VM leaves the child sharing glibc's heap
-    // and pthread TCB with the parent, which corrupts malloc. The embedder
-    // can instead create a proper host thread with its own TCB and run the
-    // guest child there.
-    if let Some(spawn) = crate::state::clone_thread_fn() {
-        let parent = crate::state::current_context();
-        // CLONE_SETTLS absent (e.g. posix_spawn's CLONE_VM|CLONE_VFORK)
-        // means the child keeps the parent's TLS until execve. A zero here
-        // would make every TPIDR-relative access fault at a low address.
-        let tls = if args.tls != 0 {
-            args.tls
-        } else if parent.is_null() {
-            0
-        } else {
-            unsafe { (*parent).tpidr_el0 }
-        };
-        crate::state::set_clone_child_tls(tls);
-        if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
-            eprintln!(
-                "[clonetrace] clone3 spawn flags={:#x} tls={:#x} parent_ctx={:p}",
-                args.flags, tls, parent
-            );
+    // A host thread with CLONE_VM has its own TCB, but a vfork child must
+    // suspend the parent until it execs/exits. Use the real kernel vfork for
+    // that path below; the thread emulation is only for ordinary CLONE_VM.
+    if args.flags & CLONE_VM != 0 && args.flags & CLONE_VFORK == 0 {
+        if let Some(spawn) = crate::state::clone_thread_fn() {
+            let parent = crate::state::current_context();
+            let tls = if args.tls != 0 {
+                args.tls
+            } else if parent.is_null() {
+                0
+            } else {
+                unsafe { (*parent).tpidr_el0 }
+            };
+            crate::state::set_clone_child_tls(tls);
+            if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+                eprintln!(
+                    "[clonetrace] clone3 spawn flags={:#x} tls={:#x} parent_ctx={:p}",
+                    args.flags, tls, parent
+                );
+            }
+            return unsafe { spawn(parent, args.stack) };
         }
-        return unsafe { spawn(parent, args.stack) };
     }
     // Keep the host stack pointer in a register across the syscall: the
     // child starts on the guest stack, so a Rust local would be unreadable
@@ -1572,9 +1564,13 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     };
     crate::state::set_clone_child_tls(tls);
     // The guest TLS pointer is a guest virtual address, not a valid host FS
-    // base. Letting the host apply CLONE_SETTLS would break libc in the child;
-    // keep the guest value in CpuState.tpidr_el0 instead.
-    args.flags = host_clone_flags(args.flags);
+    // base. Keep it in CpuState.tpidr_el0 instead. A vfork child needs the
+    // real CLONE_VM|CLONE_VFORK semantics (shared memory + suspended parent),
+    // so only SETTLS is stripped in that case.
+    args.flags &= !CLONE_SETTLS;
+    if args.flags & CLONE_VFORK == 0 {
+        args.flags &= !CLONE_VM;
+    }
     crate::state::clone_begin();
     let mut nr = raw::SYS_CLONE3 as i64;
     let ret: i64;
