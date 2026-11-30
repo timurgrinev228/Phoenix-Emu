@@ -20,7 +20,17 @@ use ir::CpuState;
 use core::ffi::CStr;
 use rustix::fd::{BorrowedFd, IntoRawFd};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+/// Guest brk arena base. Set from the loaded image so static AArch64 binaries
+/// get pointers in the low address range they expect; the default is only a
+/// fallback for callers that never publish an image.
+static GUEST_BRK_BASE: AtomicU64 = AtomicU64::new(0x6200_0000_0000);
+
+pub fn set_guest_brk_base(base: u64) {
+    GUEST_BRK_BASE.store(base, Ordering::Relaxed);
+}
 
 // Guest AArch64 syscall numbers not present in phoenix-emu-ir (asm-generic/unistd.h).
 pub const GUEST_EPOLL_CREATE1: u64 = 20;
@@ -1403,16 +1413,24 @@ static GUEST_BRK: OnceLock<Mutex<GuestBrk>> = OnceLock::new();
 /// heap base and dereferences. Keep a fixed guest-address region instead.
 unsafe fn handle_brk(request: u64) -> i64 {
     let brk = GUEST_BRK.get_or_init(|| {
-        const BASE: u64 = 0x6200_0000_0000;
+        let base = match GUEST_BRK_BASE.load(Ordering::Relaxed) {
+            0 => 0x6200_0000_0000,
+            b => b,
+        };
         const SIZE: usize = 64 * 1024 * 1024;
-        let flags = rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED_NOREPLACE;
-        let ptr = rustix::mm::mmap_anonymous(
-            BASE as *mut core::ffi::c_void,
-            SIZE,
-            rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE,
-            flags,
-        )
-        .expect("reserve guest brk region");
+        let prot = rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE;
+        let fixed = rustix::mm::MapFlags::PRIVATE | rustix::mm::MapFlags::FIXED_NOREPLACE;
+        // A fixed guest address is only a preference: a previous process or
+        // another mapping may own it. Never panic — the guest only needs a
+        // live pointer back from brk(), not a specific address.
+        let ptr = match rustix::mm::mmap_anonymous(
+            base as *mut core::ffi::c_void, SIZE, prot, fixed,
+        ) {
+            Ok(p) => p,
+            Err(_) => rustix::mm::mmap_anonymous(
+                core::ptr::null_mut(), SIZE, prot, rustix::mm::MapFlags::PRIVATE,
+            ).expect("reserve guest brk region"),
+        };
         Mutex::new(GuestBrk {
             start: ptr as u64,
             cur: ptr as u64,

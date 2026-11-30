@@ -7,8 +7,8 @@ use ir::{CpuState, GuestVaddr};
 use jit::{ExitReason, Jit, JitContext};
 use loader::{try_load_elf, try_open_appimage, LoadedImage};
 use sys::{
-    dispatch, install_handlers, set_current_context, set_guest_process_info, set_gs_base,
-    set_guest_arch, GuestArch, HostCallbacks, PcMapEntry,
+    dispatch, install_handlers, set_current_context, set_guest_brk_base,
+    set_guest_process_info, set_gs_base, set_guest_arch, GuestArch, HostCallbacks, PcMapEntry,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -870,6 +870,20 @@ fn update_virtual_counter(state: &mut CpuState) {
 
 fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
+    // Static AArch64 binaries keep their heap immediately above their last
+    // PT_LOAD and can truncate/compress pointers assuming a low address.
+    let brk_base = if image.loader_entry.is_none() && image.entry < 0x8000_0000 {
+        // Static ET_EXEC: heap must follow its low PT_LOAD segments.
+        let image_end = image.segments.iter()
+            .map(|s| s.guest_base + s.len as u64)
+            .max()
+            .unwrap_or(0x0040_0000);
+        (image_end + 0x1000) & !0xfff
+    } else {
+        // Dynamic PIEs live high; keep the existing separate arena.
+        0
+    };
+    set_guest_brk_base(brk_base);
     let state_ptr = Box::into_raw(state_box);
     unsafe {
         if let Err(e) = set_gs_base(&*state_ptr) {
@@ -913,6 +927,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         JIT_PTR.store(jit_ptr, Ordering::Release);
         PHOENIX_JIT_ADDR = jit_ptr as u64;
     }
+
 
     // Run IFUNC resolvers as guest code before the main dispatch loop. Their
     // results are written straight into the GOT; otherwise PLT calls would
@@ -1008,6 +1023,8 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             let _ = jit.chain_blocks(from, at);
         }
         let state = unsafe { &mut *state_ptr };
+
+
         update_virtual_counter(state);
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);

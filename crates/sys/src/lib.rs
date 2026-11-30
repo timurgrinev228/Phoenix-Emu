@@ -44,7 +44,7 @@ pub use state::{
     guest_handler, set_callbacks, set_current_context, set_guest_arch, set_guest_handler, GuestArch,
     HostCallbacks, PcMapEntry,
 };
-pub use syscalls::{dispatch, map_syscall, set_guest_process_info, set_guest_stack_range, SyscallAction};
+pub use syscalls::{dispatch, map_syscall, set_guest_brk_base, set_guest_process_info, set_guest_stack_range, SyscallAction};
 
 // Re-export the kernel structures under the names used in the task statement.
 pub use layout::{
