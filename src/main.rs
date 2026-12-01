@@ -1052,12 +1052,48 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             }
         }
         if let Some(from) = pending_chain.take() {
-            let _ = jit.chain_blocks(from, at);
+            if std::env::var_os("PHOENIX_NO_CHAIN").is_none() {
+                let _ = jit.chain_blocks(from, at);
+            }
         }
         let state = unsafe { &mut *state_ptr };
 
 
         update_virtual_counter(state);
+        if std::env::var_os("PHOENIX_TRACE_REGS").is_some() {
+            eprint!("[regs] PC={:016x}", at);
+            for (i, v) in state.x.iter().enumerate() {
+                if i % 2 == 0 { eprint!(" X{:02}={:016x}", i, v); }
+                else { eprint!("\n[regs] X{:02}={:016x}", i, v); }
+            }
+            eprintln!("\n[regs] SP={:016x} NZCV={:x}", state.sp, state.nzcv);
+        }
+        if let Ok(spec) = std::env::var("PHOENIX_WATCH_ADDR") {
+            static FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+            let addr = u64::from_str_radix(spec.trim_start_matches("0x"), 16).unwrap_or(0);
+            if addr != 0 {
+                let val = unsafe { *(addr as *const u64) };
+                let first = FIRST.load(Ordering::Relaxed);
+                if first == u64::MAX {
+                    FIRST.store(val, Ordering::Relaxed);
+                } else if val != first {
+                    eprintln!("[watch] {addr:#x}: {first:#x} -> {val:#x} before block {at:#x}");
+                    FIRST.store(val, Ordering::Relaxed);
+                }
+            }
+        }
+        if let Ok(spec) = std::env::var("PHOENIX_DUMP_PC") {
+            static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let want = u64::from_str_radix(spec.trim_start_matches("0x"), 16).ok();
+            if want == Some(at) && !DUMPED.swap(true, Ordering::Relaxed) {
+                eprintln!("[dump] pc={at:#x} x0..x7={:x?} x20={:#x} x25={:#x} sp={:#x} nzcv={:#x}",
+                    &state.x[..8], state.x[20], state.x[25], state.sp, state.nzcv);
+                for (name, addr) in [("x0", state.x[0]), ("x25", state.x[25])] {
+                    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, 64) };
+                    eprintln!("[dump] {name}@{addr:#x}: {:02x?}", bytes);
+                }
+            }
+        }
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
         if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
@@ -1077,7 +1113,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         match reason {
             ExitReason::BlockEnd(pc) => {
                 state.pc = pc;
-                if jit.lookup(pc).is_some() {
+                if jit.lookup(pc).is_some() && std::env::var_os("PHOENIX_NO_CHAIN").is_none() {
                     let _ = jit.chain_blocks(at, pc);
                 } else {
                     pending_chain = Some(at);
@@ -1404,21 +1440,45 @@ fn main() {
     if let Some(rootfs) = &opts.rootfs {
         std::env::set_var("PHOENIX_ROOTFS", rootfs);
     }
+    if std::env::var_os(sys::exec::INSTALL_ENV).is_some()
+        || sys::exec::is_installer_name(
+            opts.target.file_name().and_then(|s| s.to_str()).unwrap_or(""))
+    {
+        std::env::set_var(sys::exec::INSTALL_ENV, "1");
+        sys::state::set_install_root(true);
+    }
 
     let target_path = {
         let p = &opts.target;
-        let s = p.to_string_lossy();
-        let mapped = match std::env::var_os("PHOENIX_ROOTFS") {
-            Some(root) if s.starts_with('/') && !s.starts_with("/proc")
-                && !s.starts_with("/sys") && !s.starts_with("/dev")
-                && !s.starts_with("/run") && !s.starts_with("/tmp")
-                && !s.starts_with("/home") => {
-                let candidate = PathBuf::from(root).join(s.trim_start_matches('/'));
-                if candidate.exists() { candidate } else { p.clone() }
+        // Bare command names are resolved inside the rootfs, like a guest
+        // shell would: `phoenix apt install fastfetch` runs guest /usr/bin/apt.
+        let mut found = None;
+        if !p.to_string_lossy().contains('/') {
+            if let Some(root) = std::env::var_os("PHOENIX_ROOTFS") {
+                for dir in ["usr/bin", "bin", "usr/sbin", "sbin"] {
+                    let candidate = PathBuf::from(&root).join(dir).join(p);
+                    if candidate.is_file() {
+                        found = Some(candidate);
+                        break;
+                    }
+                }
             }
-            _ => p.clone(),
-        };
-        mapped
+        }
+        if let Some(candidate) = found {
+            candidate
+        } else {
+            let s = p.to_string_lossy();
+            match std::env::var_os("PHOENIX_ROOTFS") {
+                Some(root) if s.starts_with('/') && !s.starts_with("/proc")
+                    && !s.starts_with("/sys") && !s.starts_with("/dev")
+                    && !s.starts_with("/run") && !s.starts_with("/tmp")
+                    && !s.starts_with("/home") => {
+                    let candidate = PathBuf::from(root).join(s.trim_start_matches('/'));
+                    if candidate.exists() { candidate } else { p.clone() }
+                }
+                _ => p.clone(),
+            }
+        }
     };
 
     let is_appimage = target_path
@@ -1470,7 +1530,7 @@ fn main() {
         .filter(|d| d.is_dir())
         .map(|d| d.to_string_lossy().into_owned())
         .unwrap_or_else(|| "/usr/aarch64-linux-gnu/lib".to_string());
-    let extra = match std::env::var_os("PHOENIX_ROOTFS") {
+    let (extra, rootfs_search) = match std::env::var_os("PHOENIX_ROOTFS") {
         Some(root) => {
             let root = PathBuf::from(root);
             let mut dirs = Vec::new();
@@ -1480,25 +1540,31 @@ fn main() {
                     dirs.push(candidate.to_string_lossy().into_owned());
                 }
             }
-            dirs.push(extra);
-            dirs.join(":")
+            (dirs.join(":"), true)
         }
-        None => extra,
+        None => (extra, false),
     };
-    if Path::new(&extra).is_dir() {
-        let extra = extra.as_str();
-        let current = std::env::var("LD_LIBRARY_PATH").unwrap_or_default();
-        let merged = if current.is_empty() || current.split(':').any(|p| p == extra) {
-            extra.to_string()
+    if rootfs_search || Path::new(&extra).is_dir() {
+        let current = std::env::var_os("LD_LIBRARY_PATH").unwrap_or_default();
+        let current = current.to_string_lossy();
+        let merged = if current.is_empty() {
+            extra.clone()
         } else {
-            format!("{extra}:{current}")
+            let mut parts: Vec<&str> = current.split(':').filter(|p| !p.is_empty()).collect();
+            for p in extra.split(':') {
+                if !p.is_empty() && !parts.iter().any(|v| *v == p) {
+                    parts.push(p);
+                }
+            }
+            parts.join(":")
         };
         std::env::set_var("LD_LIBRARY_PATH", merged);
     }
     // Do not leak emulator-internal markers or the host's native-architecture
     // toolchain hints into the guest environment.
     let envp: Vec<String> = std::env::vars_os()
-        .filter(|(k, _)| !k.to_string_lossy().starts_with("PHOENIX_EMU_"))
+        .filter(|(k, _)| !k.to_string_lossy().starts_with("PHOENIX_EMU_")
+            && k != std::ffi::OsStr::new(sys::exec::INSTALL_ENV))
         .map(|(k, v)| {
             let mut entry = k.to_string_lossy().into_owned();
             entry.push('=');
@@ -1508,7 +1574,24 @@ fn main() {
         .collect();
     // AArch64 entry ABI requires argc >= 1: argv[0] is the guest path itself.
     // Without it glibc's startup skips a NULL and finds auxv 8 bytes off.
-    let mut guest_argv = vec![target.to_string_lossy().into_owned()];
+    // `/proc/self/exe` must be an absolute path that the guest can open:
+    // rootfs binaries are shown as their in-container path, host binaries as
+    // their real absolute path. `_dl_get_origin` asserts linkval[0] == '/'.
+    let guest_exe_display = {
+        let absolute = |p: &Path| -> String {
+            std::fs::canonicalize(p)
+                .map(|c| c.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| p.to_string_lossy().into_owned())
+        };
+        match std::env::var_os("PHOENIX_ROOTFS")
+            .map(PathBuf::from)
+            .and_then(|root| target.strip_prefix(&root).ok().map(|rel| (root, rel.to_path_buf())))
+        {
+            Some((_root, rel)) => format!("/{}", rel.to_string_lossy()),
+            None => absolute(&target),
+        }
+    };
+    let mut guest_argv = vec![guest_exe_display];
     guest_argv.extend(opts.args_string());
     set_guest_process_info(&guest_argv[0], &guest_argv[1..]);
     let image = match try_load_elf(&target, &guest_argv, &envp, opts.cores, opts.ram_mb) {

@@ -3037,6 +3037,17 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonSxtl { vd, vn, elem_bytes, high } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                if *high { a.psrldq(xmm0, 8)?; }
+                match *elem_bytes {
+                    1 => a.pmovsxbw(xmm0, xmm0)?,
+                    2 => a.pmovsxwd(xmm0, xmm0)?,
+                    4 => a.pmovsxdq(xmm0, xmm0)?,
+                    _ => return Err(JitError::Unsupported("NeonSxtl elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonCmeq { vd, vn, vm, lanes } => {
                 a.movdqu(xmm0, slot(*vn))?;
                 a.movdqu(xmm1, slot(*vm))?;
@@ -3323,10 +3334,15 @@ impl Emitter {
             IrOp::FmovFromGpr { vd, rn, wide } => {
                 let slot_off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
                 self.load_reg(&mut a, *rn, rax)?;
-                a.mov(qword_ptr(r14 + slot_off), rax)?;
-                if !*wide {
-                    // `fmov Sd, Wn` zeroes the upper 96 bits of the vector.
-                    a.mov(qword_ptr(r14 + slot_off + 8), 0i32)?;
+                if *wide {
+                    a.mov(qword_ptr(r14 + slot_off), rax)?;
+                } else {
+                    // `fmov Sd, Wn` writes only Wn and zeroes the upper 96
+                    // bits. Copying the whole 64-bit register left garbage in
+                    // element 1 and corrupted glibc's computed timespec.
+                    a.mov(dword_ptr(r14 + slot_off), eax)?;
+                    a.mov(qword_ptr(r14 + slot_off + 4), 0i32)?;
+                    a.mov(dword_ptr(r14 + slot_off + 12), 0i32)?;
                 }
             }
             IrOp::FmovToGpr { rd, vn, wide } => {
@@ -3581,9 +3597,12 @@ impl Emitter {
             IrOp::NeonInsGpr { vd, rn, dst, elem_bytes } => {
                 let v = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, v)?;
+                // `ins Vd.<T>[lane], Xn` writes element `lane`, i.e. byte
+                // offset `lane * elem_bytes` inside the 16-byte vector. The
+                // old `(dst & 1) * 8 + (8 - elem_bytes)` formula used the
+                // wrong lane for every element width except 8-byte lane 1.
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16
-                    + (*dst as usize & 1) * 8
-                    + (8 - *elem_bytes as usize)) as i32;
+                    + (*dst as usize) * (*elem_bytes as usize)) as i32;
                 match *elem_bytes {
                     8 => a.mov(qword_ptr(r14 + off), rax)?,
                     4 => a.mov(dword_ptr(r14 + off), eax)?,

@@ -351,6 +351,8 @@ pub enum IrOp {
     /// USXT/UXTL: widen integer lanes, zero-extending `elem_bytes` to double width.
     /// `high` selects the UXTLL2 form (source upper half).
     NeonUxtl { vd: u8, vn: u8, elem_bytes: u8, high: bool },
+    /// SXTL/SXTL2: widen integer lanes, sign-extending `elem_bytes` to double width.
+    NeonSxtl { vd: u8, vn: u8, elem_bytes: u8, high: bool },
     /// UCVTF: convert an unsigned GPR to a scalar FP register.
     Ucvtf { vd: u8, rn: RegIndex, wide: bool, dbl: bool },
     /// UCVTF with fixed-point scale: value = unsigned(GPR) / 2^fbits.

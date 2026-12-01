@@ -9,7 +9,7 @@ use crate::layout::{GuestUContext, KernelUContext};
 use crate::raw;
 use ir::CpuState;
 use core::cell::Cell;
-use core::sync::atomic::{AtomicI32, AtomicPtr, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 
 /// Result of a host-PC → guest-PC lookup performed by the JIT owner.
 #[repr(C)]
@@ -163,6 +163,21 @@ pub fn sigreturn_context() -> *mut CpuState {
 /// executing. A host signal arriving with this marker belongs to the guest;
 /// everything else with a host RIP outside JIT code is a real host fault.
 static GUEST_RAISED_SIGNAL: AtomicI32 = AtomicI32::new(0);
+
+/// Root-like credentials for package-manager processes running from the
+/// rootfs. Set for apt/dpkg and inherited by every guest child they spawn;
+/// ordinary guest programs keep the real host credentials.
+static INSTALL_ROOT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub fn set_install_root(on: bool) {
+    INSTALL_ROOT.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+pub fn install_root() -> bool {
+    INSTALL_ROOT.load(Ordering::Relaxed)
+}
 
 /// Last guest syscall number/result, per host thread, for JIT fault traces.
 /// A process-global value mixes unrelated guest threads and clone children.

@@ -311,7 +311,13 @@ fn rootfs_path(path: &[u8], write: bool) -> Vec<u8> {
         return path.to_vec();
     }
     let candidate = root.join(guest.trim_start_matches('/'));
-    if !write && !candidate.exists() {
+    // Shared objects must never fall through to the host's x86-64 /lib:
+    // the guest loader probes many candidate names that do not exist in the
+    // rootfs, and finding a host ELF there aborts with "wrong ELF class".
+    // An aarch64 rootfs owns the whole library namespace.
+    let library = guest.starts_with("/lib/") || guest.starts_with("/usr/lib/")
+        || guest.ends_with(".so") || guest.contains(".so.");
+    if !write && !candidate.exists() && !library {
         return path.to_vec();
     }
     let mut out = candidate.to_string_lossy().as_bytes().to_vec();
@@ -405,6 +411,13 @@ fn virtual_content(path: &str) -> Option<Vec<u8>> {
         }
     }
     if path == "/etc/ld.so.cache" {
+        // With a rootfs, its own cache is authoritative. When it has none,
+        // return an empty cache so ld.so falls back to searching the mapped
+        // /lib and /usr/lib directories instead of using stale host paths.
+        if let Some(root) = std::env::var_os("PHOENIX_ROOTFS") {
+            let candidate = PathBuf::from(root).join("etc/ld.so.cache");
+            return Some(std::fs::read(candidate).unwrap_or_default());
+        }
         // The host cache describes x86-64 libraries. Serve a generated cache
         // of the AArch64 sysroot instead so ld.so resolves the same libc/libm
         // the qemu reference does.
@@ -595,6 +608,26 @@ pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
 }
 
 unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
+    if nr == 73 && std::env::var_os("PHOENIX_DEBUG_POLL").is_some() {
+        eprintln!("[dbgpoll] a={a:x?} t0={:?} t1={:?}",
+                  memory::read_u64(a[2]), memory::read_u64(a[2].wrapping_add(8)));
+        for i in 0..3 {
+            eprintln!("[dbgpoll] pfd{i}={:?} {:?}",
+                      memory::read_u64(a[0].wrapping_add(i*8)), memory::read_u64(a[0].wrapping_add(i*8+8)));
+        }
+    }
+    // Package managers from the rootfs need root-like credentials. The host
+    // process stays unprivileged: only the guest-visible answers change, and
+    // ownership changes on rootfs files are a no-op because the container is
+    // already owned by the invoking user.
+    if state::install_root()
+        && matches!(nr,
+            GUEST_GETUID_AARCH64 | GUEST_GETEUID_AARCH64
+            | GUEST_GETGID_AARCH64 | GUEST_GETEGID_AARCH64
+            | 144 | 146 | 147 | 149 | 54 | 55)
+    {
+        return 0;
+    }
     let action = match map_syscall(nr) {
         Some(a) => a,
         None => {
@@ -1509,6 +1542,9 @@ unsafe fn handle_brk(request: u64) -> i64 {
         })
     });
     let mut b = brk.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var_os("PHOENIX_DEBUG_BRK").is_some() {
+        eprintln!("[dbgbrk] req={request:#x} start={:#x} cur={:#x} end={:#x}", b.start, b.cur, b.end);
+    }
     if request != 0 && request >= b.start && request <= b.end {
         b.cur = request;
     }

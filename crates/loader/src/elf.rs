@@ -501,6 +501,11 @@ pub fn try_load_elf(
     if let Some(interp) = interp_path.clone() {
         let tail = interp.trim_start_matches('/');
         let mut candidates = vec![PathBuf::from(&interp)];
+        // A rootfs owns its dynamic linker. Prefer it over any host sysroot
+        // so both ld.so and libc come from the same guest distribution.
+        if let Some(root) = std::env::var_os("PHOENIX_ROOTFS") {
+            candidates.insert(0, PathBuf::from(root).join(tail));
+        }
         // Explicit loader override for guests whose PT_INTERP lives outside a
         // standard sysroot (notably Android's /system/bin/linker64). The value
         // is a host path to an AArch64 ELF and must point at the real binary,

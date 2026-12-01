@@ -1226,8 +1226,29 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
 
+    // SXTL/SXTL2 must be recognised before MOVI: both share cmode 0xA, but
+    // SXTL carries the source register in bits 21..19 instead of leaving them
+    // zero. glibc's __poll uses `sxtl v31.2d, v31.2s` to build its timespec;
+    // decoding it as MOVI made poll wait on a garbage timeout.
+    if (word & 0x7F00_FC00) == 0x0F00_A400 || (word & 0x7F00_FC00) == 0x4F00_A400 {
+        let elem_bytes = match field(word, 19, 0x7) {
+            1 => 1,
+            2 => 2,
+            4 => 4,
+            _ => return None,
+        };
+        return Some(IrOp::NeonSxtl {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes,
+            high: (word & 0x4000_0000) != 0,
+        });
+    }
+
     // MOVI Vd.4H/8H, #imm8, LSL #8 (cmode 0xA/0xB).
-    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000 {
+    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000
+        && (word & 0x0038_0000) == 0
+    {
         let cmode = field(word, 12, 0xF);
         if cmode == 0xA || cmode == 0xB {
             let imm8 = ((word >> 5) & 7) as u16;
@@ -1242,7 +1263,9 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     // Bit 28 separates MOVI/MVNI (0) from FMADD/FMSUB/FNMADD (1). The old
     // 0x2F18 mask ignored it and turned `fmadd d0,d31,d0,d0` in libm's pow
     // into `movi v0.2s,#31`, replacing the result with a denormal pattern.
-    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000 {
+    if (word & 0xBF18_0000) == 0x0F00_0000 && (word & 0x6000_0000) != 0x6000_0000
+        && (word & 0x0038_0000) == 0
+    {
         let cmode = field(word, 12, 0xF);
         let elem_bytes = match cmode { 0xE => 1, 0x8 => 2, 0x0 => 4, _ => 0 };
         if elem_bytes != 0 {

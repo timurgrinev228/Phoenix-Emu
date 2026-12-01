@@ -1,7 +1,7 @@
 //! `execve` / `execveat` interception for AArch64 ELF targets.
 //!
 //! When the guest asks to execute an AArch64 ELF we rewrite argv so the host
-//! launches `<phoenix-emu_self> <target> [original args...]`. The original argv and
+//! launches `<phoenix_self> <target> [original args...]`. The original argv and
 //! envp are passed through `PHOENIX_EMU_GUEST_ARGV` / `PHOENIX_EMU_GUEST_ENVP` as
 //! hex-encoded, NUL-separated lists (environment variables cannot contain
 //! NUL bytes). stdio (fds 0, 1, 2) is left completely untouched.
@@ -18,6 +18,13 @@ const AT_FDCWD: i64 = -100;
 
 pub const ARGV_ENV: &str = "PHOENIX_EMU_GUEST_ARGV";
 pub const ENVP_ENV: &str = "PHOENIX_EMU_GUEST_ENVP";
+pub const INSTALL_ENV: &str = "PHOENIX_INSTALL_ROOT";
+
+/// AArch64 package tools from the rootfs get root-like guest credentials.
+pub fn is_installer_name(name: &str) -> bool {
+    matches!(name, "apt" | "apt-get" | "apt-cache" | "dpkg" | "ldconfig"
+        | "update-alternatives" | "debconf" | "dpkg-reconfigure")
+}
 
 /// Return true if the file begins with an ELF64 little-endian header whose
 /// `e_machine` is `EM_AARCH64`.
@@ -185,6 +192,16 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
         .filter(|item| !is_internal_env(item, ARGV_ENV) && !is_internal_env(item, ENVP_ENV))
         .collect();
 
+    // Package managers need root-like guest credentials for themselves and
+    // every child (maintainer scripts, helper binaries, dpkg forks). The
+    // marker lives in the re-exec environment, not in the guest's envp.
+    let installer = is_installer_name(
+        std::path::Path::new(&guest_path).file_name().and_then(|s| s.to_str()).unwrap_or("")
+    );
+    let install_root = installer || state::install_root()
+        || std::env::var_os(INSTALL_ENV).is_some();
+    state::set_install_root(install_root);
+
     let self_path = match std::env::current_exe() {
         Ok(p) => p,
         Err(_) => return -2, // ENOENT
@@ -216,6 +233,9 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
             Ok(s) => new_env.push(s),
             Err(e) => return e as i64,
         }
+    }
+    if install_root {
+        new_env.push(std::ffi::CString::new(format!("{INSTALL_ENV}=1")).unwrap());
     }
     new_env.push(std::ffi::CString::new(argv_env).unwrap());
     new_env.push(std::ffi::CString::new(envp_env).unwrap());
