@@ -46,22 +46,33 @@ library thunking.
 - **Host CPU:** x86-64 (SSE4.2 or AVX2 recommended).
 - **OS:** x86-64 Linux (tested on Arch/CachyOS and Debian).
 - **Toolchain:** Rust 1.99+ (tested with 1.100.0). No C toolchain or LLVM needed.
+- **Rootfs setup tools:** `curl`, `tar`, `xz`, `dpkg-deb` and `python3`
+  (used by `scripts/bootstrap-rootfs.sh`; no root required).
 - **Guest libraries:** for dynamically linked binaries, an AArch64 rootfs with
-  `ld-linux-aarch64.so.1` and `libc.so.6`. `--rootfs` points at a real ARM64
-  userland (for example `~/phoenix` populated from Debian arm64 packages).
-  Static binaries and most AppImages carry their own libraries.
+  `ld-linux-aarch64.so.1` and `libc.so.6`. `scripts/bootstrap-rootfs.sh`
+  creates one at `~/phoenix`; `--rootfs` can point at any other ARM64
+  userland. Static binaries and most AppImages carry their own libraries.
 
 ## Quick start
 
 ```bash
 git clone https://github.com/timurgrinev228/Phoenix-Emu.git
 cd Phoenix-Emu
-cargo build --release
-cargo test --workspace
-sudo ln -sf "$PWD/target/release/phoenix" /bin/phoenix
+scripts/install.sh          # builds, installs ~/.local/bin/phoenix, bootstraps ~/phoenix
 ```
 
-Run an ARM64 ELF or AppImage:
+`install.sh` downloads the Ubuntu arm64 base tree and adds Debian arm64 `fish`
+and `fastfetch`; no root, no qemu and no target execution are needed during
+setup. Run `scripts/install.sh --system` to install `/usr/local/bin/phoenix`
+instead, or `scripts/bootstrap-rootfs.sh --root DIR` to create a rootfs only.
+
+Then run an ARM64 guest from the rootfs:
+
+```bash
+phoenix --rootfs ~/phoenix /usr/bin/fastfetch
+```
+
+Or run any ARM64 ELF or AppImage:
 
 ```bash
 phoenix [--cores N] [--ram M] [--rootfs DIR] <target.AppImage | target_arm64_elf> [args...]
