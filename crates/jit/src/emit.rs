@@ -3552,6 +3552,40 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm1)?;
             }
+            IrOp::NeonCmpZeroScalar { vd, vn, kind } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.pxor(xmm2, xmm2)?;
+                match *kind {
+                    0 => {
+                        // GT: vn > 0.
+                        a.movdqu(xmm1, xmm0)?;
+                        a.pcmpgtq(xmm1, xmm2)?;
+                    }
+                    3 => {
+                        // LT: 0 > vn.
+                        a.movdqu(xmm1, xmm2)?;
+                        a.pcmpgtq(xmm1, xmm0)?;
+                    }
+                    1 => {
+                        // GE: !(0 > vn).
+                        a.movdqu(xmm1, xmm2)?;
+                        a.pcmpgtq(xmm1, xmm0)?;
+                        a.pcmpeqd(xmm3, xmm3)?;
+                        a.pxor(xmm1, xmm3)?;
+                    }
+                    2 => {
+                        // LE: !(vn > 0).
+                        a.movdqu(xmm1, xmm0)?;
+                        a.pcmpgtq(xmm1, xmm2)?;
+                        a.pcmpeqd(xmm3, xmm3)?;
+                        a.pxor(xmm1, xmm3)?;
+                    }
+                    _ => return Err(JitError::Unsupported("NeonCmpZeroScalar kind")),
+                }
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.movq(qword_ptr(r14 + off), xmm1)?;
+                a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+            }
             IrOp::FmovFloatImm { vd, bits, size } => {
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
                 a.mov(rax, *bits as i64)?;

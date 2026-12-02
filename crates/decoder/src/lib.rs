@@ -1199,6 +1199,27 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- CMGT/CMGE/CMLE/CMLT Dd, Dn, #0 (scalar compare with zero) -------
+    // The scalar form only exists for 64-bit integer lanes (libgcc and
+    // libcrypto emit `cmge d31, d31, #0`); bit 30 selects the opcode pair
+    // and bit 12 selects the greater/less group.
+    {
+        let op = word & 0xFFE0_FC00;
+        if op == 0x5EE0_8800 || op == 0x7EE0_8800 || op == 0x7EE0_9800 || op == 0x5EE0_A800 {
+            let kind = match op {
+                0x5EE0_8800 => 0,
+                0x7EE0_8800 => 1,
+                0x7EE0_9800 => 2,
+                _ => 3,
+            };
+            return Some(IrOp::NeonCmpZeroScalar {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                kind,
+            });
+        }
+    }
+
     // ---- MOVI Vd.<T>, #0 -------------------------------------------------
     // AArch64 ASIMD modified-immediate group:
     //   0 Q op 0 11111 00000 cmode 01 0 defgh Vd   (zero immediate)
@@ -2720,6 +2741,11 @@ mod tests {
         assert!(matches!(d(0x9a0a0129), IrOp::AdcSbc { rd: 9, rn: 9, rm: 10, sbc: false, wide: true }));
         assert!(matches!(d(0x1e2e1008), IrOp::FmovFloatImm { vd: 8, bits: 0x3f80_0000, size: 4 }));
         assert!(matches!(d(0x0e20a800), IrOp::NeonCmltZero { vd: 0, vn: 0, elem_bytes: 1 }));
+        // Scalar 64-bit compare with zero, as emitted by libgcc/libcrypto.
+        assert!(matches!(d(0x5ee08bff), IrOp::NeonCmpZeroScalar { vd: 31, vn: 31, kind: 0 }));
+        assert!(matches!(d(0x7ee08bff), IrOp::NeonCmpZeroScalar { vd: 31, vn: 31, kind: 1 }));
+        assert!(matches!(d(0x7ee09bff), IrOp::NeonCmpZeroScalar { vd: 31, vn: 31, kind: 2 }));
+        assert!(matches!(d(0x5ee0abff), IrOp::NeonCmpZeroScalar { vd: 31, vn: 31, kind: 3 }));
         assert!(matches!(d(0x0e010d49), IrOp::NeonDup { vd: 9, rn: 10, elem_bytes: 1 }));
         assert!(matches!(d(0x2e298d40), IrOp::NeonCmeq8 { vd: 0, vn: 10, vm: 9 }));
         // Q=1 CMEQ v3.16b is a full 16-byte compare, not the 64-bit form.

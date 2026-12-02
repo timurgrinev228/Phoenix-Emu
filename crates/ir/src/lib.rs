@@ -498,6 +498,9 @@ pub enum IrOp {
     FmovFloatImm { vd: u8, bits: u64, size: u32 },
     /// CMLT Vd.<T>, Vn.<T>, #0: signed less-than-zero lane mask.
     NeonCmltZero { vd: u8, vn: u8, elem_bytes: u32 },
+    /// CMGT/CMGE/CMLE/CMLT Dd, Dn, #0: scalar 64-bit compare with zero.
+    /// `kind` is 0 = GT, 1 = GE, 2 = LE, 3 = LT; the upper 64 bits are zeroed.
+    NeonCmpZeroScalar { vd: u8, vn: u8, kind: u8 },
     /// CMEQ Vd.8B, Vn.8B, Vm.8B (64-bit vector compare).
     NeonCmeq8 { vd: u8, vn: u8, vm: u8 },
     /// CNTB Xd: number of bytes in a vector register (fixed 16 here).

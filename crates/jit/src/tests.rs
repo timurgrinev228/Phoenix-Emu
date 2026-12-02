@@ -1723,6 +1723,34 @@ fn neon_cmlt_zero_sets_lanes_for_negative_bytes() {
 }
 
 #[test]
+fn neon_cmp_zero_scalar_uses_signed_64_bit_lanes() {
+    let cases: [(u8, i64, u64); 8] = [
+        (0, -1, 0),
+        (0, 0, 0),
+        (0, 1, u64::MAX),
+        (1, 0, u64::MAX),
+        (1, -1, 0),
+        (2, 0, u64::MAX),
+        (2, 1, 0),
+        (3, -1, u64::MAX),
+    ];
+    for (kind, input, want) in cases {
+        let mut state = CpuState::new(0x1000, 0x8000, 0);
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        let mut jit = Jit::new();
+        jit.context.vregs[0..8].copy_from_slice(&input.to_le_bytes());
+        // The upper lane is input garbage and must not leak into the result.
+        jit.context.vregs[8..16].copy_from_slice(&0x7fff_ffff_ffff_ffffu64.to_le_bytes());
+        let block = crate::tests::block(vec![IrOp::NeonCmpZeroScalar { vd: 1, vn: 0, kind }]);
+        jit.compile(&block).unwrap();
+        jit.enter(&mut state);
+        let got = u64::from_le_bytes(jit.context.vregs[16..24].try_into().unwrap());
+        assert_eq!(got, want, "kind {kind}, input {input}");
+        assert_eq!(&jit.context.vregs[24..32], &[0u8; 8], "upper half must be zero");
+    }
+}
+
+#[test]
 fn neon_load_register_offset_reads_the_indexed_bytes() {
     let data: [u8; 16] = [0, 0, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut state = CpuState::new(0x1000, 0x8000, 0);
