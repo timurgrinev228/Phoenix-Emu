@@ -567,10 +567,10 @@ impl Jit {
     fn lower_unsupported(&mut self, reason: ExitReason, full_pc: u64, block_pc: u64) -> ExitReason {
         if matches!(reason, ExitReason::Unsupported(_)) {
             self.native_only.insert(full_pc);
-            // Mark the whole translator block too: otherwise its start is
-            // retried through the vendored backend and leaves at the same FP
-            // instruction forever.
-            self.native_only.insert(block_pc);
+            // Drop the vendored block for this start address: otherwise the
+            // dispatcher keeps seeing `has_translator`, skips native
+            // compilation and re-enters the same unsupported block forever.
+            self.translator_blocks.remove(&block_pc);
             ExitReason::Miss(full_pc)
         } else {
             reason
