@@ -1756,6 +1756,25 @@ fn cpyfp_copies_and_advances_both_pointers() {
     assert_eq!(dst[..8], src, "cpyfp must copy count bytes");
     assert_eq!(state.x[1], src.as_ptr() as u64 + 8);
     assert_eq!(state.x[3], dst.as_ptr() as u64 + 8);
+    assert_eq!(state.x[2], 0, "MOPS must consume the count register");
+}
+
+#[test]
+fn setm_fills_once_and_consumes_the_count() {
+    let mut dst = [0xaa_u8; 24];
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = 0x55;
+    state.x[2] = 16;
+    state.x[3] = dst.as_ptr() as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Setm { dst: 3, value: 1, count: 2 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(dst[..16], [0x55; 16], "setp must fill exactly the count");
+    assert_eq!(dst[16..], [0xaa; 8], "setp must not write past the count");
+    assert_eq!(state.x[3], dst.as_ptr() as u64 + 16);
+    assert_eq!(state.x[2], 0, "MOPS must consume the count register");
 }
 
 #[test]

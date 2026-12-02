@@ -239,11 +239,20 @@ fn decode_mops(word: u32) -> Option<IrOp> {
     if (word & 0xFFC0_F000) == 0x1980_0000 {
         return Some(IrOp::Nop);
     }
-    // `setp`/`setm [xD]!, [xN]!, xM` (0x19c10443 / 0x19c14443).
+    // `setp`/`setm`/`sete [xD]!, [xN]!, xM` (0x19c10443 / 0x19c14443 /
+    // 0x19c18443).  Only the prologue form starts a fill: the JIT implements
+    // it as one full-count store and advances the count register to zero, so
+    // the continuation forms must stay no-ops.  Decoding `setm`/`sete` as a
+    // second/third full fill re-ran the memset from the advanced pointer and
+    // zeroed the heap top chunk header right after tcache_init's 760-byte
+    // allocation, which made the next sysmalloc assert.
     // glibc's memset passes the fill byte in X1 and the length in X2. The
-    // encoded N field (bits 16..20) is the count and M (bits 5..9) is the
+    // encoded Xn field (bits 5..9) is the count and Xm (bits 16..20) is the
     // value; swapping them filled 0xff bytes with the length instead.
     if (word & 0xfff0_0000) == 0x19c0_0000 {
+        if word & 0x0000_c000 != 0 {
+            return Some(IrOp::Nop);
+        }
         return Some(IrOp::Setm {
             dst: (word & 0x1f) as u8,
             value: field(word, 16, 0x1f) as u8,
@@ -1231,18 +1240,24 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     // zero. glibc's __poll uses `sxtl v31.2d, v31.2s` to build its timespec;
     // decoding it as MOVI made poll wait on a garbage timeout.
     if (word & 0x7F00_FC00) == 0x0F00_A400 || (word & 0x7F00_FC00) == 0x4F00_A400 {
+        // An invalid elem_bytes means this is not SXTL but a MOVI immediate
+        // that happens to share the masked bits (e.g. `movi v0.4h, #1, lsl
+        // #8` = 0x0f00a420). Fall through instead of returning None so the
+        // MOVI decoder below still sees it.
         let elem_bytes = match field(word, 19, 0x7) {
             1 => 1,
             2 => 2,
             4 => 4,
-            _ => return None,
+            _ => 0,
         };
-        return Some(IrOp::NeonSxtl {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            elem_bytes,
-            high: (word & 0x4000_0000) != 0,
-        });
+        if elem_bytes != 0 {
+            return Some(IrOp::NeonSxtl {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                elem_bytes,
+                high: (word & 0x4000_0000) != 0,
+            });
+        }
     }
 
     // MOVI Vd.4H/8H, #imm8, LSL #8 (cmode 0xA/0xB).
@@ -3151,7 +3166,10 @@ mod mops_tests {
         assert!(matches!(decode_mops(0x1d01_0443),
             Some(IrOp::Cpyfp { dst: 3, src: 1, count: 2 })));
         assert!(matches!(decode_mops(0x1981_0443), Some(IrOp::Nop)));
-        assert!(matches!(decode_mops(0x19c1_4443), Some(IrOp::Setm { .. })));
+        // setm/sete continue a setp sequence; only setp fills.
+        assert!(matches!(decode_mops(0x19c1_0443), Some(IrOp::Setm { .. })));
+        assert!(matches!(decode_mops(0x19c1_4443), Some(IrOp::Nop)));
+        assert!(matches!(decode_mops(0x19c1_8443), Some(IrOp::Nop)));
         assert!(matches!(decode_sve_predicate(0x2522_1fe0),
             Some(IrOp::Whilelo { pd: 0, rn: 31, rm: 2, elem_bytes: 1 })));
     }

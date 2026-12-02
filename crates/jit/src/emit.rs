@@ -3797,6 +3797,11 @@ impl Emitter {
                 a.add(rax, rdx)?;
                 a.mov(gs(CpuState::reg_offset(*src)), rax)?;
                 self.store_reg(&mut a, *src, rax)?;
+                // MOPS advances the count register too.  The prologue form
+                // already copied the whole range here, and `cpyfm`/`cpyfe`
+                // are no-ops, so leave Xm at zero like the real instruction.
+                a.mov(rax, 0u64)?;
+                self.store_reg(&mut a, *count, rax)?;
             }
             IrOp::Setm { dst, value, count } => {
                 self.spill_all(&mut a)?;
@@ -3816,6 +3821,10 @@ impl Emitter {
                 a.pop(rdx)?;
                 a.mov(gs(CpuState::reg_offset(*dst)), rax)?;
                 self.store_reg(&mut a, *dst, rax)?;
+                // Same as Cpyfp: setp consumed the whole count, so xN must
+                // reach zero before the (now no-op) setm/sete continuations.
+                a.mov(rax, 0u64)?;
+                self.store_reg(&mut a, *count, rax)?;
             }
             IrOp::Whilelo { .. } => {
                 // Predicate shadow state is not consulted by the scalar paths
