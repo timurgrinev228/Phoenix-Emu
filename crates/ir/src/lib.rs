@@ -260,8 +260,10 @@ pub enum IrOp {
     /// Conditional compare with a register: `ccmp Rn, Rm, #nzcv, cond`.
     /// `negate` selects CCMN semantics (compare against `-Rm`).
     CcmpReg { rn: RegIndex, rm: RegIndex, nzcv: u32, cond: Cond, wide: bool, negate: bool },
-    /// No architectural side effect (NOP, DC ZVA, hints).
+    /// No architectural side effect (NOP, hints).
     Nop,
+    /// DC ZVA, Xt: zero the 64-byte block containing the address in Xt.
+    DcZva { rn: RegIndex },
     Csel { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond },
     Cset { rd: RegIndex, cond: Cond },
 
@@ -539,6 +541,7 @@ pub enum SysReg {
     Nzcv,
     Fpcr,
     Fpsr,
+    DczidEl0,
     Other(u32),
 }
 

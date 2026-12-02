@@ -64,6 +64,7 @@ fn decode_sysreg(encoded: u16) -> SysReg {
         0xDA10 => SysReg::Nzcv,
         0xDA20 => SysReg::Fpcr,
         0xDA21 => SysReg::Fpsr,
+        0xD807 => SysReg::DczidEl0,
         other => SysReg::Other(other as u32),
     }
 }
@@ -358,7 +359,13 @@ fn decode_system(word: u32) -> Option<IrOp> {
     if cr == 0xD503_30DF {
         return Some(IrOp::Barrier { kind: BarrierKind::Isb });
     }
-    // NOP, DC ZVA, IC/TLBI/AT and other system hints need no emulation on the
+    // DC ZVA, Xt: zero the 64-byte block containing the address. Eagerly
+    // zeroing here matches DCZID_EL0 = 4 that MRS reports below; ld.so's
+    // memset takes the same path under qemu-user.
+    if (word & 0xFFFF_FFE0) == 0xD50B_7420 {
+        return Some(IrOp::DcZva { rn: (word & 0x1F) as RegIndex });
+    }
+    // NOP, IC/TLBI/AT and other system hints need no emulation on the
     // host: x86 cache maintenance is a no-op for user-mode semantics.
     if (word & 0xFFF0_0000) == 0xD500_0000 {
         return Some(IrOp::Nop);
@@ -2995,6 +3002,8 @@ mod tests {
         assert!(matches!(d(0xd53b4200), IrOp::Mrs { rt: 0, sysreg: SysReg::Nzcv }));
         assert!(matches!(d(0xd53b4400), IrOp::Mrs { rt: 0, sysreg: SysReg::Fpcr }));
         assert!(matches!(d(0xd53b4420), IrOp::Mrs { rt: 0, sysreg: SysReg::Fpsr }));
+        assert!(matches!(d(0xd53b00e5), IrOp::Mrs { rt: 5, sysreg: SysReg::DczidEl0 }));
+        assert!(matches!(d(0xd50b7423), IrOp::DcZva { rn: 3 }));
         assert!(matches!(d(0xd51bd040), IrOp::Msr { sysreg: SysReg::TpidrEl0, rn: 0 }));
         assert!(matches!(d(0xd51b4200), IrOp::Msr { sysreg: SysReg::Nzcv, rn: 0 }));
         assert!(matches!(d(0xd5033bbf), IrOp::Barrier { kind: BarrierKind::DmbIsh }));

@@ -346,6 +346,55 @@ fn elf_hash_loop_matches_glibc_2_17() {
 }
 
 #[test]
+fn logical_shift_ror_matches_ptr_demangle() {
+    // glibc's PTR_DEMANGLE is `eor x0, x1, x0, ror #17`. shift_kind 3 is
+    // ROR, not arithmetic shift right: the wrong op corrupts the mangled
+    // NSS function pointer and the guest jumps to a nonexistent address.
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    let guard = 0x87e8_907b_e49c_07c1u64;
+    let mangled = 0xdf08_25d0_1b63_0fd1u64;
+    st.x[1] = guard;
+    st.x[0] = mangled;
+    let mut j = Jit::new();
+    j.compile(&block(vec![IrOp::LogicalShift {
+        op: 2,
+        rd: 2,
+        rn: 1,
+        rm: 0,
+        shift_kind: 3,
+        amount: 17,
+        flags: FlagInfo::default(),
+        wide: true,
+        invert_rm: false,
+    }])).unwrap();
+    j.enter(&mut st);
+    let want = guard ^ mangled.rotate_right(17);
+    assert_eq!(st.x[2], want, "eor with ror #17 must match PTR_DEMANGLE");
+}
+
+#[test]
+fn add_reg_shift_ror_matches_aarch64() {
+    let mut st = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&st).unwrap() };
+    st.x[1] = 0x1000;
+    st.x[0] = 3;
+    let mut j = Jit::new();
+    j.compile(&block(vec![IrOp::AddRegShift {
+        rd: 1,
+        rn: 1,
+        rm: 0,
+        amount: 1,
+        asr: false,
+        sub: false,
+        wide: true,
+        shift_kind: 3,
+    }])).unwrap();
+    j.enter(&mut st);
+    assert_eq!(st.x[1], 0x1000 + 3u64.rotate_right(1));
+}
+
+#[test]
 fn ldr_uses_mov() {
     let code = emit(vec![IrOp::Load {
         rt: 0,
@@ -1720,6 +1769,37 @@ fn neon_cmlt_zero_sets_lanes_for_negative_bytes() {
     assert_eq!(out[3], 0xff, "0x80 is negative");
     assert_eq!(out[0], 0, "zero is not negative");
     assert_eq!(out[4], 0, "0x7f is positive");
+}
+
+#[test]
+fn dczid_reports_64_byte_blocks() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::Mrs { rt: 0, sysreg: ir::SysReg::DczidEl0 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 4, "DCZID_EL0.BS=4 means 4 << 4 = 64 bytes");
+}
+
+#[test]
+fn dc_zva_zeroes_only_its_aligned_block() {
+    let mut buf = [0xffu8; 192];
+    let base = buf.as_mut_ptr() as usize;
+    let dirty = base + 0x25;
+    let start = dirty & !63;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = dirty as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let block = crate::tests::block(vec![IrOp::DcZva { rn: 1 }]);
+    let mut jit = Jit::new();
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    let lo = start - base;
+    assert!(lo + 64 <= buf.len(), "test buffer must cover the block");
+    assert!(buf[lo..lo + 64].iter().all(|&b| b == 0), "block must be zeroed");
+    assert!(buf[..lo].iter().all(|&b| b == 0xff), "bytes before the block untouched");
+    assert!(buf[lo + 64..].iter().all(|&b| b == 0xff), "bytes after the block untouched");
 }
 
 #[test]

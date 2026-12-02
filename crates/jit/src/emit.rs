@@ -803,7 +803,8 @@ impl Emitter {
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
-                        2 | 3 => a.sar(rdx, *amount)?,
+                        2 => a.sar(rdx, *amount)?,
+                        3 => a.ror(rdx, *amount)?,
                         _ if *asr => a.sar(rdx, *amount)?,
                         _ => a.shl(rdx, *amount)?,
                     }
@@ -920,7 +921,8 @@ impl Emitter {
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
-                        2 | 3 => a.sar(rdx, *amount)?,
+                        2 => a.sar(rdx, *amount)?,
+                        3 => a.ror(rdx, *amount)?,
                         _ => a.shl(rdx, *amount)?,
                     }
                 }
@@ -1456,6 +1458,17 @@ impl Emitter {
             IrOp::Nop => {
                 a.nop()?;
             }
+            IrOp::DcZva { rn } => {
+                // DCZID_EL0.BS = 4, i.e. a 64-byte block. Align down and
+                // write four zeroed vectors; DC ZVA never faults on alignment.
+                let addr = self.load_reg(&mut a, *rn, rax)?;
+                a.mov(rax, addr)?;
+                a.and(rax, -64i32)?;
+                a.pxor(xmm0, xmm0)?;
+                for off in 0..4i32 {
+                    a.movdqu(xmmword_ptr(rax + off * 16), xmm0)?;
+                }
+            }
             IrOp::CcmpImm { rn, imm, nzcv, cond, wide, negate } => {
                 // Constant-building MOVK/SHL/AND/OR sequences clobber host
                 // EFLAGS. Restore the guest flags before evaluating the
@@ -1523,7 +1536,8 @@ impl Emitter {
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
-                        2 | 3 => a.sar(rdx, *amount)?,
+                        2 => a.sar(rdx, *amount)?,
+                        3 => a.ror(rdx, *amount)?,
                         _ => a.shl(rdx, *amount)?,
                     }
                 }
@@ -1944,6 +1958,9 @@ impl Emitter {
                     }
                     SysReg::Fpcr => { a.mov(rax, gs32(OFF_FPCR))?; }
                     SysReg::Fpsr => { a.mov(rax, gs32(OFF_FPSR))?; }
+                    // DCZID_EL0.BS=4: 4 << 4 = 64-byte zero blocks. qemu-user
+                    // reports the same and glibc's memset relies on it.
+                    SysReg::DczidEl0 => { a.mov(rax, 4u64)?; }
                     SysReg::Other(_) => { a.mov(rax, 0u64)?; }
                 }
                 self.store_reg(&mut a, *rt, rax)?;
@@ -1962,7 +1979,7 @@ impl Emitter {
                     }
                     SysReg::Fpcr => { a.mov(gs32(OFF_FPCR), eax)?; }
                     SysReg::Fpsr => { a.mov(gs32(OFF_FPSR), eax)?; }
-                    SysReg::TpidrroEl0 | SysReg::CntfrqEl0 | SysReg::Other(_) => {}
+                    SysReg::TpidrroEl0 | SysReg::CntfrqEl0 | SysReg::DczidEl0 | SysReg::Other(_) => {}
                 }
             }
             IrOp::Barrier { kind } => {
