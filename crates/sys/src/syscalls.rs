@@ -53,6 +53,8 @@ pub const GUEST_GETUID_AARCH64: u64 = 174;
 pub const GUEST_GETEUID_AARCH64: u64 = 175;
 pub const GUEST_GETGID_AARCH64: u64 = 176;
 pub const GUEST_GETEGID_AARCH64: u64 = 177;
+/// AArch64 `umask` is 166; x86-64 uses 95. Same argument layout.
+pub const GUEST_UMASK_AARCH64: u64 = 166;
 pub const GUEST_SOCKET_AARCH64: u64 = 198;
 pub const GUEST_STATX_AARCH64: u64 = 291;
 
@@ -463,6 +465,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_GETEUID_AARCH64 => Forward { host_nr: raw::SYS_GETEUID, name: "geteuid" },
         GUEST_GETGID_AARCH64 => Forward { host_nr: raw::SYS_GETGID, name: "getgid" },
         GUEST_GETEGID_AARCH64 => Forward { host_nr: raw::SYS_GETEGID, name: "getegid" },
+        GUEST_UMASK_AARCH64 => Forward { host_nr: raw::SYS_UMASK, name: "umask" },
         GUEST_GETPPID_AARCH64 => Forward { host_nr: raw::SYS_GETPPID, name: "getppid" },
         GUEST_PIPE2_AARCH64 => Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" },
         GUEST_SOCKET_AARCH64 => Forward { host_nr: raw::SYS_SOCKET, name: "socket" },
@@ -2104,6 +2107,7 @@ mod tests {
     fn fastfetch_syscalls_use_explicit_host_numbers() {
         let pairs = [
             (GUEST_GETUID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETUID, name: "getuid" })),
+            (GUEST_UMASK_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_UMASK, name: "umask" })),
             (GUEST_GETPPID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETPPID, name: "getppid" })),
             (GUEST_PIPE2_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" })),
             (GUEST_SOCKET_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_SOCKET, name: "socket" })),

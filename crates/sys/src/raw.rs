@@ -61,6 +61,8 @@ pub const SYS_GETGID: u64 = 104;
 pub const SYS_GETEUID: u64 = 107;
 pub const SYS_GETEGID: u64 = 108;
 pub const SYS_GETPPID: u64 = 110;
+/// x86-64 `umask` is 95; AArch64 generic is 166.
+pub const SYS_UMASK: u64 = 95;
 /// x86-64 `pipe2` is **293** (`unistd_64.h`). 59 is `execve`; AArch64 `pipe2`
 /// is 59, so the two architectures collide and must not be forwarded 1:1.
 pub const SYS_PIPE2: u64 = 293;
