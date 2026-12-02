@@ -55,6 +55,8 @@ pub const GUEST_GETGID_AARCH64: u64 = 176;
 pub const GUEST_GETEGID_AARCH64: u64 = 177;
 /// AArch64 `umask` is 166; x86-64 uses 95. Same argument layout.
 pub const GUEST_UMASK_AARCH64: u64 = 166;
+/// AArch64 `kill` is 129; x86-64 is 62.
+pub const GUEST_KILL_AARCH64: u64 = 129;
 pub const GUEST_SOCKET_AARCH64: u64 = 198;
 pub const GUEST_STATX_AARCH64: u64 = 291;
 
@@ -466,6 +468,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_GETGID_AARCH64 => Forward { host_nr: raw::SYS_GETGID, name: "getgid" },
         GUEST_GETEGID_AARCH64 => Forward { host_nr: raw::SYS_GETEGID, name: "getegid" },
         GUEST_UMASK_AARCH64 => Forward { host_nr: raw::SYS_UMASK, name: "umask" },
+        GUEST_KILL_AARCH64 => Forward { host_nr: raw::SYS_KILL, name: "kill" },
         GUEST_GETPPID_AARCH64 => Forward { host_nr: raw::SYS_GETPPID, name: "getppid" },
         GUEST_PIPE2_AARCH64 => Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" },
         GUEST_SOCKET_AARCH64 => Forward { host_nr: raw::SYS_SOCKET, name: "socket" },
@@ -593,6 +596,10 @@ pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
         return virtual_lseek(a[0], a[1] as i64, a[2]);
     }
     let c = &mut *ctx;
+    if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() {
+        let tid = unsafe { raw::syscall0(raw::SYS_GETTID) };
+        eprintln!("[syscall] tid={tid} nr={nr} args={a:x?}");
+    }
     let ret = dispatch_inner(c, nr, &a);
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some()
         && (nr == GUEST_GETDENTS64_AARCH64 || nr == GUEST_DUP_AARCH64 || nr == GUEST_STATX_AARCH64) {
@@ -1321,7 +1328,24 @@ unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
     guest.sa_mask[0] = kernel_act.sa_mask;
     guest.sa_flags = kernel_act.sa_flags as u32;
     guest.sa_restorer = kernel_act.sa_restorer;
-    let host = signal::translate_guest_sigaction(&guest);
+    let mut host = signal::translate_guest_sigaction(&guest);
+    // SIGCHLD is delivered synchronously by wait4 in the guest; letting the
+    // host kernel run a handler while the parent is blocked in dispatch
+    // corrupts the resumed context. Swallow it at the host level.
+    if signum == signal::SIGCHLD {
+        host = crate::layout::KernelSigAction {
+            sa_handler: 1,
+            sa_flags: 0,
+            sa_restorer: 0,
+            sa_mask: 0,
+        };
+    }
+    if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() {
+        eprintln!(
+            "[sigaction] signum={signum} handler={:#x} flags={:#x} restorer={:#x}",
+            kernel_act.sa_handler, kernel_act.sa_flags, kernel_act.sa_restorer
+        );
+    }
     let mut old = core::mem::zeroed::<crate::layout::KernelSigAction>();
     // A query-only call (act == NULL) must not replace the installed host
     // action; only oldact is written in that case.
@@ -2108,6 +2132,7 @@ mod tests {
         let pairs = [
             (GUEST_GETUID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETUID, name: "getuid" })),
             (GUEST_UMASK_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_UMASK, name: "umask" })),
+            (GUEST_KILL_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_KILL, name: "kill" })),
             (GUEST_GETPPID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_GETPPID, name: "getppid" })),
             (GUEST_PIPE2_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PIPE2, name: "pipe2" })),
             (GUEST_SOCKET_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_SOCKET, name: "socket" })),

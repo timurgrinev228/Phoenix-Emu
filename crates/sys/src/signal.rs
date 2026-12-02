@@ -44,6 +44,7 @@ const SA_ONSTACK: u64 = 0x0800_0000;
 pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
 pub const SIGWINCH: i32 = 28;
+pub const SIGCHLD: i32 = 17;
 
 /// Signals for which we install host handlers at startup. Guest SIGINT/SIGTERM/
 /// SIGWINCH disposals are translated later, but having the host handler in place
@@ -83,6 +84,19 @@ pub fn translate_guest_sigaction(g: &GuestSigAction) -> KernelSigAction {
     state::note_guest_action(
         g.sa_handler == 0 && g.sa_flags == 0 && g.sa_restorer == 0 && g.sa_mask == [0; 16],
     );
+    // SIG_IGN and SIG_DFL are better left to the host kernel: this is the
+    // only way SIGCHLD's default (ignore) and SIGTERM's default (terminate)
+    // keep their meaning without a synchronous-fault lookup. Installing our
+    // fault handler for SIGCHLD made every child exit look like a host fault
+    // in the middle of dispatch.
+    if g.sa_handler == 0 || g.sa_handler == 1 {
+        return KernelSigAction {
+            sa_handler: g.sa_handler,
+            sa_flags: 0,
+            sa_restorer: 0,
+            sa_mask: 0,
+        };
+    }
     let mut flags = (g.sa_flags as u64) & !SA_RESTORER;
     // Preserve SA_SIGINFO; always force our own restorer.
     flags |= SA_RESTORER | SA_SIGINFO;
@@ -311,6 +325,49 @@ pub extern "C" fn fault_handler(
     }
     let ctx = state::current_context();
     let (handler, flags) = state::guest_handler(signo as usize);
+    // Asynchronous signals (child exit, terminal resize, kill) can arrive
+    // while the host is inside a syscall helper, so their RIP has no JIT
+    // mapping. They still need the guest frame, built from CpuState.pc.
+    if matches!(signo, SIGINT | SIGTERM | SIGWINCH | SIGHUP | SIGCHLD) {
+        if ctx.is_null() {
+            unsafe { raw::exit_group(128 + signo) };
+        }
+        if handler == 0 || handler == 1 {
+            if signo == SIGWINCH {
+                return;
+            }
+            unsafe { raw::exit_group(128 + signo) };
+        }
+        let c = unsafe { &*ctx };
+        let guest_pc = c.pc;
+        let (si_addr, uc_addr, new_sp) = match unsafe {
+            synthesize_frame(c, signo, host_info.si_addr, guest_pc, flags & SA_ONSTACK != 0)
+        } {
+            Ok(v) => v,
+            Err(_) => return,
+        };
+        // Keep the kernel's si_pid/si_uid/si_status for SIGCHLD.
+        if !info.is_null() {
+            let _ = unsafe {
+                memory::write_guest(si_addr, info as *const u8, size_of::<GuestSigInfo>())
+            };
+        }
+        let restorer = state::guest_restorer();
+        unsafe {
+            let c = &mut *ctx;
+            c.x[0] = signo as u64;
+            c.x[1] = if flags & SA_SIGINFO as u64 != 0 { si_addr } else { host_info.si_addr };
+            c.x[2] = uc_addr;
+            c.sp = new_sp;
+            c.pc = handler;
+            if restorer != 0 {
+                c.x[30] = restorer;
+            }
+            state::remember_host_ucontext(host_uc);
+            host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
+        }
+        return;
+    }
     // 0 = SIG_DFL, 1 = SIG_IGN. Both mean "no guest handler installed".
     if lookup != 0 {
         // Host RIP outside JIT. Returning here would re-execute the same
@@ -380,6 +437,11 @@ pub extern "C" fn fault_handler(
             return;
         }
     };
+    if !info.is_null() {
+        let _ = unsafe {
+            memory::write_guest(si_addr, info as *const u8, size_of::<GuestSigInfo>())
+        };
+    }
 
     let restorer = state::guest_restorer();
     unsafe {
@@ -417,14 +479,19 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
         return false;
     }
     if handler == 0 || handler == 1 {
-        // No guest handler: finish the signal in host control. Skipping the
-        // faulting instruction keeps a deferred host fault from looping.
+        // No guest handler: apply the guest-visible default disposition.
+        // Skipping fatal signals let a killed process keep running and made
+        // its parent's wait4 hang (fastfetch's terminal probe does exactly
+        // that: it SIGTERMs the helper and reaps it).
+        if signo == SIGWINCH {
+            (*ctx).pc = (*ctx).pc.wrapping_add(4);
+            return true;
+        }
         eprintln!(
-            "phoenix-emu-sys: unhandled guest signal {signo} at {:#x}, skipping instruction",
+            "phoenix-emu-sys: unhandled guest signal {signo} at {:#x}, terminating",
             (*ctx).pc
         );
-        (*ctx).pc = (*ctx).pc.wrapping_add(4);
-        return true;
+        unsafe { raw::exit_group(128 + signo) };
     }
     let pc = (*ctx).pc;
     let Ok((siginfo_addr, uc_addr, new_sp)) =
