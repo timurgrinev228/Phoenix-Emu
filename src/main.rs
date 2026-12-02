@@ -83,7 +83,7 @@ static CHILD_JIT_CTX: OnceLock<Vec<u64>> = OnceLock::new();
 macro_rules! trace_block {
     ($($arg:tt)*) => {
         if TRACE_BLOCKS.load(Ordering::Relaxed) {
-            eprintln!("[trace] {}", format_args!($($arg)*));
+            write_trace(format_args!($($arg)*));
         }
     };
 }
@@ -91,9 +91,44 @@ macro_rules! trace_block {
 macro_rules! trace {
     ($($arg:tt)*) => {
         if VERBOSE.load(Ordering::Relaxed) {
-            eprintln!("[trace] {}", format_args!($($arg)*));
+            write_trace(format_args!($($arg)*));
         }
     };
+}
+
+/// Logs must survive the guest redirecting its own stderr to /dev/null.
+/// `TRACE_FD` is a high-numbered duplicate of the original fd 2.
+static TRACE_FD: AtomicUsize = AtomicUsize::new(2);
+
+fn init_trace_fd() {
+    // fcntl(2, F_DUPFD_CLOEXEC=1030, 198) keeps the host log out of the
+    // low fd range the guest allocates for itself.
+    let fd: isize;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") 72isize => fd,
+            in("rdi") 2isize,
+            in("rsi") 1030isize,
+            in("rdx") 198isize,
+            lateout("rcx") _,
+            lateout("r11") _,
+        );
+    }
+    if fd >= 0 {
+        TRACE_FD.store(fd as usize, Ordering::Relaxed);
+    }
+}
+
+fn write_trace(args: core::fmt::Arguments<'_>) {
+    let line = format!("[trace] {args}\n");
+    unsafe {
+        libc_write_raw(
+            TRACE_FD.load(Ordering::Relaxed),
+            line.as_ptr(),
+            line.len(),
+        );
+    }
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -619,7 +654,7 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
 }
 
 unsafe extern "C" fn signal_log(msg: *const u8, len: usize) {
-    let _ = libc_write_raw(2, msg, len);
+    let _ = libc_write_raw(TRACE_FD.load(Ordering::Relaxed), msg, len);
 }
 
 unsafe fn libc_write_raw(fd: usize, buf: *const u8, len: usize) -> isize {
@@ -761,6 +796,15 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     }
     let block = decode_block(&bytes, pc, 64);
     trace!("decode {pc:#x}: {} instruction(s)", block.ops.len());
+    if let Ok(want) = std::env::var("PHOENIX_DECODE_PC") {
+        if u64::from_str_radix(want.trim_start_matches("0x"), 16) == Ok(pc) {
+            let mut msg = format!("[decode] {pc:#x}: {} ops\n", block.ops.len());
+            for (index, op) in block.ops.iter().enumerate() {
+                msg.push_str(&format!("[decode]   {index:02} {op:?}\n"));
+            }
+            unsafe { libc_write_raw(TRACE_FD.load(Ordering::Relaxed), msg.as_ptr(), msg.len()) };
+        }
+    }
     for (index, op) in block.ops.iter().enumerate() {
         trace!("  {index:02} {pc:#x} {op:?}");
     }
@@ -1422,6 +1466,7 @@ fn find_guest_elf(root: &Path) -> Option<PathBuf> {
 }
 
 fn main() {
+    init_trace_fd();
     disable_guest_aslr();
     // Resolve native Wayland/graphics symbols once at startup via the thunk
     // table; guest programs can be bound to these addresses by the bridge.
