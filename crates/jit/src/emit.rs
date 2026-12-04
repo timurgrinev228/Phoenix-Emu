@@ -221,6 +221,12 @@ impl Emitter {
         a.lahf()?;
         a.and(eax, 0xffffu32)?; // mask garbage; flags die here
         a.mov(gs(OFF_EFLAGS), rax)?;
+        // Keep PSTATE.NZCV in sync with every spill. Consumers such as CSET
+        // leave `flags_live == false`, and the block epilogue or a later
+        // `b.cond` then reads NZCV; without this update it saw the value from
+        // block entry. flags_to_nzcv restores host EFLAGS from the image it
+        // just wrote, so the caller still sees the guest flags live.
+        self.flags_to_nzcv(a, self.carry_inverted)?;
         Ok(())
     }
 
@@ -242,6 +248,24 @@ impl Emitter {
         } else {
             Ok(false)
         }
+    }
+
+    /// Make the guest NZCV visible to `set_cond`/`brcond_jcc`.
+    ///
+    /// A flag consumer (`CSET`, `CCMP`, ...) spills the live image and leaves
+    /// `flags_live == false`; a later non-flag op may then clobber host EFLAGS.
+    /// Reading NZCV back from `CpuState` is the only correct source at that
+    /// point. Skipping it made the `b.eq` after `cset` in liblzma test stale
+    /// flags, which corrupted the LZMA decoder state ("lzma error 9").
+    fn restore_guest_flags(&mut self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        if self.flags_live {
+            self.spill_flags(a)?;
+            self.flags_live = false;
+            self.restore_flags(a)?;
+        } else {
+            self.flags_from_nzcv(a, self.carry_inverted)?;
+        }
+        Ok(())
     }
 
     /// Spill live flags before an instruction that *becomes* the new NZCV.
@@ -749,7 +773,12 @@ impl Emitter {
             }
             IrOp::AdcSbc { rd, rn, rm, sbc, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
-                self.flags_from_nzcv(&mut a, self.carry_inverted)?;
+                // x86 ADC wants CF == ARM C; x86 SBB wants CF == !ARM C
+                // because CF is the borrow. This must be derived from the
+                // incoming architectural C, not from whichever representation
+                // the previous instruction happened to leave live: at a block
+                // boundary the previous writer is unknown.
+                self.flags_from_nzcv(&mut a, *sbc)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
@@ -764,7 +793,9 @@ impl Emitter {
                 }
                 self.store_reg(&mut a, *rd, rax)?;
                 self.flags_live = true;
-                self.carry_inverted = false;
+                // ADC leaves ARM C equal to x86 CF; SBC leaves ARM C equal to
+                // !CF because x86 CF is the borrow.
+                self.carry_inverted = *sbc;
                 let _ = saved;
             }
             IrOp::AddsRegShift { rd, rn, rm, amount, asr, sub, wide, shift_kind } => {
@@ -1274,6 +1305,17 @@ impl Emitter {
                 self.store_reg(&mut a, *rd, rax)?;
                 self.end_clobber(&mut a, saved)?;
             }
+            IrOp::Extr { rd, rn, rm, lsb, wide } => {
+                // x86 SHRD is exactly EXTR: (Rm:Rn) >> lsb, with Rn feeding
+                // the high half. `shrd rdx, rax, cl` leaves the result in RDX.
+                let a_reg = self.load_reg(&mut a, *rn, rax)?;
+                let b_reg = self.load_reg(&mut a, *rm, rdx)?;
+                a.mov(rax, a_reg)?;
+                a.mov(rdx, b_reg)?;
+                a.mov(ecx, *lsb as i32)?;
+                if *wide { a.shrd(rdx, rax, cl)?; } else { a.shrd(edx, eax, cl)?; }
+                self.store_reg(&mut a, *rd, rdx)?;
+            }
             IrOp::RorImm { rd, rn, amount, wide } => {
                 let saved = self.begin_clobber(&mut a)?;
                 let x = self.load_reg(&mut a, *rn, rax)?;
@@ -1474,8 +1516,7 @@ impl Emitter {
                 // EFLAGS. Restore the guest flags before evaluating the
                 // condition, exactly like CSEL does, or `ccmp x0, x1, #4,
                 // ne` tests a stale ZF and rejects valid ELF headers.
-                let saved = self.begin_clobber(&mut a)?;
-                if saved { self.restore_flags(&mut a)?; }
+                self.restore_guest_flags(&mut a)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(ecx, al)?;
                 let mut compare = a.create_label();
@@ -1489,27 +1530,38 @@ impl Emitter {
                 a.set_label(&mut compare)?;
                 let v = self.load_reg(&mut a, *rn, rax)?;
                 a.mov(rax, v)?;
-                if *negate { a.neg(rax)?; }
-                if *wide {
-                    a.cmp(rax, *imm as i32)?;
+                if *negate {
+                    // CCMN is an addition: x86 ADD gives exactly ARM's
+                    // carry/overflow for a non-subtracting operation.
+                    if *wide {
+                        a.add(rax, *imm as i32)?;
+                    } else {
+                        a.mov(eax, eax)?;
+                        a.add(eax, *imm as i32)?;
+                    }
+                    self.carry_inverted = false;
                 } else {
-                    a.cmp(eax, *imm as i32)?;
+                    if *wide {
+                        a.cmp(rax, *imm as i32)?;
+                    } else {
+                        a.cmp(eax, *imm as i32)?;
+                    }
+                    self.carry_inverted = true;
                 }
                 a.set_label(&mut done)?;
                 a.nop()?;
                 self.flags_live = true;
-                self.carry_inverted = true;
             }
             IrOp::CcmpReg { rn, rm, nzcv, cond, wide, negate } => {
                 // Evaluate the condition from the live host flags (CMP/CCMP
                 // leave an inverted carry), then compute the new guest NZCV in
                 // a helper. Keep the helper's arguments in caller-saved regs
                 // that are not hot guest-register caches: R8/R9 hold X3/X4.
-                let saved = self.begin_clobber(&mut a)?;
-                if saved { self.restore_flags(&mut a)?; }
+                self.restore_guest_flags(&mut a)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(ecx, al)?;
                 if *wide { a.or(ecx, 2i32)?; }
+                if *negate { a.or(ecx, 4i32)?; }
                 let x = self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rax, x)?;
@@ -1525,14 +1577,13 @@ impl Emitter {
                 a.mov(gs32(OFF_NZCV), eax)?;
                 self.flags_from_nzcv(&mut a, true)?;
                 self.flags_live = true;
-                self.carry_inverted = true;
+                self.carry_inverted = !*negate;
             }
             IrOp::Cmp { rn, rm, wide, shift_kind, amount, negate } => {
                 self.discard_flags(&mut a)?;
                 self.load_reg(&mut a, *rn, rax)?;
                 let y = self.load_reg(&mut a, *rm, rdx)?;
                 a.mov(rdx, y)?;
-                if *negate { a.neg(rdx)?; }
                 if *amount != 0 {
                     match *shift_kind {
                         1 => a.shr(rdx, *amount)?,
@@ -1542,9 +1593,15 @@ impl Emitter {
                     }
                 }
                 if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
-                if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
+                if *negate {
+                    // CMN: ADD yields ARM's carry (not borrow) and V.
+                    if *wide { a.add(rax, rdx)?; } else { a.add(eax, edx)?; }
+                    self.carry_inverted = false;
+                } else {
+                    if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
+                    self.carry_inverted = true;
+                }
                 self.flags_live = true;
-                self.carry_inverted = true;
             }
             IrOp::CmpExt { rn, rm, signed, width, amount, wide, negate } => {
                 self.discard_flags(&mut a)?;
@@ -1564,11 +1621,15 @@ impl Emitter {
                     _ => return Err(JitError::Unsupported("cmp extend width")),
                 }
                 if *amount != 0 { a.shl(rdx, *amount)?; }
-                if *negate { a.neg(rdx)?; }
                 if !*wide { a.mov(eax, eax)?; a.mov(edx, edx)?; }
-                if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
+                if *negate {
+                    if *wide { a.add(rax, rdx)?; } else { a.add(eax, edx)?; }
+                    self.carry_inverted = false;
+                } else {
+                    if *wide { a.cmp(rax, rdx)?; } else { a.cmp(eax, edx)?; }
+                    self.carry_inverted = true;
+                }
                 self.flags_live = true;
-                self.carry_inverted = true;
             }
             IrOp::Csel { rd, rn, rm, cond } => {
                 // begin_clobber spills live flags, and its `and eax,0xffff`
@@ -1576,10 +1637,8 @@ impl Emitter {
                 // so restore them from the saved image before evaluating the
                 // condition. Do this before loading operands: restore_flags
                 // clobbers rax/rdx via eax/edx.
-                let saved = self.begin_clobber(&mut a)?;
-                if saved {
-                    self.restore_flags(&mut a)?;
-                }
+                let saved = self.flags_live;
+                self.restore_guest_flags(&mut a)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 // set_cond writes AL. Latch the condition into ECX *before*
                 // loading Xn into RAX, otherwise the low byte of Xn is
@@ -1600,10 +1659,8 @@ impl Emitter {
                 // Same as Csel: restore the guest flags before set_cond reads
                 // them, otherwise the spilled `and eax,0xffff` makes every
                 // condition look true. Restore before operand loads (eax/edx).
-                let saved = self.begin_clobber(&mut a)?;
-                if saved {
-                    self.restore_flags(&mut a)?;
-                }
+                let saved = self.flags_live;
+                self.restore_guest_flags(&mut a)?;
                 // Evaluate the condition before loading Xn: set_cond writes
                 // AL and would corrupt the low byte of the operand in RAX.
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
@@ -1625,8 +1682,7 @@ impl Emitter {
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::Cset { rd, cond } => {
-                let saved = self.begin_clobber(&mut a)?;
-                if saved { self.restore_flags(&mut a)?; }
+                self.restore_guest_flags(&mut a)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(rax, al)?;
                 self.store_reg(&mut a, *rd, rax)?;
@@ -1921,6 +1977,7 @@ impl Emitter {
                 self.end_clobber(&mut a, saved)?;
             }
             IrOp::BCond { cond, target } => {
+                self.restore_guest_flags(&mut a)?;
                 self.brcond_jcc(&mut a, *cond, self.carry_inverted, &mut specs, *target)?;
             }
             IrOp::Svc { imm } => {
@@ -2420,6 +2477,17 @@ impl Emitter {
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
             }
+            IrOp::Umov { rd, vn, lane, size } => {
+                let off = (CTX_VREGS + (*vn as usize & 31) * 16 + *lane as usize * *size as usize) as i32;
+                match *size {
+                    1 => a.movzx(eax, byte_ptr(r14 + off))?,
+                    2 => a.movzx(eax, word_ptr(r14 + off))?,
+                    4 => a.mov(eax, dword_ptr(r14 + off))?,
+                    8 => a.mov(rax, qword_ptr(r14 + off))?,
+                    _ => return Err(JitError::Unsupported("UMOV element size")),
+                }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::FmovFromLane { vd, vn, lane, size } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16 + *lane as usize * *size as usize) as i32;
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
@@ -2446,24 +2514,27 @@ impl Emitter {
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_vfdiv))?;
                 self.call_safe(&mut a)?;
             }
-            IrOp::Fcvtzu { rd, vn, size } => {
+            IrOp::Fcvtzu { rd, vn, size, wide } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
-                a.movq(xmm0, qword_ptr(r14 + src))?;
-                a.mov(rdi, if *size == 4 { 1i64 } else { 0 })?;
-                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvtzu))?;
+                a.mov(rdi, qword_ptr(r14 + src))?;
+                let mut flags = 0u64;
+                if *size == 8 { flags |= 2; }
+                if *wide { flags |= 4; }
+                a.mov(rsi, flags)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvt_int))?;
                 self.call_safe(&mut a)?;
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Fcvtzs { rd, vn, size, wide, mode } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
-                a.movq(xmm0, qword_ptr(r14 + src))?;
-                a.mov(rdi, if *size == 4 { 1i64 } else { 0 })?;
-                a.mov(rsi, *mode as i64)?;
-                a.sub(rsp, 8i32)?;
-                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvtzs))?;
+                a.mov(rdi, qword_ptr(r14 + src))?;
+                let mut flags = 1u64;
+                if *size == 8 { flags |= 2; }
+                if *wide { flags |= 4; }
+                flags |= (*mode as u64) << 8;
+                a.mov(rsi, flags)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvt_int))?;
                 self.call_safe(&mut a)?;
-                a.add(rsp, 8i32)?;
-                if !*wide { a.mov(eax, eax)?; }
                 self.store_reg(&mut a, *rd, rax)?;
             }
             IrOp::Fabs { vd, vn, size } => {
@@ -2736,8 +2807,18 @@ impl Emitter {
                 a.mov(ecx, edx)?; a.and(ecx, 1u32)?; a.and(ecx, edi)?;
                 a.mov(edi, eax)?; a.not(edi)?; a.and(ecx, edi)?;
                 a.shl(ecx, 3)?; a.or(ecx, esi)?;
+                // Z = ZF & !PF. It was never emitted, so equal operands
+                // looked "greater" to b.gt/b.eq and find looped forever.
+                a.mov(esi, eax)?;
+                a.mov(edi, ecx)?;
+                a.and(edi, 1u32)?;
+                a.not(edi)?;
+                a.and(esi, edi)?;
+                a.shl(esi, 2u32)?;
+                a.or(ecx, esi)?;
                 a.mov(gs(OFF_NZCV), ecx)?;
                 self.flags_from_nzcv(&mut a, false)?;
+                self.carry_inverted = false;
             }
             IrOp::Fcmp { vn, vm, size } => {
                 self.discard_flags(&mut a)?;
@@ -2774,12 +2855,21 @@ impl Emitter {
                 a.and(ecx, edi)?;            // N = CF & !PF & !ZF
                 a.shl(ecx, 3)?;
                 a.or(ecx, esi)?;
+                // Z = ZF & !PF (unordered must clear Z too).
+                a.mov(esi, eax)?;
+                a.mov(edi, ecx)?;
+                a.and(edi, 1u32)?;
+                a.not(edi)?;
+                a.and(esi, edi)?;
+                a.shl(esi, 2u32)?;
+                a.or(ecx, esi)?;
                 a.mov(gs(OFF_NZCV), ecx)?;
                 self.flags_from_nzcv(&mut a, false)?;
+                self.carry_inverted = false;
             }
             IrOp::Fcsel { vd, vn, vm, cond, size } => {
-                let saved = self.begin_clobber(&mut a)?;
-                if saved { self.restore_flags(&mut a)?; }
+                let saved = self.flags_live;
+                self.restore_guest_flags(&mut a)?;
                 self.set_cond(&mut a, *cond, self.carry_inverted)?;
                 a.movzx(ecx, al)?;
                 let x = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
@@ -2994,8 +3084,23 @@ impl Emitter {
                     }
                     a.movq(qword_ptr(r14 + off), xmm0)?;
                 } else {
-                    a.mov(eax, eax)?;
-                    a.cvtsi2ss(xmm0, rax)?;
+                    if *wide {
+                        // `ucvtf Sn, Xn` converts the full unsigned 64-bit
+                        // value. Convert through a split double, then narrow.
+                        a.mov(rdx, rax)?;
+                        a.shr(rax, 32)?;
+                        a.and(edx, 0xffff_ffffu32)?;
+                        a.cvtsi2sd(xmm1, rax)?;
+                        a.cvtsi2sd(xmm0, rdx)?;
+                        a.mov(rax, 0x41f0_0000_0000_0000u64)?;
+                        a.movq(xmm2, rax)?;
+                        a.mulsd(xmm1, xmm2)?;
+                        a.addsd(xmm0, xmm1)?;
+                        a.cvtsd2ss(xmm0, xmm0)?;
+                    } else {
+                        a.mov(eax, eax)?;
+                        a.cvtsi2ss(xmm0, rax)?;
+                    }
                     a.movd(dword_ptr(r14 + off), xmm0)?;
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
@@ -3337,8 +3442,29 @@ impl Emitter {
                 let _ = elem_bytes; // 8B and 16B differ only in source width
                 a.movdqu(xmmword_ptr(r14 + dst), xmm0)?;
             }
-            IrOp::NeonCnt { vd, vn, elem_bytes } => {
+            IrOp::NeonRev { vd, vn, kind, size, q } => {
+                let (lo, hi) = match (*kind, *size) {
+                    (0, 0) => (0x0001_0203_0405_0607u64, 0x0809_0a0b_0c0d_0e0fu64),
+                    (0, 1) => (0x0100_0302_0504_0706, 0x0908_0b0a_0d0c_0f0e),
+                    (0, 2) => (0x0302_0100_0706_0504, 0x0b0a_0908_0f0e_0d0c),
+                    (1, 0) => (0x0405_0607_0001_0203, 0x0c0d_0e0f_0809_0a0b),
+                    (1, 1) => (0x0504_0706_0100_0302, 0x0d0c_0f0e_0908_0b0a),
+                    (2, _) => (0x0607_0405_0203_0001, 0x0e0f_0c0d_0a0b_0809),
+                    _ => return Err(JitError::Unsupported("NeonRev kind/size")),
+                };
+                a.mov(rdx, lo)?;
+                a.movq(xmm1, rdx)?;
+                a.mov(rdx, hi)?;
+                a.movq(xmm2, rdx)?;
+                a.punpcklqdq(xmm1, xmm2)?;
                 a.movdqu(xmm0, slot(*vn))?;
+                a.pshufb(xmm0, xmm1)?;
+                if !*q {
+                    a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32), 0i32)?;
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonCnt { vd, vn, elem_bytes } => {                a.movdqu(xmm0, slot(*vn))?;
                 a.lea(rdx, qword_ptr(r14 + CTX_CNT_LUT as i32))?;
                 a.movdqu(xmm1, xmmword_ptr(rdx))?;
                 a.pshufb(xmm0, xmm1)?;
@@ -3688,6 +3814,33 @@ impl Emitter {
                     a.punpcklqdq(xmm0, xmm0)?;
                 } else {
                     // 64-bit form leaves the high half of the vector intact.
+                    let hi = (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32;
+                    a.movq(xmm1, qword_ptr(r14 + hi))?;
+                    a.punpcklqdq(xmm0, xmm1)?;
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonMvni { vd, imm8, elem_bytes, q } => {
+                let b = *imm8 as u64;
+                let mut wide = match *elem_bytes {
+                    1 => b * 0x0101_0101_0101_0101u64,
+                    2 => b * 0x0001_0001_0001_0001u64,
+                    4 => b | (b << 32),
+                    8 => {
+                        let mut v = 0u64;
+                        for i in 0..8 {
+                            if (b >> i) & 1 != 0 { v |= 0xffu64 << (i * 8); }
+                        }
+                        v
+                    }
+                    _ => return Err(JitError::Unsupported("NeonMvni elem_bytes")),
+                };
+                wide = !wide;
+                a.mov(rax, wide)?;
+                a.movq(xmm0, rax)?;
+                if *q {
+                    a.punpcklqdq(xmm0, xmm0)?;
+                } else {
                     let hi = (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32;
                     a.movq(xmm1, qword_ptr(r14 + hi))?;
                     a.punpcklqdq(xmm0, xmm1)?;

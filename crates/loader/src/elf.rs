@@ -1160,9 +1160,10 @@ fn setup_stack(
         (7, base),
         (9, entry),
         (15, platform_addr),
-        // LSE atomics (LDADD/SWP/LDCLR) are not decoded yet; advertise only
-        // the baseline features so glibc uses LDXR/STXR loops instead.
-        (16, 0x0000_0001_2fff_fffb), // AT_HWCAP: full qemu-aarch64 identity
+        // Crypto extensions (AES/PMULL/SHA1/SHA2/CRC32/SHA3/SM3/SM4/SHA512)
+        // are not decoded yet. Clearing those HWCAP bits makes libcrypto and
+        // gnutls pick their portable C paths instead of faulting on SHA256H.
+        (16, 0x0000_0001_2fd1_ff03), // AT_HWCAP: no crypto, qemu-compatible baseline
         (25, random_addr),
         (26, 0x0000_bff4_7fc7_7fff), // AT_HWCAP2: full qemu-aarch64 identity
         (31, argv_addrs[0]), // AT_EXECFN: program name used by ld.so
@@ -1259,7 +1260,7 @@ mod tests {
         assert_eq!(word(5 + 9), 4096, "AT_PAGESZ");
         assert_eq!(word(5 + 11), 0, "AT_BASE");
         assert_eq!(word(5 + 13), 0x400_f24, "AT_ENTRY");
-        assert_eq!(word(5 + 17), 0x0000_0001_2fff_fffb, "AT_HWCAP must match qemu");
+        assert_eq!(word(5 + 17), 0x0000_0001_2fd1_ff03, "AT_HWCAP must hide unsupported crypto");
         assert_eq!(word(5 + 21), 0x0000_bff4_7fc7_7fff, "AT_HWCAP2 must match qemu");
         assert_ne!(word(5 + 15), 0, "AT_PLATFORM pointer");
         assert_ne!(word(5 + 19), 0, "AT_RANDOM pointer");

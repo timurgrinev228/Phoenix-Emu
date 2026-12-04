@@ -57,6 +57,25 @@ pub const GUEST_GETEGID_AARCH64: u64 = 177;
 pub const GUEST_UMASK_AARCH64: u64 = 166;
 /// AArch64 `kill` is 129; x86-64 is 62.
 pub const GUEST_KILL_AARCH64: u64 = 129;
+/// AArch64 generic path-mutating syscalls (mknodat..renameat).
+pub const GUEST_MKDIRAT_AARCH64: u64 = 34;
+pub const GUEST_UNLINKAT_AARCH64: u64 = 35;
+pub const GUEST_SYMLINKAT_AARCH64: u64 = 36;
+pub const GUEST_LINKAT_AARCH64: u64 = 37;
+pub const GUEST_RENAMEAT_AARCH64: u64 = 38;
+pub const GUEST_RENAMEAT2_AARCH64: u64 = 276;
+pub const GUEST_FCHMODAT_AARCH64: u64 = 53;
+pub const GUEST_GETGROUPS_AARCH64: u64 = 158;
+pub const GUEST_SETGROUPS_AARCH64: u64 = 159;
+pub const GUEST_FLOCK_AARCH64: u64 = 32;
+pub const GUEST_PSELECT6_AARCH64: u64 = 72;
+pub const GUEST_SENDMMSG_AARCH64: u64 = 269;
+pub const GUEST_RECVMMSG_AARCH64: u64 = 243;
+pub const GUEST_FTRUNCATE_AARCH64: u64 = 46;
+pub const GUEST_FSYNC_AARCH64: u64 = 82;
+pub const GUEST_FDATASYNC_AARCH64: u64 = 83;
+pub const GUEST_FACCESSAT2_AARCH64: u64 = 439;
+pub const GUEST_UTIMENSAT_AARCH64: u64 = 88;
 pub const GUEST_SOCKET_AARCH64: u64 = 198;
 pub const GUEST_STATX_AARCH64: u64 = 291;
 
@@ -107,6 +126,7 @@ pub const GUEST_GETTID_AARCH64: u64 = g::GETTID;
 pub const ENOSYS: i32 = 38;
 pub const EFAULT: i32 = 14;
 pub const EINVAL: i32 = 22;
+pub const EINTR: i32 = 4;
 pub const EBADF: i32 = 9;
 
 struct VirtualFile {
@@ -458,8 +478,30 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::PREADV => Forward { host_nr: raw::SYS_PREADV, name: "preadv" },
         g::PWRITEV => Forward { host_nr: raw::SYS_PWRITEV, name: "pwritev" },
         g::OPENAT => Translate { name: "openat" },
+        GUEST_MKDIRAT_AARCH64 => Translate { name: "mkdirat" },
+        GUEST_UNLINKAT_AARCH64 => Translate { name: "unlinkat" },
+        GUEST_RENAMEAT_AARCH64 => Translate { name: "renameat" },
+        GUEST_RENAMEAT2_AARCH64 => Translate { name: "renameat2" },
+        GUEST_SYMLINKAT_AARCH64 => Translate { name: "symlinkat" },
+        GUEST_LINKAT_AARCH64 => Translate { name: "linkat" },
+        GUEST_FCHMODAT_AARCH64 => Translate { name: "fchmodat" },
+        GUEST_GETGROUPS_AARCH64 => Forward { host_nr: raw::SYS_GETGROUPS, name: "getgroups" },
+        GUEST_SETGROUPS_AARCH64 => Forward { host_nr: raw::SYS_SETGROUPS, name: "setgroups" },
+        GUEST_FLOCK_AARCH64 => Forward { host_nr: raw::SYS_FLOCK, name: "flock" },
+        GUEST_PSELECT6_AARCH64 => Translate { name: "pselect6" },
+        GUEST_SENDMMSG_AARCH64 => Forward { host_nr: raw::SYS_SENDMMSG, name: "sendmmsg" },
+        GUEST_RECVMMSG_AARCH64 => Forward { host_nr: raw::SYS_RECVMMSG, name: "recvmmsg" },
+        GUEST_FTRUNCATE_AARCH64 => Forward { host_nr: raw::SYS_FTRUNCATE, name: "ftruncate" },
+        GUEST_FSYNC_AARCH64 => Forward { host_nr: raw::SYS_FSYNC, name: "fsync" },
+        GUEST_FDATASYNC_AARCH64 => Forward { host_nr: raw::SYS_FDATASYNC, name: "fdatasync" },
+        52 => Forward { host_nr: raw::SYS_FCHMOD, name: "fchmod" },
+        GUEST_FACCESSAT2_AARCH64 => Translate { name: "faccessat2" },
+        GUEST_UTIMENSAT_AARCH64 => Translate { name: "utimensat" },
+        169 => Forward { host_nr: raw::SYS_GETTIMEOFDAY, name: "gettimeofday" },
         g::CLOSE => Translate { name: "close" },
         GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
+        g::CHDIR => Translate { name: "chdir" },
+        g::FCHDIR => Forward { host_nr: raw::SYS_FCHDIR, name: "fchdir" },
         // AArch64 generic numbers for the fastfetch syscall set. Only the
         // trivial scalar calls can be forwarded 1:1; `pipe2` uses a different
         // x86-64 number and `statfs` needs a struct conversion.
@@ -490,7 +532,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_DUP3_AARCH64 => Forward { host_nr: raw::SYS_DUP3, name: "dup3" },
         GUEST_PPOLL_AARCH64 => Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" },
         GUEST_WAITID_AARCH64 => Forward { host_nr: raw::SYS_WAITID, name: "waitid" },
-        GUEST_WAIT4_AARCH64 => Forward { host_nr: raw::SYS_WAIT4, name: "wait4" },
+        GUEST_WAIT4_AARCH64 => Translate { name: "wait4" },
         GUEST_PREAD64_AARCH64 => Forward { host_nr: raw::SYS_PREAD64, name: "pread64" },
         GUEST_PWRITE64_AARCH64 => Forward { host_nr: raw::SYS_PWRITE64, name: "pwrite64" },
         GUEST_GETDENTS64_AARCH64 => Translate { name: "getdents64" },
@@ -601,6 +643,10 @@ pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
         eprintln!("[syscall] tid={tid} nr={nr} args={a:x?}");
     }
     let ret = dispatch_inner(c, nr, &a);
+    if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() {
+        let tid = unsafe { raw::syscall0(raw::SYS_GETTID) };
+        eprintln!("[syscall] tid={tid} nr={nr} -> {ret}");
+    }
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some()
         && (nr == GUEST_GETDENTS64_AARCH64 || nr == GUEST_DUP_AARCH64 || nr == GUEST_STATX_AARCH64) {
         eprintln!("[hwtrace] syscall {nr} args={a:?} ret={ret}");
@@ -618,6 +664,109 @@ pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
 }
 
 unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
+    if state::install_root() {
+        // Package managers ask who they are and then switch to the `_apt`
+        // sandbox account. The host process must stay unprivileged, so the
+        // whole credential dance is virtualized per host thread: report the
+        // fake ids the guest just set. Writes still land in the user-owned
+        // rootfs overlay.
+        std::thread_local! {
+            static FAKE_UID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static FAKE_EUID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static FAKE_SUID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static FAKE_GID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static FAKE_EGID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+            static FAKE_SGID: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+        }
+        const NO_CHANGE: u64 = u32::MAX as u64;
+        match nr {
+            GUEST_GETUID_AARCH64 => return FAKE_UID.with(|v| v.get()) as i64,
+            GUEST_GETEUID_AARCH64 => return FAKE_EUID.with(|v| v.get()) as i64,
+            GUEST_GETGID_AARCH64 => return FAKE_GID.with(|v| v.get()) as i64,
+            GUEST_GETEGID_AARCH64 => return FAKE_EGID.with(|v| v.get()) as i64,
+            // setuid/setgid set all three ids on a privileged process.
+            146 => {
+                FAKE_UID.with(|v| v.set(a[0] as u32));
+                FAKE_EUID.with(|v| v.set(a[0] as u32));
+                FAKE_SUID.with(|v| v.set(a[0] as u32));
+                return 0;
+            }
+            144 => {
+                FAKE_GID.with(|v| v.set(a[0] as u32));
+                FAKE_EGID.with(|v| v.set(a[0] as u32));
+                FAKE_SGID.with(|v| v.set(a[0] as u32));
+                return 0;
+            }
+            145 => {
+                if a[0] != NO_CHANGE {
+                    FAKE_UID.with(|v| v.set(a[0] as u32));
+                    FAKE_SUID.with(|v| v.set(a[0] as u32));
+                }
+                if a[1] != NO_CHANGE {
+                    FAKE_EUID.with(|v| v.set(a[1] as u32));
+                    FAKE_SUID.with(|v| v.set(a[1] as u32));
+                }
+                return 0;
+            }
+            143 => {
+                if a[0] != NO_CHANGE {
+                    FAKE_GID.with(|v| v.set(a[0] as u32));
+                    FAKE_SGID.with(|v| v.set(a[0] as u32));
+                }
+                if a[1] != NO_CHANGE {
+                    FAKE_EGID.with(|v| v.set(a[1] as u32));
+                    FAKE_SGID.with(|v| v.set(a[1] as u32));
+                }
+                return 0;
+            }
+            147 => {
+                if a[0] != NO_CHANGE { FAKE_UID.with(|v| v.set(a[0] as u32)); }
+                if a[1] != NO_CHANGE { FAKE_EUID.with(|v| v.set(a[1] as u32)); }
+                if a[2] != NO_CHANGE { FAKE_SUID.with(|v| v.set(a[2] as u32)); }
+                return 0;
+            }
+            149 => {
+                if a[0] != NO_CHANGE { FAKE_GID.with(|v| v.set(a[0] as u32)); }
+                if a[1] != NO_CHANGE { FAKE_EGID.with(|v| v.set(a[1] as u32)); }
+                if a[2] != NO_CHANGE { FAKE_SGID.with(|v| v.set(a[2] as u32)); }
+                return 0;
+            }
+            148 => {
+                let ids = [
+                    FAKE_UID.with(|v| v.get()),
+                    FAKE_EUID.with(|v| v.get()),
+                    FAKE_SUID.with(|v| v.get()),
+                ];
+                for (i, id) in ids.iter().enumerate() {
+                    let p = a[i];
+                    if p != 0 && memory::write_guest(p, id as *const u32 as *const u8, 4) != 0 {
+                        return -(EFAULT as i64);
+                    }
+                }
+                return 0;
+            }
+            150 => {
+                let ids = [
+                    FAKE_GID.with(|v| v.get()),
+                    FAKE_EGID.with(|v| v.get()),
+                    FAKE_SGID.with(|v| v.get()),
+                ];
+                for (i, id) in ids.iter().enumerate() {
+                    let p = a[i];
+                    if p != 0 && memory::write_guest(p, id as *const u32 as *const u8, 4) != 0 {
+                        return -(EFAULT as i64);
+                    }
+                }
+                return 0;
+            }
+            // setfsuid/setfsgid: return the previous id.
+            151 => return FAKE_EUID.with(|v| v.replace(a[0] as u32)) as i64,
+            152 => return FAKE_EGID.with(|v| v.replace(a[0] as u32)) as i64,
+            // setgroups/getgroups/chown are no-ops for the same reason.
+            54 | 55 | GUEST_GETGROUPS_AARCH64 | GUEST_SETGROUPS_AARCH64 => return 0,
+            _ => {}
+        }
+    }
     if nr == 73 && std::env::var_os("PHOENIX_DEBUG_POLL").is_some() {
         eprintln!("[dbgpoll] a={a:x?} t0={:?} t1={:?}",
                   memory::read_u64(a[2]), memory::read_u64(a[2].wrapping_add(8)));
@@ -630,14 +779,6 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
     // process stays unprivileged: only the guest-visible answers change, and
     // ownership changes on rootfs files are a no-op because the container is
     // already owned by the invoking user.
-    if state::install_root()
-        && matches!(nr,
-            GUEST_GETUID_AARCH64 | GUEST_GETEUID_AARCH64
-            | GUEST_GETGID_AARCH64 | GUEST_GETEGID_AARCH64
-            | 144 | 146 | 147 | 149 | 54 | 55)
-    {
-        return 0;
-    }
     let action = match map_syscall(nr) {
         Some(a) => a,
         None => {
@@ -667,6 +808,16 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
                               a[2], a[3], a[4], a[5])
             }
             "openat" => handle_openat(a),
+            "mkdirat" => handle_mkdirat(a),
+            "unlinkat" => handle_unlinkat(a),
+            "renameat" => handle_renameat(a, false),
+            "renameat2" => handle_renameat(a, true),
+            "symlinkat" => handle_symlinkat(a),
+            "linkat" => handle_linkat(a),
+            "fchmodat" => handle_fchmodat(a),
+            "faccessat2" => handle_faccessat2(a),
+            "utimensat" => handle_utimensat(a),
+            "pselect6" => handle_pselect6(a),
             "close" => unsafe_close(a[0] as i32),
             "set_robust_list" => 0,
             "rseq" => -(ENOSYS as i64),
@@ -680,10 +831,27 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
                 // host code (after svc), so the host RIP is outside JIT code.
                 // Mark it as guest-raised before forwarding.
                 state::set_guest_raised_signal(a[2] as i32);
+                if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() && a[2] != 0 {
+                    let c = crate::state::current_context();
+                    if !c.is_null() {
+                        let (pc, lr, sp, fp) = unsafe { ((*c).pc, (*c).x[30], (*c).sp, (*c).x[29]) };
+                        eprintln!("[tgkill] sig={} pc={pc:#x} lr={lr:#x} sp={sp:#x} fp={fp:#x}", a[2]);
+                        let mut frame = fp;
+                        for depth in 0..8 {
+                            let mut buf = [0u64; 2];
+                            if frame == 0 || memory::read_guest(frame, buf.as_mut_ptr() as *mut u8, 16) != 0 {
+                                break;
+                            }
+                            eprintln!("[tgkill]   #{depth} fp={frame:#x} ret={:#x}", buf[1]);
+                            frame = buf[0];
+                        }
+                    }
+                }
                 raw::syscall3(raw::SYS_TGKILL, a[0], a[1], a[2])
             },
             "uname" => handle_uname(a),
             "readlinkat" => handle_readlinkat(a),
+            "chdir" => handle_chdir(a),
             "brk" => handle_brk(a[0]),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "statfs" => handle_statfs(a),
@@ -703,6 +871,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "clone3" => handle_clone3(a),
             "execve" => exec::handle_exec(c as *mut CpuState, false),
             "execveat" => exec::handle_exec(c as *mut CpuState, true),
+            "wait4" => handle_wait4(a, c as *mut CpuState),
             _ => {
                 log_unsupported_name(nr, name);
                 -(ENOSYS as i64)
@@ -798,6 +967,180 @@ unsafe fn handle_uname(a: &[u64; 6]) -> i64 {
     ret
 }
 
+unsafe fn handle_mkdirat(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, true);
+    raw::syscall3(raw::SYS_MKDIRAT, a[0], mapped.as_ptr() as u64, a[2])
+}
+
+unsafe fn handle_unlinkat(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, true);
+    raw::syscall3(raw::SYS_UNLINKAT, a[0], mapped.as_ptr() as u64, a[2])
+}
+
+unsafe fn handle_renameat(a: &[u64; 6], flags: bool) -> i64 {
+    let old = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let new = match memory::read_cstring(a[3], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let old = rootfs_path(&old, true);
+    let new = rootfs_path(&new, true);
+    if flags {
+        raw::syscall5(
+            raw::SYS_RENAMEAT2, a[0], old.as_ptr() as u64,
+            a[2], new.as_ptr() as u64, a[4],
+        )
+    } else {
+        raw::syscall4(
+            raw::SYS_RENAMEAT, a[0], old.as_ptr() as u64,
+            a[2], new.as_ptr() as u64,
+        )
+    }
+}
+
+unsafe fn handle_symlinkat(a: &[u64; 6]) -> i64 {
+    let target = match memory::read_cstring(a[0], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let link = match memory::read_cstring(a[2], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let link = rootfs_path(&link, true);
+    raw::syscall3(
+        raw::SYS_SYMLINKAT, target.as_ptr() as u64,
+        a[1], link.as_ptr() as u64,
+    )
+}
+
+unsafe fn handle_linkat(a: &[u64; 6]) -> i64 {
+    let old = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let new = match memory::read_cstring(a[3], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let old = rootfs_path(&old, true);
+    let new = rootfs_path(&new, true);
+    raw::syscall5(
+        raw::SYS_LINKAT, a[0], old.as_ptr() as u64,
+        a[2], new.as_ptr() as u64, a[4],
+    )
+}
+
+unsafe fn handle_fchmodat(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, true);
+    // x86-64 fchmodat has no flags argument; the guest's AT_* flags are only
+    // meaningful for symlink handling, which apt does not use here.
+    raw::syscall3(raw::SYS_FCHMODAT, a[0], mapped.as_ptr() as u64, a[2])
+}
+
+unsafe fn handle_faccessat2(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, false);
+    raw::syscall4(
+        raw::SYS_FACCESSAT2, a[0], mapped.as_ptr() as u64, a[2], a[3],
+    )
+}
+
+unsafe fn handle_utimensat(a: &[u64; 6]) -> i64 {
+    // `futimens(fd, times)` is utimensat(fd, NULL, times, 0). Keep the fd
+    // form: the descriptor already refers to the mapped rootfs file.
+    if a[1] == 0 {
+        let mut times = [0u8; 32];
+        let times_ptr = if a[2] == 0 {
+            0
+        } else {
+            if memory::read_guest(a[2], times.as_mut_ptr(), times.len()) != 0 {
+                return -(EFAULT as i64);
+            }
+            times.as_ptr() as u64
+        };
+        return raw::syscall4(raw::SYS_UTIMENSAT, a[0], 0, times_ptr, a[3]);
+    }
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, true);
+    // struct timespec[2] is a guest pointer. The host kernel cannot read
+    // guest addresses, so copy the 32 bytes out first. Passing the raw
+    // pointer made `touch` fail with EFAULT ("Bad address"), which aborted
+    // apt-key and therefore every signed apt repository.
+    let mut times = [0u8; 32];
+    let times_ptr = if a[2] == 0 {
+        0
+    } else {
+        if memory::read_guest(a[2], times.as_mut_ptr(), times.len()) != 0 {
+            return -(EFAULT as i64);
+        }
+        times.as_ptr() as u64
+    };
+    raw::syscall4(
+        raw::SYS_UTIMENSAT, a[0], mapped.as_ptr() as u64, times_ptr, a[3],
+    )
+}
+
+unsafe fn handle_pselect6(a: &[u64; 6]) -> i64 {
+    // AArch64 passes `struct { sigset_t *ss; size_t ss_len; } *`, while
+    // x86-64 takes the sigset pointer directly.
+    let sig = if a[5] == 0 {
+        0
+    } else {
+        let mut pair = [0u64; 2];
+        if memory::read_guest(a[5], pair.as_mut_ptr() as *mut u8, 16) != 0 {
+            return -(EFAULT as i64);
+        }
+        pair[0]
+    };
+    raw::syscall6(
+        raw::SYS_PSELECT6, a[0], a[1], a[2], a[3], a[4], sig,
+    )
+}
+
+unsafe fn handle_chdir(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[0], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    // chdir("/") means the guest root, not the host root: subsequent
+    // relative opens must stay inside the rootfs.
+    let mapped = if path == b"/" || path == b"/\0" {
+        match std::env::var_os("PHOENIX_ROOTFS") {
+            Some(root) => {
+                let mut p = std::path::PathBuf::from(root).to_string_lossy().into_owned().into_bytes();
+                p.push(0);
+                p
+            }
+            None => path.clone(),
+        }
+    } else {
+        rootfs_path(&path, false)
+    };
+    raw::syscall3(raw::SYS_CHDIR, mapped.as_ptr() as u64, 0, 0)
+}
+
 unsafe fn handle_readlinkat(a: &[u64; 6]) -> i64 {
     let path = match memory::read_cstring(a[1], 8192) {
         Ok(p) => p,
@@ -825,7 +1168,12 @@ unsafe fn handle_readlinkat(a: &[u64; 6]) -> i64 {
             return n as i64;
         }
     }
-    raw::syscall4(raw::SYS_READLINKAT, a[0], a[1], a[2], a[3])
+    // Even when the target is not a symlink, the path must still resolve in
+    // the rootfs. Falling through with the raw guest path made readlinkat on
+    // an ordinary rootfs directory return ENOENT (host /etc/apt is absent)
+    // instead of EINVAL, so `readlink -f /etc/apt/trusted.gpg.d` failed and
+    // apt-key merged an empty keyring.
+    raw::syscall4(raw::SYS_READLINKAT, a[0], mapped.as_ptr() as u64, a[2], a[3])
 }
 
 /// Paths that must always reach the real host filesystem. Guest virtual
@@ -1185,13 +1533,16 @@ unsafe fn handle_statfs(a: &[u64; 6]) -> i64 {
     if a[1] == 0 {
         return -(EFAULT as i64);
     }
+    let path = match memory::read_cstring(a[0], 4096) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, false);
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
-        if let Ok(p) = memory::read_cstring(a[0], 4096) {
-            eprintln!("[hwtrace] statfs {}", String::from_utf8_lossy(&p));
-        }
+        eprintln!("[hwtrace] statfs {}", String::from_utf8_lossy(&path));
     }
     let mut h = HostStatfs::default();
-    let ret = raw::syscall2(raw::SYS_STATFS, a[0], &mut h as *mut HostStatfs as u64);
+    let ret = raw::syscall2(raw::SYS_STATFS, mapped.as_ptr() as u64, &mut h as *mut HostStatfs as u64);
     if ret < 0 {
         return ret;
     }
@@ -1262,9 +1613,93 @@ unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {
     0
 }
 
+/// `wait4` with guest-signal awareness. A blocking host `wait4` reaps the
+/// child and only then lets our deferred SIGCHLD frame run, which makes dash
+/// take its "no more children" path (ECHILD) and report status 255 from
+/// command substitution. qemu-user instead runs the guest SIGCHLD handler
+/// before the successful reap. Poll with WNOHANG and return EINTR as soon as
+/// a guest handler is queued; the dispatch loop delivers it and the guest
+/// retries the syscall.
+thread_local! {
+    static WAIT_STASH: core::cell::Cell<Option<(i64, i32)>> = const { core::cell::Cell::new(None) };
+}
+
+pub fn clear_wait_stash() {
+    WAIT_STASH.with(|s| s.set(None));
+}
+
+unsafe fn handle_wait4(a: &[u64; 6], ctx: *mut CpuState) -> i64 {
+    const WNOHANG: u64 = 1;
+    let options = a[2];
+    let handler_pending = || state::guest_handler(17).0 > 1;
+    if options & WNOHANG != 0 || !handler_pending() {
+        return raw::syscall4(raw::SYS_WAIT4, a[0], a[1], options, a[3]);
+    }
+    // A child can become reapable in the same instant its SIGCHLD handler is
+    // queued. If WNOHANG reaps it first we stash the result and return EINTR
+    // so the handler still runs before the guest sees the successful wait.
+    if let Some((pid, status)) = WAIT_STASH.with(|s| s.take()) {
+        if a[0] == u64::MAX || a[0] == pid as u64 {
+            if a[1] != 0 {
+                core::ptr::write_unaligned(a[1] as *mut i32, status);
+            }
+            return pid;
+        }
+        WAIT_STASH.with(|s| s.set(Some((pid, status))));
+    }
+    // Returning EINTR to a libc waitpid wrapper is not transparent: most
+    // programs do not retry it. Rewind the published post-SVC PC so that
+    // rt_sigreturn resumes on the SVC itself; the saved frame restores the
+    // original argument registers and the wait is re-executed after the
+    // guest handler has run.
+    let rewind = |ctx: *mut CpuState| {
+        if !ctx.is_null() {
+            (*ctx).pc = (*ctx).pc.wrapping_sub(4);
+            state::set_restart_args([a[0], a[1], a[2], a[3]], (*ctx).x[8]);
+        }
+    };
+    loop {
+        if !ctx.is_null() && (*ctx).pending_signal != 0 {
+            rewind(ctx);
+            return -(EINTR as i64);
+        }
+        let r = raw::syscall4(raw::SYS_WAIT4, a[0], a[1], options | WNOHANG, a[3]);
+        if r > 0 {
+            if !ctx.is_null() && (*ctx).pending_signal != 0 {
+                let status = if a[1] != 0 {
+                    core::ptr::read_unaligned(a[1] as *const i32)
+                } else {
+                    0
+                };
+                WAIT_STASH.with(|s| s.set(Some((r, status))));
+                rewind(ctx);
+                return -(EINTR as i64);
+            }
+            return r;
+        }
+        if r < 0 {
+            return r;
+        }
+        // No child is ready. Sleep briefly; a signal interrupts ppoll, and
+        // the timeout closes the race where SIGCHLD arrives just before the
+        // sleep starts.
+        let ts = [0i64, 2_000_000i64];
+        raw::syscall5(raw::SYS_PPOLL, 0, 0, 0, 8, ts.as_ptr() as u64);
+        if !ctx.is_null() && (*ctx).pending_signal != 0 {
+            rewind(ctx);
+            return -(EINTR as i64);
+        }
+    }
+}
+
 unsafe fn handle_faccessat(a: &[u64; 6]) -> i64 {
+    let path = match memory::read_cstring(a[1], 8192) {
+        Ok(p) => p,
+        Err(e) => return e as i64,
+    };
+    let mapped = rootfs_path(&path, false);
     let dirfd = if is_fdcwd(a[0]) { AT_FDCWD } else { a[0] };
-    raw::syscall4(269, dirfd, a[1], a[2], a[3])
+    raw::syscall4(269, dirfd, mapped.as_ptr() as u64, a[2], a[3])
 }
 
 unsafe fn handle_ioctl(a: &[u64; 6]) -> i64 {
@@ -1329,21 +1764,20 @@ unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
     guest.sa_flags = kernel_act.sa_flags as u32;
     guest.sa_restorer = kernel_act.sa_restorer;
     let mut host = signal::translate_guest_sigaction(&guest);
-    // SIGCHLD is delivered synchronously by wait4 in the guest; letting the
-    // host kernel run a handler while the parent is blocked in dispatch
-    // corrupts the resumed context. Swallow it at the host level.
-    if signum == signal::SIGCHLD {
-        host = crate::layout::KernelSigAction {
-            sa_handler: 1,
-            sa_flags: 0,
-            sa_restorer: 0,
-            sa_mask: 0,
-        };
+    if signum == 17 && std::env::var_os("PHOENIX_NO_SIGCHLD").is_some() {
+        host = crate::layout::KernelSigAction { sa_handler: 0, sa_flags: 0, sa_restorer: 0, sa_mask: 0 };
     }
     if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() {
+        let mut rawbytes = [0u8; 160];
+        if a[1] != 0 {
+            let _ = memory::read_guest(a[1], rawbytes.as_mut_ptr(), 160);
+        }
+        let raw = &rawbytes[..160];
+        let c = crate::state::current_context();
+        let (gpc, glr, gsp) = if c.is_null() { (0, 0, 0) } else { unsafe { ((*c).pc, (*c).x[30], (*c).sp) } };
         eprintln!(
-            "[sigaction] signum={signum} handler={:#x} flags={:#x} restorer={:#x}",
-            kernel_act.sa_handler, kernel_act.sa_flags, kernel_act.sa_restorer
+            "[sigaction] signum={signum} pc={gpc:#x} lr={glr:#x} sp={gsp:#x} act={:#x} handler={:#x} flags={:#x} restorer={:#x} mask={:#x} raw={raw:02x?}",
+            a[1], kernel_act.sa_handler, kernel_act.sa_flags, kernel_act.sa_restorer, kernel_act.sa_mask
         );
     }
     let mut old = core::mem::zeroed::<crate::layout::KernelSigAction>();
@@ -1362,6 +1796,7 @@ unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
             signum as usize,
             kernel_act.sa_handler,
             kernel_act.sa_flags,
+            kernel_act.sa_mask,
         );
     }
     if a[2] != 0 {
@@ -1396,6 +1831,10 @@ unsafe fn handle_rt_sigprocmask(a: &[u64; 6]) -> i64 {
     if a[1] != 0 && memory::read_guest(a[1], &mut host_set as *mut u64 as *mut u8, sigsetsize) != 0 {
         return -(EFAULT as i64);
     }
+    // Never block the host fault signals: the guest uses them as the channel
+    // for demand paging and rootfs-backed memory. Guest-visible blocking is
+    // tracked separately from the host mask.
+    host_set &= !crate::signal::HOST_FAULT_SIGNALS;
     let mut old_set = 0u64;
     let ret = raw::syscall5(
         raw::SYS_RT_SIGPROCMASK,
@@ -1590,6 +2029,47 @@ fn host_clone_flags(flags: u64) -> u64 {
     flags & !(CLONE_VFORK | CLONE_SETTLS)
 }
 
+/// A host stack for a raw clone child. The guest stack pointer (or the parent
+/// host stack, for vfork-style clones) must never become the child's host RSP:
+/// the dispatcher and JIT helpers push Rust frames there while guest code also
+/// writes to the same guest addresses. dash's vfork then crashed on a return
+/// address that guest stack data had overwritten.
+struct HostCloneStack {
+    base: u64,
+    len: usize,
+}
+
+impl HostCloneStack {
+    fn new() -> Option<Self> {
+        use rustix::mm::{MapFlags, ProtFlags};
+        const LEN: usize = 1024 * 1024;
+        let prot = ProtFlags::READ | ProtFlags::WRITE;
+        let ptr = unsafe {
+            rustix::mm::mmap_anonymous(core::ptr::null_mut(), LEN + 4096, prot, MapFlags::PRIVATE)
+        }
+        .ok()?;
+        let base = ptr as u64;
+        // Guard the low end so an overrun faults instead of corrupting a
+        // neighbouring mapping.
+        unsafe {
+            let _ = rustix::mm::mprotect(base as *mut core::ffi::c_void, 4096, rustix::mm::MprotectFlags::empty());
+        }
+        Some(Self { base, len: LEN + 4096 })
+    }
+
+    fn top(&self) -> u64 {
+        self.base + self.len as u64
+    }
+}
+
+impl Drop for HostCloneStack {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = rustix::mm::munmap(self.base as *mut core::ffi::c_void, self.len);
+        }
+    }
+}
+
 unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // AArch64: (flags, stack, ptid, tls, ctid); x86-64: (ctid, tls) swapped.
     let x = crate::layout::clone_args_x86([a[0], a[1], a[2], a[3], a[4]]);
@@ -1614,29 +2094,59 @@ unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
         }
     }
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+        let rsp: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) rsp);
         eprintln!(
-            "[clonetrace] clone guest_flags={:#x} host_flags={:#x} tls={:#x} parent_ctx={:p}",
-            x[0], x[0] & !CLONE_SETTLS, tls, parent
+            "[clonetrace] clone guest_flags={:#x} host_flags={:#x} tls={:#x} stack={:#x} rsp={:#x} parent_ctx={:p}",
+            x[0], x[0] & !CLONE_SETTLS, tls, x[1], rsp, parent
         );
     }
-    // The host puts the child on the *guest* stack it was given. The JIT
-    // block we return into will pop its callee-saved frame from the host
-    // stack, so the child must switch back before leaving this helper.
-    let host_rsp: u64;
-    core::arch::asm!("mov {}, rsp", out(reg) host_rsp);
+    // Never let the host kernel put the child on the guest-supplied stack.
+    // A private host stack keeps Rust frames and guest stack data apart.
+    let host_stack = HostCloneStack::new();
+    let child_stack = match &host_stack {
+        Some(s) => s.top(),
+        None => x[1],
+    };
     // Pass a zero TLS argument too: with CLONE_SETTLS cleared the kernel
     // ignores it, but a guest pointer must never appear in a host syscall.
-    let ret = raw::syscall5(raw::SYS_CLONE, x[0] & !CLONE_SETTLS, x[1], x[2], x[3], 0);
+    let ret = raw::syscall5(raw::SYS_CLONE, x[0] & !CLONE_SETTLS, child_stack, x[2], x[3], 0);
     if ret == 0 {
         // Give the new guest thread its own state before we re-enter the
         // shared block: the embedder copies CpuState, installs a fresh GS base
         // and publishes it as the current context for this host thread.
+        // resume_guest never returns, so the stack stays owned by this child
+        // until it execs or exits.
         if let Some(hook) = crate::state::clone_child_hook() {
             let _ = unsafe { hook() };
         }
-        core::arch::asm!("mov rsp, {}", in(reg) host_rsp);
+        unsafe { raw::exit_group(127) };
+    }
+    drop(host_stack);
+    if ret != 0 {
+        clear_wait_stash();
+        crate::state::clear_restart_args();
+        if let Some(hook) = crate::state::clone_parent_hook() {
+            unsafe { hook() };
+        }
     }
     ret
+}
+
+/// Child stack pointer requested by a `clone3` call.
+///
+/// Unlike legacy `clone`, `clone3` passes the stack *base* in `stack` plus a
+/// `stack_size`; the kernel adds the size before entering the child. Passing
+/// the bare base as the child SP made guest glibc run below its own stack
+/// mapping, straight into the host thread's TLS area.
+fn clone3_child_sp(args: &CloneArgs) -> u64 {
+    if args.stack == 0 {
+        return 0;
+    }
+    if args.stack_size == 0 {
+        return args.stack;
+    }
+    args.stack.wrapping_add(args.stack_size) & !15
 }
 
 unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
@@ -1674,7 +2184,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
                     args.flags, tls, parent
                 );
             }
-            return unsafe { spawn(parent, args.stack) };
+            return unsafe { spawn(parent, clone3_child_sp(&args)) };
         }
     }
     // Keep the host stack pointer in a register across the syscall: the
@@ -1687,7 +2197,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
         if parent.is_null() { 0 } else { unsafe { (*parent).tpidr_el0 } }
     };
     crate::state::set_clone_child_tls(tls);
-    crate::state::set_clone_child_stack(args.stack);
+    crate::state::set_clone_child_stack(clone3_child_sp(&args));
     // The guest TLS pointer is a guest virtual address, not a valid host FS
     // base. Keep it in CpuState.tpidr_el0 instead. A vfork child needs the
     // real CLONE_VM|CLONE_VFORK semantics (shared memory + suspended parent),
@@ -1697,30 +2207,48 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
         args.flags &= !CLONE_VM;
     }
     crate::state::clone_begin();
+    let host_stack = HostCloneStack::new();
+    let child_stack = match &host_stack {
+        Some(s) => s.top(),
+        None => {
+            // No private stack available: fall back to the parent's RSP. The
+            // child still runs only until exec/exit, but a failure here is
+            // better than passing zero.
+            let rsp: u64;
+            core::arch::asm!("mov {}, rsp", out(reg) rsp);
+            rsp
+        }
+    };
     let mut nr = raw::SYS_CLONE3 as i64;
     let ret: i64;
-    let saved: u64;
     core::arch::asm!(
-        "mov {saved}, rsp",
         "syscall",
         "test rax, rax",
         "jne 2f",
-        "mov rsp, {saved}",
+        "mov rsp, {stack}",
         "2:",
         inlateout("rax") nr => ret,
         in("rdi") (&args as *const CloneArgs) as u64,
         in("rsi") size as u64,
         in("rdx") a[2],
-        saved = out(reg) saved,
+        stack = in(reg) child_stack,
         lateout("rcx") _,
         lateout("r11") _,
         options(nostack),
     );
-    let _ = saved;
     crate::state::clone_done();
     if ret == 0 {
         if let Some(hook) = crate::state::clone_child_hook() {
             let _ = unsafe { hook() };
+        }
+        unsafe { raw::exit_group(127) };
+    }
+    drop(host_stack);
+    if ret != 0 {
+        clear_wait_stash();
+        crate::state::clear_restart_args();
+        if let Some(hook) = crate::state::clone_parent_hook() {
+            unsafe { hook() };
         }
     }
     ret
@@ -1936,7 +2464,7 @@ mod tests {
 
     #[test]
     fn rt_sigaction_query_does_not_clear_installed_guest_handler() {
-        state::set_guest_handler(2, 0x1234, 0);
+        state::set_guest_handler(2, 0x1234, 0, 0);
         let args = [2, 0, 0, 8, 0, 0];
         let ret = unsafe { handle_rt_sigaction(&args) };
         assert_eq!(ret, 0, "query-only rt_sigaction must succeed");
@@ -2141,7 +2669,7 @@ mod tests {
             (GUEST_DUP3_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_DUP3, name: "dup3" })),
             (GUEST_PPOLL_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PPOLL, name: "ppoll" })),
             (GUEST_WAITID_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_WAITID, name: "waitid" })),
-            (GUEST_WAIT4_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_WAIT4, name: "wait4" })),
+            (GUEST_WAIT4_AARCH64, Some(SyscallAction::Translate { name: "wait4" })),
             (GUEST_PREAD64_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PREAD64, name: "pread64" })),
             (GUEST_PWRITE64_AARCH64, Some(SyscallAction::Forward { host_nr: raw::SYS_PWRITE64, name: "pwrite64" })),
             (g::LSEEK, Some(SyscallAction::Forward { host_nr: raw::SYS_LSEEK, name: "lseek" })),

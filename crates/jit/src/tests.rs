@@ -256,6 +256,29 @@ fn neon_ins_d_lane() {
 }
 
 #[test]
+fn neon_rev64_matches_aarch64_byte_reverse() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let ops = vec![IrOp::NeonRev { vd: 1, vn: 0, kind: 0, size: 0, q: true }];
+    let mut jit = Jit::new();
+    jit.compile(&block(ops)).unwrap();
+    let off = core::mem::offset_of!(crate::JitContext, vregs);
+    unsafe {
+        let p = (jit.context.as_ref() as *const crate::JitContext as *mut u8).add(off);
+        std::ptr::write_unaligned(p as *mut u64, 0x0706_0504_0302_0100);
+        std::ptr::write_unaligned(p.add(8) as *mut u64, 0x0f0e_0d0c_0b0a_0908);
+    }
+    jit.enter(&mut state);
+    let (lo, hi) = unsafe {
+        let p = (jit.context.as_ref() as *const crate::JitContext as *const u8).add(off + 16);
+        (std::ptr::read_unaligned(p as *const u64),
+         std::ptr::read_unaligned(p.add(8) as *const u64))
+    };
+    assert_eq!(lo, 0x0001_0203_0405_0607, "REV64 V1.16B low lane");
+    assert_eq!(hi, 0x0809_0a0b_0c0d_0e0f, "REV64 V1.16B high lane");
+}
+
+#[test]
 fn neon_addp_scalar_64() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     unsafe { sys::set_gs_base(&state).unwrap() };
@@ -981,7 +1004,7 @@ fn fmov_from_gpr_80_fmul_and_fcvtzu_match_reference() {
         IrOp::Movz { rd: 8, imm: 16468, shift: 48, wide: true },
         IrOp::FmovFromGpr { vd: 8, rn: 8, wide: true },
         IrOp::Fmul { vd: 9, vn: 0, vm: 8, size: 8 },
-        IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 },
+        IrOp::Fcvtzu { rd: 19, vn: 9, size: 8, wide: true },
     ])).unwrap();
     j.enter(&mut state);
     assert_eq!(state.x[19], 112, "80.0*1.4 -> 112");
@@ -1077,7 +1100,10 @@ fn scalar_fcvtas_fcvtzu_match_reference() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     unsafe { sys::set_gs_base(&state).unwrap() };
     for (mode, v, expect) in [
-        (1u8, 2.7f64, 3i64), (1, -2.7, -3), (1, 2.5, 3), (1, -2.5, -3),
+        // mode 1 is FCVTNS: round to nearest, ties to even.
+        (1u8, 2.7f64, 3i64), (1, -2.7, -3), (1, 2.5, 2), (1, -2.5, -2),
+        // mode 4 is FCVTAS: round to nearest, ties away from zero.
+        (4, 2.5, 3), (4, -2.5, -3),
         (0, 2.7, 2), (0, -2.7, -2),
         (2, 2.1, 3), (3, 2.9, 2),
     ] {
@@ -1089,7 +1115,7 @@ fn scalar_fcvtas_fcvtzu_match_reference() {
     }
     let mut j = Jit::new();
     set_vreg64(&mut j, 1, 80.0);
-    j.compile(&block(vec![IrOp::Fcvtzu { rd: 5, vn: 1, size: 8 }])).unwrap();
+    j.compile(&block(vec![IrOp::Fcvtzu { rd: 5, vn: 1, size: 8, wide: true }])).unwrap();
     j.enter(&mut state);
     assert_eq!(state.x[5], 80);
 }
@@ -1177,7 +1203,7 @@ fn pow_one_mul_80_fcvtzu_is_80() {
     set_vreg64(&mut j, 0, 1.0); set_vreg64(&mut j, 8, 80.0);
     j.compile(&block(vec![
         IrOp::Fmul { vd: 9, vn: 0, vm: 8, size: 8 },
-        IrOp::Fcvtzu { rd: 19, vn: 9, size: 8 },
+        IrOp::Fcvtzu { rd: 19, vn: 9, size: 8, wide: true },
     ])).unwrap();
     j.enter(&mut st);
     assert_eq!(st.x[19], 80, "got {:#x}", st.x[19]);
@@ -1209,7 +1235,7 @@ fn fcvtzs_round_mode_large_negative_saturates() {
         (-1.922102121943194e54f64, i64::MIN as u64),
         (1.922102121943194e54f64, i64::MAX as u64),
         (-2.7f64, (-3i64) as u64),
-        (2.5f64, 3u64),
+        (2.5f64, 2u64),
     ] {
         let mut j = Jit::new();
         set_vreg64(&mut j, 30, v);
@@ -2057,4 +2083,91 @@ fn cmp_b_ge_uses_signed_comparison() {
     jit2.compile(&block(branch())).unwrap();
     jit2.enter(&mut st2);
     assert_eq!(st2.x[1], 7, "0 >= huge must be false");
+}
+
+#[test]
+fn sbc_entry_uses_architectural_carry_not_x86_borrow() {
+    // Entering a block with C=1 must make SBB use CF=0 (no borrow), because
+    // x86 CF is the borrow while ARM C is its inverse. The old emitter
+    // reused the previous instruction's polarity, which is unknown at a
+    // block boundary.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = 1;
+    state.x[2] = 2;
+    state.nzcv = 2; // C = 1
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::AdcSbc { rd: 0, rn: 1, rm: 2, sbc: true, wide: true }]))
+        .unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], u64::MAX, "1 - 2 with C=1 is -1, not -2");
+}
+
+#[test]
+fn adc_after_sbcs_adds_architectural_carry() {
+    // SBCS leaves carry inverted in host CF; the following ADC must add the
+    // architectural C, not the raw borrow bit.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[1] = 2;
+    state.x[2] = 2;
+    state.x[4] = 0;
+    state.x[5] = 0;
+    state.nzcv = 2; // C = 1
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![
+        IrOp::AdcSbc { rd: 3, rn: 1, rm: 2, sbc: true, wide: true },
+        IrOp::AdcSbc { rd: 0, rn: 4, rm: 5, sbc: false, wide: true },
+    ]))
+    .unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[3], 0, "2 - 2 with C=1 is 0");
+    assert_eq!(state.x[0], 1, "ADC after SBCS must add C=1");
+}
+
+#[test]
+fn fcmp_equal_sets_zero_and_gt_is_false() {
+    for (cond, expect) in [(ir::Cond::Eq, 1u64), (ir::Cond::Gt, 0u64)] {
+        let mut state = CpuState::new(0x1000, 0x8000, 0);
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        let mut jit = Jit::new();
+        let one = 1.0f64.to_bits().to_le_bytes();
+        jit.context.vregs[16..24].copy_from_slice(&one);
+        jit.context.vregs[32..40].copy_from_slice(&one);
+        jit.compile(&block(vec![
+            IrOp::Fcmp { vn: 1, vm: 2, size: 8 },
+            IrOp::Cset { rd: 0, cond },
+        ]))
+        .unwrap();
+        jit.enter(&mut state);
+        assert_eq!(state.x[0], expect, "FCMP 1,1 then CSET {cond:?}");
+    }
+}
+
+#[test]
+fn ucvtf_single_from_u64_is_unsigned() {
+    let v = (1u64 << 63) + 12345;
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = v;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::Ucvtf { vd: 1, rn: 0, wide: true, dbl: false }]))
+        .unwrap();
+    jit.enter(&mut state);
+    let got = f32::from_le_bytes(jit.context.vregs[16..20].try_into().unwrap());
+    assert_eq!(got, v as f32, "ucvtf s1, x0 must treat X0 as unsigned");
+}
+
+#[test]
+fn mvni_zero_fills_the_lanes_with_ones() {
+    // `mvni v0.2s, #0` (0x2f000400) must produce all ones; the hashmap
+    // sentinel was zeroed by an over-broad MOVI-zero decoder arm.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::NeonMvni { vd: 0, imm8: 0, elem_bytes: 4, q: false }]))
+        .unwrap();
+    jit.enter(&mut state);
+    let lo = u64::from_le_bytes(jit.context.vregs[0..8].try_into().unwrap());
+    assert_eq!(lo, u64::MAX, "mvni #0 must store all ones");
 }

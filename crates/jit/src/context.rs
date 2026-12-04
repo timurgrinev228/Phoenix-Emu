@@ -123,6 +123,7 @@ pub struct HostHelpers {
     pub phoenix_vfdiv: u64,
     pub phoenix_fcvtzu: u64,
     pub phoenix_fcvtzs: u64,
+    pub phoenix_fcvt_int: u64,
     pub phoenix_frint: u64,
     pub phoenix_ucvtf: u64,
     pub phoenix_vushl: u64,
@@ -152,6 +153,7 @@ impl HostHelpers {
             phoenix_vfdiv: addr!(phoenix_vfdiv),
             phoenix_fcvtzu: addr!(phoenix_fcvtzu),
             phoenix_fcvtzs: addr!(phoenix_fcvtzs),
+            phoenix_fcvt_int: addr!(phoenix_fcvt_int),
             phoenix_frint: addr!(phoenix_frint),
             phoenix_ucvtf: addr!(phoenix_ucvtf),
             phoenix_vushl: addr!(phoenix_vushl),
@@ -549,6 +551,33 @@ pub extern "C" fn phoenix_fcvtzu(x: f64, single: u64) -> u64 {
     if single != 0 { (x as f32) as u32 as u64 } else { x as u64 }
 }
 
+/// Scalar FP -> GPR conversion shared by FCVTZS/FCVTZU and their rounding
+/// variants. `bits` are the raw low 64 bits of the SIMD register, so the
+/// source width must be explicit; `flags` carries bit0 signed, bit1 source64,
+/// bit2 destination64 and the rounding mode in bits 8..11.
+#[no_mangle]
+pub extern "C" fn phoenix_fcvt_int(bits: u64, flags: u64) -> u64 {
+    let signed = flags & 1 != 0;
+    let src64 = flags & 2 != 0;
+    let dst64 = flags & 4 != 0;
+    let mode = (flags >> 8) & 0xf;
+    let v = if src64 { f64::from_bits(bits) } else { f32::from_bits(bits as u32) as f64 };
+    let r = match mode {
+        1 => v.round_ties_even(),
+        2 => v.ceil(),
+        3 => v.floor(),
+        4 => v.round(),
+        _ => v.trunc(),
+    };
+    if signed {
+        if dst64 { r as i64 as u64 } else { r as i32 as u32 as u64 }
+    } else if dst64 {
+        r as u64
+    } else {
+        r as u32 as u64
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn phoenix_ucvtf(x: u64, single: u64) -> f64 {
     if single != 0 { (x as u32) as f32 as f64 } else { x as f64 }
@@ -560,16 +589,44 @@ pub extern "C" fn phoenix_ccmp_reg(
 ) -> u32 {
     let taken = flags & 1;
     let wide = (flags & 2) != 0;
+    let add = (flags & 4) != 0;
     if taken == 0 { return fallback; }
-    let (a, b) = if wide { (x, y) } else { (x as u32 as u64, y as u32 as u64) };
-    let (res, carry) = if wide {
-        (a.wrapping_sub(b), a >= b)
+    // NZCV from `x - y`. The 32-bit form must test bit 31, not bit 63, and
+    // signed consumers (`GT`, `LT`, ...) need the overflow bit. Omitting V
+    // made `ccmp w19, w1, #0, eq` followed by `cset w25, gt` report an
+    // unsigned-short parse overflow for every non-zero digit.
+    let (n, z, c, v) = if wide {
+        let res = if add { x.wrapping_add(y) } else { x.wrapping_sub(y) };
+        let carry = if add { res < x } else { x >= y };
+        let overflow = if add {
+            ((x ^ res) & (y ^ res)) >> 63
+        } else {
+            ((x ^ y) & (x ^ res)) >> 63
+        };
+        (
+            ((res >> 63) & 1) as u32,
+            (res == 0) as u32,
+            carry as u32,
+            (overflow as u32) & 1,
+        )
     } else {
-        ((a as u32).wrapping_sub(b as u32) as u64, (a as u32) >= (b as u32))
+        let a = x as u32;
+        let b = y as u32;
+        let res = if add { a.wrapping_add(b) } else { a.wrapping_sub(b) };
+        let carry = if add { res < a } else { a >= b };
+        let overflow = if add {
+            ((a ^ res) & (b ^ res)) >> 31
+        } else {
+            ((a ^ b) & (a ^ res)) >> 31
+        };
+        (
+            (res >> 31) & 1,
+            (res == 0) as u32,
+            carry as u32,
+            overflow & 1,
+        )
     };
-    let n = ((res >> 63) & 1) as u32;
-    let z = if res == 0 { 1 } else { 0 };
-    (n << 3) | (z << 2) | ((carry as u32) << 1)
+    (n << 3) | (z << 2) | (c << 1) | v
 }
 
 #[no_mangle]

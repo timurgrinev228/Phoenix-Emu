@@ -538,11 +538,18 @@ impl Jit {
         child.child_context = None;
         child.context.clear_ras();
         child.context.clear_icache();
+        // `JitContext` carries a pointer to the registry that generated code
+        // uses for indirect dispatch. A plain `clone` leaves it aimed at the
+        // parent's registry; repoint it at this JIT's own box.
+        child.context.registry = &mut *child.registry;
         child
     }
 
-    /// Rebind the registry's inline-cache pointer to this thread's context.
+    /// Bind a clone child's context to this JIT's registry.
     pub fn rebind_context(&mut self, ctx: *mut context::JitContext) {
+        // SAFETY: `ctx` is a thread-private `JitContext` frame owned by the
+        // clone child; generated code cannot be running while we install it.
+        unsafe { (*ctx).registry = &mut *self.registry };
         self.registry.by_pc.set_ctx(ctx);
     }
 
@@ -554,6 +561,11 @@ impl Jit {
     /// Use a per-thread JitContext (clone child) for subsequent entries.
     pub fn use_context(&mut self, ctx: *mut context::JitContext) {
         self.child_context = Some(ctx);
+    }
+
+    /// Drop a clone child's JitContext after the raw clone completes.
+    pub fn use_default_context(&mut self) {
+        self.child_context = None;
     }
 
     fn active_context(&mut self) -> *mut context::JitContext {

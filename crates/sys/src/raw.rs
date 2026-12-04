@@ -25,6 +25,8 @@ pub const SYS_GETDENTS64: u64 = 217;
 /// x86-64 `dup`; AArch64 generic number is 23.
 pub const SYS_DUP: u64 = 32;
 pub const SYS_OPENAT: u64 = 257;
+pub const SYS_CHDIR: u64 = 80;
+pub const SYS_FCHDIR: u64 = 81;
 pub const SYS_CLOSE: u64 = 3;
 pub const SYS_FSTAT: u64 = 5;
 pub const SYS_MMAP: u64 = 9;
@@ -70,6 +72,27 @@ pub const SYS_PIPE2: u64 = 293;
 /// numbers are 198 / 43 / 291; 138 is `fstatfs`, not `statfs`.
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;
+/// x86-64 path-mutating syscalls used by the rootfs overlay.
+pub const SYS_MKDIRAT: u64 = 258;
+pub const SYS_UNLINKAT: u64 = 263;
+pub const SYS_RENAMEAT: u64 = 264;
+pub const SYS_RENAMEAT2: u64 = 316;
+pub const SYS_SYMLINKAT: u64 = 266;
+pub const SYS_LINKAT: u64 = 265;
+pub const SYS_FCHMODAT: u64 = 268;
+pub const SYS_FCHMOD: u64 = 91;
+pub const SYS_GETGROUPS: u64 = 115;
+pub const SYS_SETGROUPS: u64 = 116;
+pub const SYS_FLOCK: u64 = 73;
+pub const SYS_PSELECT6: u64 = 270;
+pub const SYS_SENDMMSG: u64 = 307;
+pub const SYS_RECVMMSG: u64 = 299;
+pub const SYS_FTRUNCATE: u64 = 77;
+pub const SYS_FSYNC: u64 = 74;
+pub const SYS_FDATASYNC: u64 = 75;
+pub const SYS_FACCESSAT2: u64 = 439;
+pub const SYS_UTIMENSAT: u64 = 280;
+pub const SYS_GETTIMEOFDAY: u64 = 96;
 pub const SYS_ACCEPT: u64 = 43;
 pub const SYS_SENDTO: u64 = 44;
 pub const SYS_RECVFROM: u64 = 45;
@@ -259,7 +282,7 @@ pub unsafe extern "C" fn signal_restorer() -> ! {
         "syscall",
         "ud2",
         nr = const SYS_RT_SIGRETURN,
-        options(noreturn),
+        options(noreturn, nostack),
     );
 }
 

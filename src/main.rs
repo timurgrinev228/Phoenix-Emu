@@ -66,10 +66,6 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
 static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
-/// Set when a block uses LSE atomics: the vendored backend handles every
-/// RMW opcode and the ordering they need, while the local emitter only has a
-/// subset. Once set, later blocks go through the vendored backend too.
-static FORCE_TRANSLATOR: AtomicBool = AtomicBool::new(false);
 /// Serialize block compilation across guest threads: one PC must never be
 /// decoded/compiled concurrently by the parent and a clone child.
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
@@ -217,7 +213,18 @@ fn print_help() {
 
 // Atomic pointers (not `static mut`): the signal path loads them while the
 // main loop is suspended, which must not create a data race.
-static JIT_PTR: AtomicPtr<Jit> = AtomicPtr::new(ptr::null_mut());
+thread_local! {
+    /// The JIT owning the code this host thread is executing. Guest threads
+    /// are real host threads, so a process-global pointer would let one
+    /// thread overwrite another's `Jit` and mutate its block map.
+    static JIT_PTR: core::cell::Cell<*mut Jit> = const { core::cell::Cell::new(ptr::null_mut()) };
+}
+
+#[inline]
+fn current_jit() -> *mut Jit { JIT_PTR.with(|c| c.get()) }
+
+#[inline]
+fn set_current_jit(p: *mut Jit) { JIT_PTR.with(|c| c.set(p)); }
 static IMAGE_PTR: AtomicPtr<LoadedImage> = AtomicPtr::new(ptr::null_mut());
 
 /// One published code range. All fields are atomic so a signal handler can
@@ -285,12 +292,16 @@ fn record_block(entry: u64, len: usize, guest_pc: u64) {
     let slots = block_slots();
     let mut index = block_index().lock().unwrap_or_else(|e| e.into_inner());
     let len_now = BLOCK_LEN.load(Ordering::Relaxed);
-    let slot_idx = match index.get(&guest_pc) {
+    // Key on the host entry, not the guest PC: each guest thread has its own
+    // JIT, so several code ranges can describe the same guest PC. Keying by
+    // guest PC replaced one thread's slot and made the other thread's faults
+    // look like "host faults outside JIT code".
+    let slot_idx = match index.get(&entry) {
         Some(&i) => i,
         None if len_now < slots.slots.len() => {
             let i = len_now;
             BLOCK_LEN.store(i + 1, Ordering::Release);
-            index.insert(guest_pc, i);
+            index.insert(entry, i);
             i
         }
         None => {
@@ -310,7 +321,7 @@ fn record_block(entry: u64, len: usize, guest_pc: u64) {
             BLOCK_SLOTS.store(raw, Ordering::Release);
             let i = len_now;
             BLOCK_LEN.store(i + 1, Ordering::Release);
-            index.insert(guest_pc, i);
+            index.insert(entry, i);
             return record_block(entry, len, guest_pc);
         }
     };
@@ -453,11 +464,11 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
     // A signal handler returns via X30 (the synthetic restorer). Clear stale
     // software-RAS entries once, before entering its block.
     {
-        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        let jit = &mut *current_jit();
         jit.clear_ras();
     }
     loop {
-        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        let jit = &mut *current_jit();
         let ctx = &mut *ctx_ptr;
         if !guest_pc_in_range(ctx.pc) {
             let msg = format!("phoenix: signal resume: guest pc {:#x} outside guest range; terminating thread\n", ctx.pc);
@@ -466,10 +477,13 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
         }
         if ctx.pending_signal != 0 {
             let signo = ctx.pending_signal as i32;
-            ctx.pending_signal = 0;
-            sys::signal::deliver_pending_signal(ctx, signo);
+            if sys::signal::deliver_pending_signal(ctx, signo) {
+                ctx.pending_signal = 0;
+            }
         }
-        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
+        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel)
+            && std::env::var_os("PHOENIX_NO_INVALIDATE").is_none()
+        {
             jit.invalidate_all();
         }
         if jit.lookup(ctx.pc).is_none() && !jit.has_translator(ctx.pc) {
@@ -551,6 +565,21 @@ fn terminate_guest_thread() -> ! {
 /// Create a real host thread for a guest clone child. The thread gets its
 /// own pthread TCB (host FS base), so glibc malloc is safe, while the guest
 /// register frame still comes from our preallocated pool.
+/// Restore the parent's host-visible state after a vfork child has exited or
+/// exec'd. The child shares our address space while it runs, so its
+/// `set_current_context`/`jit.use_context` calls hit the same host TLS and the
+/// same shared `Jit` object.
+unsafe extern "C" fn clone_parent_hook() {
+    let ctx = sys::state::current_context();
+    if !ctx.is_null() {
+        set_current_context(ctx);
+    }
+    sys::state::clear_restart_args();
+    sys::signal::reset_signal_depth();
+    let jit = &mut *current_jit();
+    jit.use_default_context();
+}
+
 unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
     let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
@@ -559,6 +588,11 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
     let jit_ctx_addr = jit_frames[slot % jit_frames.len()];
     let child_ptr = child_addr as *mut CpuState;
     let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+        let rsp: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) rsp);
+        eprintln!("[clonetrace] thread spawn child_sp={child_sp:#x} parent_sp={:#x} host_rsp={rsp:#x}", unsafe { (*parent).sp });
+    }
     unsafe {
         *child_ptr = (*parent).clone();
         (*child_ptr).x[0] = 0;
@@ -566,7 +600,7 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
             (*child_ptr).sp = child_sp;
         }
         (*child_ptr).tpidr_el0 = sys::state::clone_child_tls();
-        let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        let jit = &mut *current_jit();
         *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
         (*jit_ctx_ptr).sras_sp = 0;
         (*jit_ctx_ptr).icache_pc = [u64::MAX; 2];
@@ -576,22 +610,39 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
     // child gets its own registry/chain table/RAS and its own invalidate path.
     let parent_altstack = sys::state::altstack();
     let child_jit = {
-        let parent_jit = &mut *JIT_PTR.load(Ordering::Acquire);
+        let parent_jit = &mut *current_jit();
         let mut clone = parent_jit.clone_for_child();
         clone.use_context(jit_ctx_ptr);
         clone.rebind_context(jit_ctx_ptr);
         Box::into_raw(Box::new(clone)) as u64
     };
+    // glibc keys its thread bookkeeping (including the stack cache) on the
+    // child TID returned by clone. Returning a fake slot index made
+    // pthread_create record an impossible TID and later aborted in
+    // allocatestack.c (`freesize < size`). Publish the real host TID from the
+    // child and hand it back as the clone result.
+    let tid_slot: *const AtomicU64 = Box::into_raw(Box::new(AtomicU64::new(0)));
+    let tid_slot_addr = tid_slot as usize;
     std::thread::spawn(move || unsafe {
         let child_ptr = child_addr as *mut CpuState;
         let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+        (*(tid_slot_addr as *const AtomicU64))
+            .store(sys::raw::syscall0(sys::raw::SYS_GETTID) as u64, Ordering::Release);
         let _ = set_gs_base(&*child_ptr);
         set_current_context(child_ptr);
         sys::state::set_altstack(parent_altstack.0, parent_altstack.1);
-        JIT_PTR.store(child_jit as *mut Jit, Ordering::Release);
+        set_current_jit(child_jit as *mut Jit);
         resume_guest(child_ptr);
     });
-    (slot + 1) as i64
+    let mut tid = 0u64;
+    while tid == 0 {
+        tid = unsafe { (*tid_slot).load(Ordering::Acquire) };
+        std::hint::spin_loop();
+    }
+    // The child only writes the slot once, before entering guest code.
+    drop(unsafe { Box::from_raw(tid_slot as *mut AtomicU64) });
+    let _ = slot;
+    tid as i64
 }
 
 /// Child half of a guest `clone`: give the new host thread its own register
@@ -599,12 +650,22 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
 unsafe extern "C" fn clone_child_hook() -> i32 {
     let parent_ptr = sys::state::current_context();
     let parent = unsafe { &*parent_ptr };
+    if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+        let rsp: u64;
+        core::arch::asm!("mov {}, rsp", out(reg) rsp);
+        eprintln!("[clonetrace] clone child hook host_rsp={rsp:#x} parent_sp={:#x} child_stack_hint={:#x}",
+            unsafe { (*parent).sp }, sys::state::clone_child_stack());
+    }
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
     let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed) % frames.len();
     let child_ptr = frames[slot] as *mut CpuState;
     let child = unsafe { &mut *child_ptr };
     *child = parent.clone();
     child.x[0] = 0; // clone returns 0 in the child
+    // Fork/thread children do not inherit the parent's pending signal set.
+    // Copying it made a pipeline child deliver the parent's SIGCHLD frame on
+    // top of its own exec and land at a bogus PC.
+    child.pending_signal = 0;
     let child_stack = sys::state::clone_child_stack();
     sys::state::set_clone_child_stack(0);
     if child_stack != 0 {
@@ -620,7 +681,7 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
     // keeps r14 pointing at a JitContext; make it point at this thread's copy.
     let jit_ctx_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
     let jit_ctx_ptr = jit_ctx_frames[slot] as *mut JitContext;
-    let jit = &mut *JIT_PTR.load(Ordering::Acquire);
+    let jit = &mut *current_jit();
     let parent_ctx = jit.current_context_ptr();
     unsafe {
         *jit_ctx_ptr = (*parent_ctx).clone();
@@ -635,6 +696,19 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
         (*jit_ctx_ptr).icache_addr = [0; 2];
     }
     jit.use_context(jit_ctx_ptr);
+    // A fork child must not share the parent's registry/inline caches any
+    // more than a CLONE_VM thread does: the parent keeps compiling into its
+    // own maps while the child runs. Give it a cleared copy, like
+    // `clone_thread`, so `invalidate_all` never walks inherited entries that
+    // the parent is concurrently replacing.
+    let child_jit = {
+        let parent_jit = &mut *current_jit();
+        let mut clone = parent_jit.clone_for_child();
+        clone.use_context(jit_ctx_ptr);
+        clone.rebind_context(jit_ctx_ptr);
+        Box::into_raw(Box::new(clone))
+    };
+    set_current_jit(child_jit as *mut Jit);
 
     // clone3 carries the guest TLS pointer; expose it to the child's MRS.
     child.tpidr_el0 = sys::state::clone_child_tls();
@@ -783,6 +857,32 @@ fn untag_pc(pc: GuestVaddr) -> GuestVaddr {
     }
 }
 
+/// Diagnostic: PHOENIX_TRANSLATE_RANGES=lo-hi,lo-hi forces those guest PC
+/// ranges through the vendored backend so a miscompiled block can be bisected.
+fn forced_translator_range(pc: GuestVaddr) -> bool {
+    use std::sync::OnceLock;
+    static RANGES: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
+    let ranges = RANGES.get_or_init(|| {
+        let Ok(spec) = std::env::var("PHOENIX_TRANSLATE_RANGES") else { return Vec::new() };
+        // `@path` reads the ranges from a file so the environment block keeps
+        // a constant size across bisection runs; ASLR places libs relative to
+        // the stack top, which shifts with the environment.
+        let spec = match spec.strip_prefix('@') {
+            Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
+            None => spec,
+        };
+        spec.split(',')
+            .filter_map(|part| {
+                let (lo, hi) = part.split_once('-')?;
+                let lo = u64::from_str_radix(lo.trim().trim_start_matches("0x"), 16).ok()?;
+                let hi = u64::from_str_radix(hi.trim().trim_start_matches("0x"), 16).ok()?;
+                Some((lo, hi))
+            })
+            .collect()
+    });
+    ranges.iter().any(|&(lo, hi)| pc >= lo && pc < hi)
+}
+
 fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
     compile_at_inner(jit, image, pc)
 }
@@ -796,15 +896,6 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     }
     let block = decode_block(&bytes, pc, 64);
     trace!("decode {pc:#x}: {} instruction(s)", block.ops.len());
-    if let Ok(want) = std::env::var("PHOENIX_DECODE_PC") {
-        if u64::from_str_radix(want.trim_start_matches("0x"), 16) == Ok(pc) {
-            let mut msg = format!("[decode] {pc:#x}: {} ops\n", block.ops.len());
-            for (index, op) in block.ops.iter().enumerate() {
-                msg.push_str(&format!("[decode]   {index:02} {op:?}\n"));
-            }
-            unsafe { libc_write_raw(TRACE_FD.load(Ordering::Relaxed), msg.as_ptr(), msg.len()) };
-        }
-    }
     for (index, op) in block.ops.iter().enumerate() {
         trace!("  {index:02} {pc:#x} {op:?}");
     }
@@ -812,13 +903,10 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     // whole guest window to the vendored translator instead of trapping.
     // PHOENIX_TRANSLATOR_ALL routes every block through the vendored backend so we
     // can A/B test our own decoder/emitter without changing the default path.
-    if block.ops.iter().any(|op| matches!(op, ir::IrOp::AtomicRmw { .. })) {
-        FORCE_TRANSLATOR.store(true, Ordering::Relaxed);
-    }
     if !jit.is_native_only(pc)
         && (std::env::var_os("PHOENIX_TRANSLATOR_ALL").is_some()
-            || FORCE_TRANSLATOR.load(Ordering::Relaxed)
-            || block.ops.iter().any(|op| matches!(op, ir::IrOp::Raw(_))))
+            || forced_translator_range(pc)
+            || block.ops.iter().any(|op| matches!(op, ir::IrOp::Raw(_) | ir::IrOp::AtomicRmw { .. })))
     {
         match jit.compile_translator(&bytes, pc) {
             Ok(()) => {
@@ -944,6 +1032,36 @@ fn update_virtual_counter(state: &mut CpuState) {
     }
 }
 
+/// Snapshot/restore the guest NEON register file through the active JIT
+/// context. Guest signal handlers are ordinary code and clobber caller-saved
+/// vector registers; a real kernel saves and restores all 32 of them.
+unsafe extern "C" fn save_vregs(dst: *mut u8) {
+    let jit_ptr = current_jit();
+    if jit_ptr.is_null() || dst.is_null() {
+        if !dst.is_null() {
+            core::ptr::write_bytes(dst, 0, 512);
+        }
+        return;
+    }
+    let jit = &mut *jit_ptr;
+    let ctx = jit.current_context_ptr();
+    if !ctx.is_null() {
+        core::ptr::copy_nonoverlapping((*ctx).vregs.as_ptr(), dst, 512);
+    }
+}
+
+unsafe extern "C" fn load_vregs(src: *const u8) {
+    let jit_ptr = current_jit();
+    if jit_ptr.is_null() || src.is_null() {
+        return;
+    }
+    let jit = &mut *jit_ptr;
+    let ctx = jit.current_context_ptr();
+    if !ctx.is_null() {
+        core::ptr::copy_nonoverlapping(src, (*ctx).vregs.as_mut_ptr(), 512);
+    }
+}
+
 fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     set_guest_arch(GuestArch::AArch64);
     // Static AArch64 binaries keep their heap immediately above their last
@@ -980,6 +1098,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     });
     sys::state::set_clone_child_hook(clone_child_hook);
     sys::state::set_clone_thread_fn(clone_thread);
+    sys::state::set_clone_parent_hook(clone_parent_hook);
 
     let callbacks = HostCallbacks {
         lookup_pc,
@@ -987,6 +1106,8 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         write_guest,
         resume_guest,
         log: Some(signal_log),
+        save_vregs,
+        load_vregs,
     };
     if let Err(e) = install_handlers(callbacks) {
         eprintln!("phoenix: cannot install signal handlers: {e:?}");
@@ -1000,7 +1121,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
     let jit_ptr = Box::into_raw(Box::new(Jit::new()));
     unsafe {
         (*jit_ptr).set_syscall_handler(syscall_shim);
-        JIT_PTR.store(jit_ptr, Ordering::Release);
+        set_current_jit(jit_ptr);
         PHOENIX_JIT_ADDR = jit_ptr as u64;
     }
 
@@ -1025,7 +1146,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             state.x[30] = 0; // trap when the resolver returns
             let mut steps = 0usize;
             loop {
-                let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
+                let jit = unsafe { &mut *current_jit() };
                 if jit.lookup(state.pc).is_none() {
                     if let Err(e) = compile_at(jit, image, state.pc) {
                         eprintln!("phoenix: IFUNC compile at {:#x}: {e}", state.pc);
@@ -1065,7 +1186,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             break;
         }
         if at == image.loader_bias + 0xa540 || at == image.loader_bias + 0xa684 {
-            let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
+            let jit = unsafe { &mut *current_jit() };
             let state = unsafe { &mut *state_ptr };
             let bytes = if at == image.loader_bias + 0xa540 {
                 state.x[0] as usize
@@ -1088,7 +1209,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             state.pc = state.x[30];
             continue;
         }
-        let jit = unsafe { &mut *JIT_PTR.load(Ordering::Acquire) };
+        let jit = unsafe { &mut *current_jit() };
         if jit.lookup(at).is_none() && !jit.has_translator(at) {
             if let Err(e) = compile_at(jit, image, at) {
                 eprintln!("phoenix: {e}");
@@ -1140,17 +1261,35 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         }
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
-        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
+        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel)
+            && std::env::var_os("PHOENIX_NO_INVALIDATE").is_none()
+        {
             jit.invalidate_all();
+        }
+        // Publish the exit PC *before* a deferred signal builds its frame.
+        // BlockEnd/Miss carry the next PC in the payload and leave CpuState.pc
+        // pointing at the block start; saving that PC in the frame made
+        // rt_sigreturn re-execute the whole block with post-block registers,
+        // corrupting loop state and return addresses.
+        match reason {
+            ExitReason::BlockEnd(pc) => state.pc = pc,
+            ExitReason::Miss(pc) => state.pc = untag_pc(pc),
+            _ => {}
         }
         if state.pending_signal != 0 {
             let signo = state.pending_signal as i32;
-            state.pending_signal = 0;
             // The handler returns through X30 (the synthetic restorer). Stale
             // software-RAS entries from the interrupted call chain would send
             // its `ret` back to the abort site instead.
             jit.clear_ras();
-            unsafe { sys::signal::deliver_pending_signal(state, signo) };
+            if unsafe { sys::signal::deliver_pending_signal(state, signo) } {
+                state.pending_signal = 0;
+                // The handler PC must survive the exit-reason match below:
+                // a BlockEnd/Miss target used to overwrite it and the signal
+                // body never ran.
+                pending_chain = None;
+                continue;
+            }
         }
         let next_pc = state.pc;
         trace_block!("block {at:#x}: exit {reason:?} (next pc {next_pc:#x})");
@@ -1158,7 +1297,10 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             ExitReason::BlockEnd(pc) => {
                 state.pc = pc;
                 if jit.lookup(pc).is_some() && std::env::var_os("PHOENIX_NO_CHAIN").is_none() {
-                    let _ = jit.chain_blocks(at, pc);
+                    let r = jit.chain_blocks(at, pc);
+                    if std::env::var_os("PHOENIX_DEBUG_CHAIN").is_some() {
+                        eprintln!("[chain] {at:#x} -> {pc:#x}: {r:?}");
+                    }
                 } else {
                     pending_chain = Some(at);
                 }
@@ -1530,7 +1672,7 @@ fn main() {
         .extension()
         .and_then(|s| s.to_str())
         .map_or(false, |s| s.eq_ignore_ascii_case("AppImage"));
-    let target = if is_appimage {
+    let app_target = if is_appimage {
         let dir = match try_open_appimage(&target_path) {
             Ok(d) => d,
             Err(e) => {
@@ -1549,7 +1691,44 @@ fn main() {
             }
         }
     } else {
-        target_path
+        target_path.clone()
+    };
+    // A `#!` script must run through its AArch64 interpreter inside the
+    // rootfs. handle_exec already does this for guest execve; the initial
+    // command line used to hand the script straight to the ELF loader and
+    // fail with "bad ELF magic".
+    let mut script_prefix: Vec<String> = Vec::new();
+    let target = {
+        let mut bytes = app_target.as_os_str().as_encoded_bytes().to_vec();
+        bytes.push(0);
+        match sys::exec::read_shebang(&bytes) {
+            Some((interp, interp_arg)) => {
+                let interp_guest = String::from_utf8_lossy(&interp).into_owned();
+                let interp_host = match std::env::var_os("PHOENIX_ROOTFS") {
+                    Some(root) if interp_guest.starts_with('/') => {
+                        PathBuf::from(root).join(interp_guest.trim_start_matches('/'))
+                    }
+                    _ => PathBuf::from(&interp_guest),
+                };
+                if !interp_host.is_file() {
+                    eprintln!("phoenix: script interpreter not found: {interp_guest}");
+                    std::process::exit(1);
+                }
+                let script_display = match std::env::var_os("PHOENIX_ROOTFS")
+                    .map(PathBuf::from)
+                    .and_then(|root| app_target.strip_prefix(&root).ok().map(|r| format!("/{}", r.to_string_lossy())))
+                {
+                    Some(p) => p,
+                    None => app_target.to_string_lossy().into_owned(),
+                };
+                if let Some(arg) = interp_arg {
+                    script_prefix.push(String::from_utf8_lossy(&arg).into_owned());
+                }
+                script_prefix.push(script_display);
+                interp_host
+            }
+            None => app_target,
+        }
     };
 
     // AArch64 ET_REL objects are kernel modules, not userspace executables.
@@ -1637,6 +1816,7 @@ fn main() {
         }
     };
     let mut guest_argv = vec![guest_exe_display];
+    guest_argv.extend(script_prefix);
     guest_argv.extend(opts.args_string());
     set_guest_process_info(&guest_argv[0], &guest_argv[1..]);
     let image = match try_load_elf(&target, &guest_argv, &envp, opts.cores, opts.ram_mb) {
@@ -1681,6 +1861,19 @@ fn main() {
         }
     }
     sys::set_guest_stack_range(image.stack_top - 8 * 1024 * 1024, image.stack_top);
+    // AArch64 kernels supply the signal restorer in LR; guests do not need
+    // to provide one (glibc leaves sa_restorer uninitialized). Give every
+    // guest handler a real `mov x8,#139; svc 0` stub in the stack headroom.
+    let restorer = image.stack_top + 0x40;
+    let stub = [0xd2801168u32, 0xd4000001u32]; // mov x8, #139; svc #0
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            stub.as_ptr() as *const u8,
+            restorer as *mut u8,
+            core::mem::size_of_val(&stub),
+        );
+    }
+    sys::state::set_guest_restorer(restorer);
     let state = Box::new(image.cpu_state());
     let code = run_image(state, &image);
     std::process::exit(code);

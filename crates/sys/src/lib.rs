@@ -107,6 +107,7 @@ pub unsafe fn set_gs_base(ctx: &CpuState) -> Result<(), SysError> {
     if raw::has_fsgsbase() {
         raw::wrgsbase(addr);
         if raw::rdgsbase() == addr {
+            state::note_gs_base_usable();
             return Ok(());
         }
     }

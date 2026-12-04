@@ -249,6 +249,8 @@ pub enum IrOp {
     AsrImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
     /// ROR (immediate): rotate right by `amount` bits.
     RorImm { rd: RegIndex, rn: RegIndex, amount: u32, wide: bool },
+    /// EXTR: concatenate Rn:Rm and take the low half after a right shift.
+    Extr { rd: RegIndex, rn: RegIndex, rm: RegIndex, lsb: u32, wide: bool },
     Sext { rd: RegIndex, rn: RegIndex, width: u32 },
     Cmp { rn: RegIndex, rm: RegIndex, wide: bool, shift_kind: u8, amount: u32, negate: bool },
     /// CMP (extended register): compare Rn with an extended/shifted Rm.
@@ -392,13 +394,15 @@ pub enum IrOp {
     /// FCVTZS: scalar FP to signed integer GPR.
     Fcvtzs { rd: RegIndex, vn: u8, size: u8, wide: bool, mode: u8 },
     /// FCVTZU: scalar FP to unsigned integer GPR.
-    Fcvtzu { rd: RegIndex, vn: u8, size: u8 },
+    Fcvtzu { rd: RegIndex, vn: u8, size: u8, wide: bool },
     /// Vector FP divide (4S/2D).
     NeonFdiv { vd: u8, vn: u8, vm: u8, size: u8 },
     /// Vector FRINTM (round toward minus infinity).
     NeonFrint { vd: u8, vn: u8, size: u8 },
     /// MOV Dd,Vn.d[lane]: extract a vector FP lane to a scalar register.
     FmovFromLane { vd: u8, vn: u8, lane: u8, size: u8 },
+    /// UMOV: extract an integer lane to a general-purpose register.
+    Umov { rd: RegIndex, vn: u8, lane: u8, size: u32 },
     /// FMOV Vd.<T>, #fp_imm: replicate an expanded FP immediate.
     NeonFmovFpImm { vd: u8, bits: u64, size: u8 },
     /// MOVI Vd.2S/4S, #imm8 shifted left by 0/8/16/24.
@@ -477,7 +481,8 @@ pub enum IrOp {
     FmovToGpr { rd: RegIndex, vn: u8, wide: bool },
     FmovFromGpr { vd: u8, rn: RegIndex, wide: bool },
     NeonCnt { vd: u8, vn: u8, elem_bytes: u32 },
-    NeonAddvB { vd: u8, vn: u8, elem_bytes: u32 },
+    /// REV64/REV32/REV16 Vd.<T>, Vn.<T>. kind: 0=REV64, 1=REV32, 2=REV16.
+    NeonRev { vd: u8, vn: u8, kind: u8, size: u8, q: bool },    NeonAddvB { vd: u8, vn: u8, elem_bytes: u32 },
     NeonLogImm8h { vd: u8, vn: u8, imm8: u8, shift: u8, q: bool, bic: bool },
     NeonLoadPost { vt: u8, base: RegIndex, disp: i32, size: u32 },
     NeonAddpB { vd: u8, vn: u8, vm: u8, lanes: u8 },
@@ -521,6 +526,8 @@ pub enum IrOp {
     NeonZero { vd: u8 },
     /// MOVI Vd.16B, #imm8 (each byte replicated).
     NeonMovImm { vd: u8, imm8: u8, elem_bytes: u8, q: bool },
+    /// MVNI: like NeonMovImm, but the replicated lanes are inverted.
+    NeonMvni { vd: u8, imm8: u8, elem_bytes: u8, q: bool },
 
     /// Fallback: raw 32-bit guest instruction, handled by the interpreter.
     /// AArch64 MOPS `cpyfp [xD]!, [xN]!, xM!`: copy xM bytes, post-increment.
@@ -584,6 +591,9 @@ pub mod syscalls {
     pub const OPENAT: u64 = 56;
     pub const CLOSE: u64 = 57;
     pub const FSTAT: u64 = 62;
+    /// AArch64 `chdir`/`fchdir` (asm-generic; x86_64 uses 80/81).
+    pub const CHDIR: u64 = 49;
+    pub const FCHDIR: u64 = 50;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
     pub const MUNMAP: u64 = 215;

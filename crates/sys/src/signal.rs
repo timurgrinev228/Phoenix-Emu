@@ -28,9 +28,12 @@ use crate::memory;
 use crate::raw;
 use crate::state::{self, HostCallbacks, PcMapEntry};
 use ir::CpuState;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 static PENDING_SI_ADDR: AtomicU64 = AtomicU64::new(0);
+/// Full kernel siginfo for the deferred signal (si_pid/si_uid/si_status).
+static PENDING_SI_WORDS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
+static PENDING_SI_FULL: AtomicBool = AtomicBool::new(false);
 use core::mem::size_of;
 
 pub const SIGSEGV: i32 = 11;
@@ -45,6 +48,8 @@ pub const SIGINT: i32 = 2;
 pub const SIGTERM: i32 = 15;
 pub const SIGWINCH: i32 = 28;
 pub const SIGCHLD: i32 = 17;
+/// Diagnostic probe: dump the guest register file without disturbing it.
+pub const SIGUSR1: i32 = 10;
 
 /// Signals for which we install host handlers at startup. Guest SIGINT/SIGTERM/
 /// SIGWINCH disposals are translated later, but having the host handler in place
@@ -64,11 +69,21 @@ pub fn install_handlers(callbacks: HostCallbacks) -> Result<(), crate::SysError>
         sa_restorer: raw::signal_restorer as *const () as u64,
         sa_mask: 0,
     };
+    let raw_segv = std::env::var_os("PHOENIX_RAW_SEGV").is_some();
     for &signum in &HANDLED_SIGNALS {
+        if raw_segv && signum == SIGSEGV {
+            continue;
+        }
         let ret = unsafe { raw::rt_sigaction(signum, &action, core::ptr::null_mut()) };
         let errno = raw::errno_raw(ret);
         if errno > 0 {
             return Err(crate::SysError::Errno(errno));
+        }
+    }
+    if std::env::var_os("PHOENIX_PROBE").is_some() {
+        let ret = unsafe { raw::rt_sigaction(SIGUSR1, &action, core::ptr::null_mut()) };
+        if raw::errno_raw(ret) > 0 {
+            return Err(crate::SysError::Errno(raw::errno_raw(ret)));
         }
     }
     Ok(())
@@ -78,9 +93,9 @@ pub fn install_handlers(callbacks: HostCallbacks) -> Result<(), crate::SysError>
 /// structure. The guest mask is 128 bytes, the host mask is 8 bytes; the guest
 /// handler/restorer must be replaced with ours for SA_RESTORER to work.
 pub fn translate_guest_sigaction(g: &GuestSigAction) -> KernelSigAction {
-    // The guest's restorer is where AArch64 kernels send X30 on handler entry.
-    // Remember it so the synthetic frame gives the guest handler a valid `ret`.
-    state::set_guest_restorer(g.sa_restorer);
+    // AArch64 kernels choose the handler restorer; the guest's sa_restorer
+    // is ignored (glibc leaves it uninitialized). Use the stub installed by
+    // the loader instead of trusting this field.
     state::note_guest_action(
         g.sa_handler == 0 && g.sa_flags == 0 && g.sa_restorer == 0 && g.sa_mask == [0; 16],
     );
@@ -131,6 +146,91 @@ pub fn translate_host_sigaction(k: &KernelSigAction) -> GuestSigAction {
     }
 }
 
+/// Current host thread signal mask (AArch64-sized: 64 signals).
+unsafe fn host_sigmask() -> u64 {
+    let mut old = 0u64;
+    raw::syscall5(
+        raw::SYS_RT_SIGPROCMASK,
+        0, // SIG_BLOCK with a null set = query
+        0,
+        &mut old as *mut u64 as u64,
+        8,
+        0,
+    );
+    old
+}
+
+/// Host SIGBUS/SIGSEGV are how guest memory faults reach `fault_handler`
+/// (demand paging, rootfs mapping, JIT lookups). A guest handler that blocks
+/// them -- glibc blocks large masks around some handlers -- would make the
+/// next guest load fault with the host default action and dump core instead
+/// of being translated into a guest signal.
+pub const HOST_FAULT_SIGNALS: u64 = (1 << (SIGBUS - 1)) | (1 << (SIGSEGV - 1));
+
+unsafe fn set_host_sigmask(mask: u64) {
+    let mask = mask & !HOST_FAULT_SIGNALS;
+    raw::syscall5(
+        raw::SYS_RT_SIGPROCMASK,
+        2, // SIG_SETMASK
+        &mask as *const u64 as u64,
+        0,
+        8,
+        0,
+    );
+}
+
+#[inline]
+fn signal_bit(signo: i32) -> u64 {
+    1u64 << ((signo as u64 - 1) % 64)
+}
+
+thread_local! {
+    static SIGNAL_STACK: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Number of guest signal frames currently live on this thread. Nested
+    /// signals must not reuse the same frame slot: the outer `rt_sigreturn`
+    /// would read the inner ucontext (dash command substitution crashed when
+    /// a second signal overwrote the first frame).
+    static SIGNAL_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+/// A private guest-address stack for signal frames, 64 KiB per host thread.
+unsafe fn signal_frame_stack(_on_altstack: bool) -> u64 {
+    const SIZE: usize = 64 * 1024;
+    let base = SIGNAL_STACK.with(|c| {
+        let mut p = c.get();
+        if p == 0 {
+            let prot = rustix::mm::ProtFlags::READ | rustix::mm::ProtFlags::WRITE;
+            if let Ok(ptr) = rustix::mm::mmap_anonymous(
+                core::ptr::null_mut(), SIZE, prot, rustix::mm::MapFlags::PRIVATE,
+            ) {
+                p = ptr as u64;
+                c.set(p);
+            }
+        }
+        p
+    });
+    if base == 0 {
+        return 0;
+    }
+    let depth = SIGNAL_DEPTH.with(|c| {
+        let d = c.get();
+        c.set(d.wrapping_add(1));
+        d
+    }) as u64;
+    // 4.6 KiB per frame; fall back to the interrupted SP when the private
+    // stack cannot hold another nested frame.
+    let slot = GUEST_SIGFRAME_SIZE as u64;
+    if (depth + 1) * slot > SIZE as u64 {
+        return 0;
+    }
+    (base + SIZE as u64 - slot * (depth + 1)) & !0xf
+}
+
+/// Reset the per-thread nesting counter after a vfork child dies mid-handler.
+pub fn reset_signal_depth() {
+    SIGNAL_DEPTH.with(|c| c.set(0));
+}
+
 /// Build an AArch64 signal frame in guest memory.
 ///
 /// Returns `(siginfo_addr, ucontext_addr, new_sp)`.
@@ -140,17 +240,17 @@ unsafe fn synthesize_frame(
     si_addr: u64,
     guest_pc: u64,
     on_altstack: bool,
+    saved_mask: u64,
 ) -> Result<(u64, u64, u64), i32> {
-    let new_sp = if on_altstack {
-        let (alt_sp, alt_size) = state::altstack();
-        if alt_sp != 0 && alt_size >= GUEST_SIGFRAME_SIZE as u64 {
-            (alt_sp + alt_size - GUEST_SIGFRAME_SIZE as u64) & !0xf
-        } else {
-            ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf
-        }
-    } else {
-        ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf
-    };
+    // Use a dedicated per-thread guest stack instead of ctx.sp. The JIT's
+    // saved SP at an arbitrary block boundary was occasionally stale enough
+    // to place the 4.6 KiB frame over the interrupted function's locals
+    // (dynamic dash command substitution lost its output buffer this way).
+    // rt_sigreturn restores the real SP from the ucontext.
+    let mut new_sp = signal_frame_stack(on_altstack);
+    if new_sp == 0 {
+        new_sp = ctx.sp.wrapping_sub(GUEST_SIGFRAME_SIZE as u64) & !0xf;
+    }
     let siginfo_addr = new_sp;
     let ucontext_addr = new_sp + GUEST_SIGINFO_SIZE as u64;
 
@@ -164,7 +264,7 @@ unsafe fn synthesize_frame(
     uc.uc_flags = 0;
     uc.uc_link = 0;
     uc.uc_stack = [0; 3];
-    uc.uc_sigmask = [0; 16];
+    uc.uc_sigmask = [saved_mask, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     let mut mc = core::mem::zeroed::<GuestMContext>();
     mc.fault_address = si_addr;
     mc.regs = ctx.x;
@@ -179,6 +279,7 @@ unsafe fn synthesize_frame(
     fpsimd.head = Aarch64CtxHead { magic: FPSIMD_MAGIC, size: size_of::<GuestFpsimdContext>() as u32 };
     fpsimd.fpsr = ctx.fpsr;
     fpsimd.fpcr = ctx.fpcr;
+    state::save_vregs(fpsimd.vregs.as_mut_ptr() as *mut u8);
     core::ptr::copy_nonoverlapping(
         &fpsimd as *const _ as *const u8,
         mc.reserved.as_mut_ptr(),
@@ -203,80 +304,19 @@ unsafe fn synthesize_frame(
     Ok((siginfo_addr, ucontext_addr, new_sp))
 }
 
-/// Raw, callback-independent record of a fault that arrives before any guest
-/// context is available. Uses only syscalls and stack buffers.
-unsafe fn silent_dump(sig: i32, info: *mut KernelSigInfo, uc: *mut KernelUContext) {
-    let path = b"/dev/null\0";
-    let fd: i64;
-    unsafe {
-        core::arch::asm!(
-            "syscall", inlateout("rax") 257isize => fd,
-            in("rdi") -100isize, in("rsi") path.as_ptr(),
-            in("rdx") (1i32 | 64 | 512) as usize, in("r10") 0o600usize,
-            lateout("rcx") _, lateout("r11") _);
+
+fn store_pending_siginfo(info: *const KernelSigInfo) {
+    if info.is_null() {
+        PENDING_SI_FULL.store(false, Ordering::Release);
+        return;
     }
-    if fd < 0 { return; }
-    let (code, addr) = if info.is_null() {
-        (0u64, 0u64)
-    } else {
-        unsafe { ((*info).si_code as u64, (*info).si_addr) }
-    };
-    let (rip, rsp, r14, r15) = if uc.is_null() {
-        (0u64, 0u64, 0u64, 0u64)
-    } else {
-        let g = unsafe { &(*uc).uc_mcontext.gregs };
-        (g[REG_RIP] as u64, g[15] as u64, g[6] as u64, g[7] as u64)
-    };
-    let tid: i64;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") 186isize => tid,
-            lateout("rcx") _, lateout("r11") _);
+    let bytes = unsafe { core::slice::from_raw_parts(info as *const u8, 128) };
+    for (i, word) in PENDING_SI_WORDS.iter().enumerate() {
+        let mut buf = [0u8; 8];
+        buf.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+        word.store(u64::from_ne_bytes(buf), Ordering::Relaxed);
     }
-    let mut guest_pc = 0u64;
-    if let Some(cb) = state::callbacks() {
-        let mut m = PcMapEntry::default();
-        if unsafe { (cb.lookup_pc)(rip, &mut m) } == 0 {
-            guest_pc = m.guest_pc;
-        }
-    }
-    let mut line = [b'0'; 1024];
-    let mut len = 0usize;
-    for (tag, v) in [
-        (b" sig ".as_slice(), sig as u64), (b" code ".as_slice(), code),
-        (b" addr ".as_slice(), addr), (b" rip ".as_slice(), rip),
-        (b" rsp ".as_slice(), rsp), (b" r14 ".as_slice(), r14),
-        (b" r15 ".as_slice(), r15), (b" tid ".as_slice(), tid as u64),
-        (b" gpc ".as_slice(), guest_pc),
-    ] {
-        for &b in tag { line[len] = b; len += 1; }
-        let mut d = [b'0'; 16];
-        let mut n = 0usize;
-        let mut x = v;
-        while x != 0 { d[n] = b"0123456789abcdef"[(x & 15) as usize]; n += 1; x >>= 4; }
-        if n == 0 { n = 1; }
-        while n > 0 { n -= 1; line[len] = d[n]; len += 1; }
-    }
-    if !uc.is_null() {
-        line[len] = b' '; len += 1;
-        let g = unsafe { &(*uc).uc_mcontext.gregs };
-        for i in 0..17usize {
-            let mut d = [b'0'; 16];
-            let mut n = 0usize;
-            let mut x = g[i] as u64;
-            while x != 0 { d[n] = b"0123456789abcdef"[(x & 15) as usize]; n += 1; x >>= 4; }
-            if n == 0 { n = 1; }
-            while n > 0 { n -= 1; line[len] = d[n]; len += 1; }
-            line[len] = b' '; len += 1;
-        }
-    }
-    line[len] = b'\n'; len += 1;
-    unsafe {
-        core::arch::asm!("syscall", inlateout("rax") 1isize => _,
-            in("rdi") fd as usize, in("rsi") line.as_ptr(), in("rdx") len,
-            lateout("rcx") _, lateout("r11") _);
-        core::arch::asm!("syscall", inlateout("rax") 3isize => _,
-            in("rdi") fd as usize, lateout("rcx") _, lateout("r11") _);
-    }
+    PENDING_SI_FULL.store(true, Ordering::Release);
 }
 
 /// Host signal handler. Must stay async-signal-safe.
@@ -285,7 +325,30 @@ pub extern "C" fn fault_handler(
     info: *mut KernelSigInfo,
     uc: *mut KernelUContext,
 ) {
-    unsafe { silent_dump(signo, info, uc) };
+    if signo == SIGUSR1 {
+        let ctx = state::current_context();
+        state::log_str("phoenix-probe pid ");
+        state::log_u64(unsafe { raw::syscall0(raw::SYS_GETPID) as u64 });
+        if !ctx.is_null() {
+            let c = unsafe { &*ctx };
+            state::log_str(" pc ");
+            state::log_u64(c.pc);
+            state::log_str(" sp ");
+            state::log_u64(c.sp);
+            state::log_str(" lr ");
+            state::log_u64(c.x[30]);
+            state::log_str(" x0 ");
+            state::log_u64(c.x[0]);
+            state::log_str(" x1 ");
+            state::log_u64(c.x[1]);
+            state::log_str(" x8 ");
+            state::log_u64(c.x[8]);
+            state::log_str(" x19 ");
+            state::log_u64(c.x[19]);
+        }
+        state::log_str("\n");
+        return;
+    }
     let Some(cb) = state::callbacks() else {
         unsafe { raw::exit_group(128 + signo) };
     };
@@ -307,6 +370,16 @@ pub extern "C" fn fault_handler(
         state::log_str(" si_addr ");
         state::log_u64(host_info.si_addr);
         state::log_str(" guest_sp ");
+        state::log_str(" pid ");
+        state::log_u64(unsafe { raw::syscall0(raw::SYS_GETPID) as u64 });
+        state::log_str(" tid ");
+        state::log_u64(unsafe { raw::syscall0(raw::SYS_GETTID) as u64 });
+        state::log_str(" ctx ");
+        state::log_u64(state::current_context() as u64);
+        state::log_str(" gx0 ");
+        state::log_u64(unsafe { state::current_context().cast::<CpuState>().as_ref().map_or(0, |c| c.x[0]) });
+        state::log_str(" gx19 ");
+        state::log_u64(unsafe { state::current_context().cast::<CpuState>().as_ref().map_or(0, |c| c.x[19]) });
         let ctx = state::current_context();
         state::log_u64(if ctx.is_null() { 0 } else { unsafe { (*ctx).sp } });
         state::log_str("\n");
@@ -338,34 +411,13 @@ pub extern "C" fn fault_handler(
             }
             unsafe { raw::exit_group(128 + signo) };
         }
-        let c = unsafe { &*ctx };
-        let guest_pc = c.pc;
-        let (si_addr, uc_addr, new_sp) = match unsafe {
-            synthesize_frame(c, signo, host_info.si_addr, guest_pc, flags & SA_ONSTACK != 0)
-        } {
-            Ok(v) => v,
-            Err(_) => return,
-        };
-        // Keep the kernel's si_pid/si_uid/si_status for SIGCHLD.
-        if !info.is_null() {
-            let _ = unsafe {
-                memory::write_guest(si_addr, info as *const u8, size_of::<GuestSigInfo>())
-            };
-        }
-        let restorer = state::guest_restorer();
-        unsafe {
-            let c = &mut *ctx;
-            c.x[0] = signo as u64;
-            c.x[1] = if flags & SA_SIGINFO as u64 != 0 { si_addr } else { host_info.si_addr };
-            c.x[2] = uc_addr;
-            c.sp = new_sp;
-            c.pc = handler;
-            if restorer != 0 {
-                c.x[30] = restorer;
-            }
-            state::remember_host_ucontext(host_uc);
-            host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
-        }
+        // Defer the frame to the dispatch loop. Redirecting the host RIP
+        // from an async signal while the host is inside a syscall leaves the
+        // kernel's saved context inconsistent; the syscall simply returns
+        // (possibly EINTR) and the loop delivers the guest handler.
+        PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+        store_pending_siginfo(info);
+        unsafe { (*ctx).pending_signal = signo as u32; }
         return;
     }
     // 0 = SIG_DFL, 1 = SIG_IGN. Both mean "no guest handler installed".
@@ -373,12 +425,18 @@ pub extern "C" fn fault_handler(
         // Host RIP outside JIT. Returning here would re-execute the same
         // faulting host instruction forever, so hand control to the dispatch
         // loop through the resume trampoline instead.
-        state::log_str("phoenix-emu-sys: host fault outside JIT code at ");
+        state::log_str("phoenix-emu-sys: host fault pid ");
+        state::log_u64(unsafe { raw::syscall0(raw::SYS_GETPID) as u64 });
+        state::log_str(" outside JIT code at ");
         state::log_u64(host_pc);
         state::log_str(" si_addr ");
         state::log_u64(host_info.si_addr);
         state::log_str(" signo ");
         state::log_u64(signo as u64);
+        state::log_str(" code ");
+        state::log_u64(host_info.si_code as u64);
+        state::log_str(" addr2 ");
+        state::log_u64(unsafe { *((host_info as *const KernelSigInfo as *const u64).add(2)) });
         if !ctx.is_null() {
             let c = unsafe { &*ctx };
             state::log_str(" guest_pc ");
@@ -393,6 +451,43 @@ pub extern "C" fn fault_handler(
             }
         }
         state::log_str("\n");
+        if std::env::var_os("PHOENIX_FAULT_STACK").is_some() {
+            let rsp = host_uc.uc_mcontext.gregs[15] as usize;
+            let rbp = host_uc.uc_mcontext.gregs[10] as usize;
+            state::log_str("phoenix-emu-sys: fault pid ");
+            state::log_u64(unsafe { raw::syscall0(raw::SYS_GETPID) as u64 });
+            state::log_str(" rsp ");
+            state::log_u64(rsp as u64);
+            state::log_str(" rbp ");
+            state::log_u64(rbp as u64);
+            state::log_str("\n");
+            // Scan words on the faulting stack; report those that look like
+            // code addresses in the host executable text range.
+            let mut seen = 0;
+            for i in 0..1024 {
+                let addr = unsafe { *((rsp + i * 8) as *const u64) };
+                if (0x5555_5555_4000..0x5555_5555_96c000).contains(&addr) {
+                    state::log_str("ret ");
+                    state::log_u64(addr);
+                    state::log_str("\n");
+                    seen += 1;
+                    if seen > 40 { break; }
+                }
+            }
+        }
+        if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
+            let path = b"/proc/self/maps\0";
+            let fd = unsafe { raw::syscall3(raw::SYS_OPENAT, (-100isize) as u64, path.as_ptr() as u64, 0) };
+            if fd >= 0 {
+                let mut buf = [0u8; 4096];
+                loop {
+                    let n = unsafe { raw::syscall3(raw::SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+                    if n <= 0 { break; }
+                    unsafe { raw::syscall3(raw::SYS_WRITE, 2u64, buf.as_ptr() as u64, n as u64) };
+                }
+                unsafe { raw::syscall1(raw::SYS_CLOSE, fd as u64) };
+            }
+        }
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
@@ -423,7 +518,7 @@ pub extern "C" fn fault_handler(
     let _ = raised;
 
     let frame = unsafe {
-        synthesize_frame(&*ctx, signo, host_info.si_addr, guest_pc, flags & SA_ONSTACK != 0)
+        synthesize_frame(&*ctx, signo, host_info.si_addr, guest_pc, flags & SA_ONSTACK != 0, unsafe { host_sigmask() })
     };
     let (si_addr, uc_addr, new_sp) = match frame {
         Ok(v) => v,
@@ -457,7 +552,10 @@ pub extern "C" fn fault_handler(
         if restorer != 0 {
             c.x[30] = restorer;
         }
-        c.pending_signal = signo as u32;
+        // The frame is installed and the trampoline resumes at the handler;
+        // setting pending_signal here made the dispatch loop deliver the same
+        // SIGSEGV a second time with ctx.pc already == handler.
+        c.pending_signal = 0;
         if flags & SA_SIGINFO as u64 == 0 {
             // SA_SIGINFO not requested: the handler still gets x1/x2, which
             // glibc-style handlers may ignore.
@@ -473,6 +571,13 @@ pub extern "C" fn fault_handler(
 /// Deliver a signal deferred from a guest syscall to its guest handler.
 /// Called from the dispatch loop, where the handler PC can be compiled.
 pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
+    let old_mask = unsafe { host_sigmask() };
+    if old_mask & signal_bit(signo) != 0 {
+        // The guest is already running a handler for this signal (or blocked
+        // it). Leave the pending flag set; rt_sigreturn restores the mask and
+        // the dispatch loop retries.
+        return false;
+    }
     let si_addr = PENDING_SI_ADDR.swap(0, Ordering::AcqRel);
     let (handler, flags) = state::guest_handler(signo as usize);
     if ctx.is_null() {
@@ -494,11 +599,54 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
         unsafe { raw::exit_group(128 + signo) };
     }
     let pc = (*ctx).pc;
+    state::log_str("phoenix-emu-sys: handler ");
+    state::log_u64(handler);
+    state::log_str(" flags ");
+    state::log_u64(flags);
+    state::log_str(" x19 ");
+    state::log_u64(unsafe { (*ctx).x[19] });
+    state::log_str(" restorer ");
+    state::log_u64(state::guest_restorer());
+    state::log_str(" lr ");
+    state::log_u64(unsafe { (*ctx).x[30] });
+    state::log_str("\n");
     let Ok((siginfo_addr, uc_addr, new_sp)) =
-        synthesize_frame(&*ctx, signo, si_addr, pc, flags & SA_ONSTACK != 0)
+        synthesize_frame(&*ctx, signo, si_addr, pc, flags & SA_ONSTACK != 0, old_mask)
     else {
         return false;
     };
+    state::log_str("phoenix-emu-sys: frame uc ");
+    state::log_u64(uc_addr);
+    state::log_str(" sp ");
+    state::log_u64(new_sp);
+    state::log_str(" savedpc ");
+    state::log_u64(pc);
+    state::log_str("\n");
+    // A blocking wait4 that returned EINTR only to let this frame run is
+    // restarted on the SVC after rt_sigreturn. Put the original arguments
+    // back into the saved context: the handler-visible x0..x8 are the
+    // post-syscall result and would make the retry wait for pid -4.
+    let mut had_restart = false;
+    if let Some((args, nr)) = state::take_restart_args() {
+        had_restart = true;
+        let mut uc = core::mem::zeroed::<GuestUContext>();
+        if memory::read_guest(uc_addr, &mut uc as *mut GuestUContext as *mut u8, GUEST_UCONTEXT_SIZE) == 0 {
+            uc.uc_mcontext.regs[0..4].copy_from_slice(&args);
+            uc.uc_mcontext.regs[8] = nr;
+            let _ = memory::write_guest(uc_addr, &uc as *const _ as *const u8, GUEST_UCONTEXT_SIZE);
+        }
+    }
+    if PENDING_SI_FULL.swap(false, Ordering::AcqRel) {
+        let mut bytes = [0u8; 128];
+        for (i, word) in PENDING_SI_WORDS.iter().enumerate() {
+            bytes[i * 8..i * 8 + 8].copy_from_slice(&word.load(Ordering::Relaxed).to_ne_bytes());
+        }
+        let _ = unsafe { memory::write_guest(siginfo_addr, bytes.as_ptr(), bytes.len()) };
+    }
+    // A real kernel blocks the signal and the handler's sa_mask for the
+    // duration of the handler. Keep the host mask in sync so a second SIGCHLD
+    // cannot build a nested frame (which would clobber the saved ucontext).
+    set_host_sigmask(old_mask | state::guest_handler_mask(signo as usize) | signal_bit(signo));
     let c = &mut *ctx;
     c.x[0] = signo as u64;
     c.x[1] = if flags & SA_SIGINFO as u64 != 0 { siginfo_addr } else { si_addr };
@@ -515,7 +663,11 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
 /// The kernel returns here via `rt_sigreturn` after the host handler exits.
 /// Re-enter the guest with the freshly installed signal frame.
 extern "C" fn signal_resume_trampoline() -> ! {
+    state::log_str("phoenix-emu-sys: signal resume trampoline\n");
     let ctx = state::current_context();
+    state::log_str("phoenix-emu-sys: resume ctx ");
+    state::log_u64(ctx as u64);
+    state::log_str("\n");
     if let Some(cb) = state::callbacks() {
         unsafe { (cb.resume_guest)(ctx) }
     }
@@ -579,8 +731,14 @@ pub unsafe fn handle_rt_sigreturn(ctx: *mut CpuState) -> i64 {
         c.fpcr = fpsimd.fpcr;
     }
     c.pending_signal = 0;
+    // Undo the handler mask installed with the frame.
+    unsafe { set_host_sigmask(uc.uc_sigmask[0]) };
     state::set_sigreturn_context(core::ptr::null_mut());
-    0
+    SIGNAL_DEPTH.with(|c| c.set(c.get().saturating_sub(1)));
+    // The JIT writes this return value into X0 after the SVC helper. Returning
+    // 0 would clobber the X0 we just restored from the guest frame (a
+    // restarted wait4 then waits for pid 0 instead of the real child).
+    c.x[0] as i64
 }
 
 // Keep an explicit dependency on the clone helper so the translation routine

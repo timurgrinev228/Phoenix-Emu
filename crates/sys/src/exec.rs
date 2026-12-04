@@ -125,6 +125,30 @@ fn is_internal_env(item: &[u8], name: &str) -> bool {
         && body[prefix.len()] == b'='
 }
 
+/// Read a `#!interpreter [arg]` line from a host path.
+pub fn read_shebang(path: &[u8]) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let cstr = CStr::from_bytes_until_nul(path).ok()?;
+    let fd = unsafe { raw::syscall4(raw::SYS_OPENAT, AT_FDCWD as u64, cstr.as_ptr() as u64, 0, 0) };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 256];
+    let n = unsafe { raw::syscall3(raw::SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
+    unsafe { raw::syscall3(raw::SYS_CLOSE, fd as u64, 0, 0) };
+    if n < 3 {
+        return None;
+    }
+    let line = &buf[..n as usize];
+    if !line.starts_with(b"#!") {
+        return None;
+    }
+    let end = line.iter().position(|&b| b == b'\n').unwrap_or(line.len());
+    let mut fields = line[2..end].split(|&b| b == b' ' || b == b'\t').filter(|f| !f.is_empty());
+    let interp = fields.next()?.to_vec();
+    let arg = fields.next().map(|a| a.to_vec());
+    Some((interp, arg))
+}
+
 /// Handle a guest `execve`/`execveat`. Returns a syscall-style result; on
 /// success this never returns because the host process is replaced.
 pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
@@ -141,6 +165,9 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
     // Recursive exec must use the resolved path: fastfetch then runs the
     // actual guest `fish --version` through the JIT instead of a host helper.
     let guest_path = String::from_utf8_lossy(&path).trim_end_matches('\0').to_string();
+    if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() {
+        eprintln!("[exec] {guest_path}");
+    }
     let resolved: Vec<u8> = match std::env::var_os("PHOENIX_ROOTFS") {
         Some(root) if guest_path.starts_with('/') => {
             let candidate = std::path::Path::new(&root).join(guest_path.trim_start_matches('/'));
@@ -149,7 +176,11 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
                 bytes.push(0);
                 bytes
             } else {
-                path.clone()
+                // Executables come from the rootfs. Falling back to the host
+                // path here leaked host x86 tools (apt-key's optional
+                // `gpgconf --kill all` found /usr/bin/gpgconf and ran the
+                // host binary inside the emulator, which aborted).
+                return -2; // ENOENT
             }
         }
         _ => path.clone(),
@@ -158,9 +189,15 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
     // `execveat` resolves a relative path against dirfd; detection must do the
     // same or the child is misclassified and never rewrapped.
     let dirfd = if is_execveat { c.x[3] as i64 } else { AT_FDCWD };
+    let script = read_shebang(&resolved);
     let aarch64 = state::guest_arch() == GuestArch::AArch64
         && unsafe { is_aarch64_elf_at(dirfd, &resolved) };
-    if !aarch64 {
+    if !aarch64 && script.is_none() {
+        // A path that exists inside the rootfs but is not AArch64 must not
+        // silently fall back to host execution.
+        if std::env::var_os("PHOENIX_ROOTFS").is_some() && guest_path.starts_with('/') {
+            return -8; // ENOEXEC
+        }
         // Not our binary: hand it straight to the host kernel with the
         // original argv/envp. Reading them first would fault on pointers the
         // kernel accepts (e.g. NULL argv/envp).
@@ -210,7 +247,41 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
         Ok(s) => s,
         Err(_) => return -22,
     };
-    let target_c = match as_cstring(resolved.clone()) {
+    // A `#!` script runs through its AArch64 interpreter, not the host's
+    // /bin/sh. argv becomes: phoenix, interpreter, [interp arg], script, ...
+    let mut exec_target = resolved.clone();
+    let mut script_args: Vec<Vec<u8>> = Vec::new();
+    if let Some((interp, interp_arg)) = script {
+        let interp_path = match std::env::var_os("PHOENIX_ROOTFS") {
+            Some(root) if interp.starts_with(b"/") => {
+                let mut p = std::path::PathBuf::from(root)
+                    .join(String::from_utf8_lossy(&interp[1..]).as_ref())
+                    .to_string_lossy().into_owned().into_bytes();
+                p.push(0);
+                p
+            }
+            _ => {
+                let mut p = interp.clone();
+                p.push(0);
+                p
+            }
+        };
+        exec_target = interp_path;
+        if let Some(arg) = interp_arg {
+            let mut a = arg;
+            a.push(0);
+            script_args.push(a);
+        }
+        // The script path the shell should see is the guest-absolute one.
+        let mut s = if std::env::var_os("PHOENIX_ROOTFS").is_some() {
+            guest_path.clone().into_bytes()
+        } else {
+            resolved.clone()
+        };
+        s.push(0);
+        script_args.push(s);
+    }
+    let target_c = match as_cstring(exec_target) {
         Ok(s) => s,
         Err(e) => return e as i64,
     };
@@ -218,6 +289,12 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
     let mut new_argv: Vec<std::ffi::CString> = Vec::with_capacity(argv.len() + 2);
     new_argv.push(self_c.clone());
     new_argv.push(target_c.clone());
+    for arg in script_args {
+        match as_cstring(arg) {
+            Ok(s) => new_argv.push(s),
+            Err(e) => return e as i64,
+        }
+    }
     for arg in argv.iter().skip(1) {
         match as_cstring(arg.clone()) {
             Ok(s) => new_argv.push(s),

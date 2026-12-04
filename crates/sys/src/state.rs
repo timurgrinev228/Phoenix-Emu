@@ -37,6 +37,10 @@ pub struct HostCallbacks {
     pub resume_guest: unsafe extern "C" fn(ctx: *mut CpuState) -> !,
     /// Optional async-signal-safe log sink (raw bytes, no NUL required).
     pub log: Option<unsafe extern "C" fn(msg: *const u8, len: usize)>,
+    /// Snapshot the JIT's 32 NEON registers (512 bytes) for a signal frame.
+    pub save_vregs: unsafe extern "C" fn(dst: *mut u8),
+    /// Restore NEON registers from a signal frame.
+    pub load_vregs: unsafe extern "C" fn(src: *const u8),
 }
 
 static CALLBACKS: AtomicPtr<HostCallbacks> = AtomicPtr::new(core::ptr::null_mut());
@@ -49,6 +53,28 @@ static CLONE_CHILD_TLS: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 static CLONE_THREAD_FN: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
+
+/// Called in the parent after a raw clone/vfork child has finished. The child
+/// shares our address space (and therefore our host TLS) while it runs, so it
+/// can leave the current-context pointer, the signal-frame depth and the JIT
+/// context pointing at its own copies. Restore the parent's view.
+static CLONE_PARENT_HOOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+pub fn set_clone_parent_hook(f: unsafe extern "C" fn()) {
+    CLONE_PARENT_HOOK.store(f as usize, Ordering::Release);
+}
+
+#[inline]
+pub fn clone_parent_hook() -> Option<unsafe extern "C" fn()> {
+    let f = CLONE_PARENT_HOOK.load(Ordering::Acquire);
+    if f == 0 {
+        None
+    } else {
+        Some(unsafe { core::mem::transmute::<usize, unsafe extern "C" fn()>(f) })
+    }
+}
 
 pub fn set_clone_thread_fn(f: unsafe extern "C" fn(*mut CpuState, u64) -> i64) {
     CLONE_THREAD_FN.store(f as usize as u64, Ordering::Release);
@@ -142,8 +168,27 @@ pub fn set_current_context(ctx: *mut CpuState) {
     CURRENT_CTX.with(|c| c.set(ctx as u64));
 }
 
+/// True once `set_gs_base` has proven that the GS base can be read directly.
+/// A vfork child shares the parent's thread-local storage (CLONE_SETTLS is
+/// stripped), so `CURRENT_CTX` is clobbered by the child. The GS base is
+/// per-host-task and survives the parent's resume, which makes it the only
+/// reliable register-file pointer across a raw clone.
+static GS_BASE_USABLE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn note_gs_base_usable() {
+    GS_BASE_USABLE.store(true, Ordering::Release);
+}
+
 #[inline]
 pub fn current_context() -> *mut CpuState {
+    if GS_BASE_USABLE.load(Ordering::Acquire) {
+        let addr = unsafe { crate::raw::rdgsbase() };
+        if addr != 0 {
+            return addr as *mut CpuState;
+        }
+    }
     CURRENT_CTX.with(|c| c.get()) as *mut CpuState
 }
 
@@ -220,6 +265,7 @@ pub fn take_guest_raised_signal() -> i32 {
 const NSIG: usize = 65;
 static GUEST_HANDLERS: [AtomicU64; NSIG] = [const { AtomicU64::new(0) }; NSIG];
 static GUEST_HANDLER_FLAGS: [AtomicU64; NSIG] = [const { AtomicU64::new(0) }; NSIG];
+static GUEST_HANDLER_MASKS: [AtomicU64; NSIG] = [const { AtomicU64::new(0) }; NSIG];
 
 // Restorer address installed by the guest's libc together with a handler.
 // AArch64 kernels put it in X30 when invoking a handler so that a plain `ret`
@@ -287,7 +333,7 @@ pub fn last_replaced_guest_action() -> (u64, u64) {
 }
 
 #[inline]
-pub fn set_guest_handler(signum: usize, handler: u64, flags: u64) -> bool {
+pub fn set_guest_handler(signum: usize, handler: u64, flags: u64, mask: u64) -> bool {
     if signum == 0 || signum >= NSIG {
         return false;
     }
@@ -296,8 +342,17 @@ pub fn set_guest_handler(signum: usize, handler: u64, flags: u64) -> bool {
     LAST_REPLACED_HANDLER.store(GUEST_HANDLERS[signum].load(Ordering::Acquire), Ordering::Release);
     LAST_REPLACED_FLAGS.store(GUEST_HANDLER_FLAGS[signum].load(Ordering::Acquire), Ordering::Release);
     GUEST_HANDLER_FLAGS[signum].store(flags, Ordering::Release);
+    GUEST_HANDLER_MASKS[signum].store(mask, Ordering::Release);
     GUEST_HANDLERS[signum].store(handler, Ordering::Release);
     true
+}
+
+#[inline]
+pub fn guest_handler_mask(signum: usize) -> u64 {
+    if signum == 0 || signum >= NSIG {
+        return 0;
+    }
+    GUEST_HANDLER_MASKS[signum].load(Ordering::Acquire)
 }
 
 #[inline]
@@ -309,6 +364,28 @@ pub fn guest_handler(signum: usize) -> (u64, u64) {
         GUEST_HANDLERS[signum].load(Ordering::Acquire),
         GUEST_HANDLER_FLAGS[signum].load(Ordering::Acquire),
     )
+}
+
+thread_local! {
+    /// Original syscall arguments to restore in the signal frame when a
+    /// blocking wait4 is transparently restarted after guest SIGCHLD delivery.
+    static RESTART_ARGS: std::cell::RefCell<Option<([u64; 4], u64)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[inline]
+pub fn set_restart_args(args: [u64; 4], nr: u64) {
+    RESTART_ARGS.with(|r| *r.borrow_mut() = Some((args, nr)));
+}
+
+#[inline]
+pub fn take_restart_args() -> Option<([u64; 4], u64)> {
+    RESTART_ARGS.with(|r| r.borrow_mut().take())
+}
+
+#[inline]
+pub fn clear_restart_args() {
+    RESTART_ARGS.with(|slot| *slot.borrow_mut() = None);
 }
 
 // Host ucontext captured by the most recent guest signal frame; used by
@@ -406,6 +483,20 @@ pub fn log_u64(value: u64) {
         buf[2 + i] = HEX[((value >> (60 - i * 4)) & 0xf) as usize];
     }
     log_bytes(&buf);
+}
+
+#[inline]
+pub unsafe fn save_vregs(dst: *mut u8) {
+    if let Some(cb) = callbacks() {
+        (cb.save_vregs)(dst);
+    }
+}
+
+#[inline]
+pub unsafe fn load_vregs(src: *const u8) {
+    if let Some(cb) = callbacks() {
+        (cb.load_vregs)(src);
+    }
 }
 
 impl HostCallbacks {
