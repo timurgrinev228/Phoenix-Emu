@@ -54,4 +54,5 @@ fi
 
 echo
 echo "install: done"
-echo "  $bin --rootfs $ROOTFS /usr/bin/fastfetch"
+echo "  $bin --usage"
+echo "  $bin /usr/bin/fastfetch"

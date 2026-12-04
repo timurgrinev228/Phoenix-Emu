@@ -1,6 +1,7 @@
 //! Phoenix-Emu — pure-Rust user-mode AArch64 -> x86_64 emulator for Linux.
 //!
-//! Usage: phoenix [--cores N] [--ram M] <target.AppImage | target_arm64_elf> [args...]
+//! Usage: phoenix [options] <aarch64_program | program.AppImage> [args...]
+//! The AArch64 userland defaults to `~/phoenix` and is prepared on first use.
 
 mod lkm;
 
@@ -167,7 +168,7 @@ fn parse_args() -> Result<Options, String> {
             "--quiet" | "-q" => quiet = true,
             "--trace" | "-v" => quiet = false,
             "--trace-blocks" => trace_blocks = true,
-            "--help" | "-h" => {
+            "--help" | "-h" | "--usage" => {
                 print_help();
                 std::process::exit(0);
             }
@@ -178,7 +179,8 @@ fn parse_args() -> Result<Options, String> {
         }
     }
     if lkm.is_none() && positional.is_empty() {
-        return Err("missing target".to_string());
+        print_help();
+        std::process::exit(0);
     }
     let target = positional.first().map(PathBuf::from).unwrap_or_default();
     let args = if positional.is_empty() { Vec::new() } else { positional[1..].to_vec() };
@@ -188,23 +190,109 @@ fn parse_args() -> Result<Options, String> {
 fn print_help() {
     println!("Phoenix-Emu — pure-Rust AArch64 user-mode emulator");
     println!();
-    println!("Usage: phoenix [--cores N] [--ram M] [--trace] <target.AppImage | target_arm64_elf> [args...]");
-    println!("   or: phoenix [options] -- <aarch64_binary> [args...]");
+    println!("Usage: phoenix [options] <aarch64_program | program.AppImage> [args...]");
+    println!("       phoenix --usage");
     println!();
-    println!("Example:");
-    println!("  phoenix -- /path/to/aarch64-binary --version");
+    println!("Examples:");
+    println!("  phoenix /usr/bin/fastfetch");
+    println!("  phoenix --rootfs ~/phoenix /usr/bin/fish");
+    println!("  phoenix ./program.AppImage --version");
     println!();
-    println!("The guest binary must be AArch64. An x86-64 /bin/fastfetch from the");
-    println!("host will not run; use an AArch64 build (e.g. fastfetch-linux-aarch64).");
+    println!("AArch64 guest programs and their libraries are resolved inside the");
+    println!("rootfs, which defaults to ~/phoenix (or $PHOENIX_ROOTFS). If it does");
+    println!("not exist yet, the first program run prepares it automatically.");
     println!();
     println!("Options:");
-    println!("  --cores N   Limit guest CPUs via cgroups v2 + sched_setaffinity");
-    println!("  --ram M     Memory limit in MiB (cgroups v2 memory.max)");
-    println!("  --quiet     Suppress the detailed translator trace (default)");
-    println!("  --trace     Show the detailed translator trace on stderr");
+    println!("  --rootfs DIR   Use DIR as the AArch64 userland (default ~/phoenix)");
+    println!("  --cores N      Limit guest CPUs via cgroups v2 + sched_setaffinity");
+    println!("  --ram M        Memory limit in MiB (cgroups v2 memory.max)");
+    println!("  --lkm FILE     Load an AArch64 kernel module instead of a program");
+    println!("  --quiet        Suppress the detailed translator trace (default)");
+    println!("  --trace        Show the detailed translator trace on stderr");
     println!("  --trace-blocks Log every compiled block enter/exit (very verbose)");
-    println!("  --          Pass all remaining arguments to the guest unchanged");
-    println!("  -h, --help  Show this help");
+    println!("  --             Pass all remaining arguments to the guest unchanged");
+    println!("  --usage        Show this help");
+    println!("  -h, --help     Show this help");
+}
+
+fn default_rootfs() -> Option<PathBuf> {
+    std::env::var_os("PHOENIX_ROOTFS")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join("phoenix")))
+}
+
+fn dir_nonempty(path: &Path) -> bool {
+    fs::read_dir(path).map(|mut entries| entries.next().is_some()).unwrap_or(false)
+}
+
+/// Create the default AArch64 userland on first use. Keeping the script in the
+/// binary means a plain `cargo build --release` produces a runnable `phoenix`;
+/// no separate bootstrap step or script path is required.
+fn ensure_rootfs(root: &Path) -> Result<(), String> {
+    if root.exists() && !root.is_dir() {
+        return Err(format!("rootfs path is not a directory: {}", root.display()));
+    }
+    if dir_nonempty(root) {
+        return Ok(());
+    }
+    eprintln!("phoenix: preparing AArch64 rootfs in {} (first run)", root.display());
+    let script = include_str!("../scripts/bootstrap-rootfs.sh");
+    let mut child = std::process::Command::new("bash")
+        .arg("-s")
+        .arg("--")
+        .arg("--root")
+        .arg(root)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot start rootfs setup: {e}"))?;
+    {
+        use std::io::Write;
+        let stdin = child.stdin.as_mut().ok_or("cannot open rootfs setup pipe")?;
+        stdin
+            .write_all(script.as_bytes())
+            .map_err(|e| format!("cannot run rootfs setup: {e}"))?;
+    }
+    let status = child.wait().map_err(|e| format!("cannot wait for rootfs setup: {e}"))?;
+    if !status.success() {
+        return Err("rootfs setup failed; run scripts/bootstrap-rootfs.sh to see why".to_string());
+    }
+    Ok(())
+}
+
+/// Pick the userland for this invocation. An explicit `--rootfs` always wins.
+/// A host-side AArch64 ELF (AppImage or developer build) runs without forcing
+/// a network bootstrap; plain guest paths default to `~/phoenix` and prepare
+/// it on demand.
+fn select_rootfs(opts: &Options) -> Result<Option<PathBuf>, String> {
+    if opts.lkm.is_some() {
+        return Ok(None);
+    }
+    if let Some(root) = &opts.rootfs {
+        ensure_rootfs(root)?;
+        return Ok(Some(root.clone()));
+    }
+    let Some(root) = default_rootfs() else { return Ok(None); };
+    if opts.target.is_file() {
+        if is_aarch64_elf(&opts.target) {
+            return Ok(if root.is_dir() { Some(root) } else { None });
+        }
+        // A host file outside the system-path namespace (for example a
+        // script in /tmp) is a developer target, not a guest command. Let
+        // the loader reject it instead of downloading a userland for it.
+        let s = opts.target.to_string_lossy();
+        let guest_path = s.starts_with('/')
+            && !s.starts_with("/proc")
+            && !s.starts_with("/sys")
+            && !s.starts_with("/dev")
+            && !s.starts_with("/run")
+            && !s.starts_with("/tmp")
+            && !s.starts_with("/home");
+        if !guest_path {
+            return Ok(None);
+        }
+    }
+    ensure_rootfs(&root)?;
+    Ok(Some(root))
 }
 
 // ---------------------------------------------------------------------------
@@ -1624,8 +1712,13 @@ fn main() {
     if let Some(module) = &opts.lkm {
         std::process::exit(lkm::run(module.to_str().unwrap_or("")));
     }
-    if let Some(rootfs) = &opts.rootfs {
-        std::env::set_var("PHOENIX_ROOTFS", rootfs);
+    match select_rootfs(&opts) {
+        Ok(Some(rootfs)) => std::env::set_var("PHOENIX_ROOTFS", &rootfs),
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!("phoenix: {e}");
+            std::process::exit(2);
+        }
     }
     if std::env::var_os(sys::exec::INSTALL_ENV).is_some()
         || sys::exec::is_installer_name(

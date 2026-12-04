@@ -47,7 +47,7 @@ library thunking.
 - **OS:** x86-64 Linux (tested on Arch/CachyOS and Debian).
 - **Toolchain:** Rust 1.99+ (tested with 1.100.0). No C toolchain or LLVM needed.
 - **Rootfs setup tools:** `curl`, `tar`, `xz`, `dpkg-deb` and `python3`
-  (used by `scripts/bootstrap-rootfs.sh`; no root required).
+  (used on the first run to prepare `~/phoenix`; no root required).
 - **Guest libraries:** for dynamically linked binaries, an AArch64 rootfs with
   `ld-linux-aarch64.so.1` and `libc.so.6`. `scripts/bootstrap-rootfs.sh`
   creates one at `~/phoenix`; `--rootfs` can point at any other ARM64
@@ -58,19 +58,20 @@ library thunking.
 ```bash
 git clone https://github.com/timurgrinev228/Phoenix-Emu.git
 cd Phoenix-Emu
-scripts/install.sh          # builds, installs ~/.local/bin/phoenix, bootstraps ~/phoenix
+cargo install --path .   # builds and puts `phoenix` on PATH
+phoenix --usage
+phoenix /usr/bin/fastfetch
 ```
 
-`install.sh` downloads the Ubuntu arm64 base tree and adds Debian arm64 `fish`
-and `fastfetch`; no root, no qemu and no target execution are needed during
-setup. Run `scripts/install.sh --system` to install `/usr/local/bin/phoenix`
-instead, or `scripts/bootstrap-rootfs.sh --root DIR` to create a rootfs only.
+That is the whole setup. The first program run prepares the AArch64 userland
+at `~/phoenix` by itself (Ubuntu arm64 base plus Debian arm64 `fish` and
+`fastfetch`); no root, qemu or target execution is needed. Later runs reuse it.
+Use `--rootfs DIR` to put the userland elsewhere or `$PHOENIX_ROOTFS` to change
+the default.
 
-Then run an ARM64 guest from the rootfs:
-
-```bash
-phoenix --rootfs ~/phoenix /usr/bin/fastfetch
-```
+To install `phoenix` on `PATH`, run `scripts/install.sh` (user-local) or
+`scripts/install.sh --system`. `scripts/bootstrap-rootfs.sh --root DIR` creates
+only a rootfs without installing the binary.
 
 Or run any ARM64 ELF or AppImage:
 
@@ -79,13 +80,14 @@ phoenix [--cores N] [--ram M] [--rootfs DIR] <target.AppImage | target_arm64_elf
 phoenix --lkm module.ko
 ```
 
-- `--rootfs DIR` — AArch64 userland overlay (for example `~/phoenix`). Guest
-  executables and libraries come from it; writes go into it; reads fall back to
-  the host tree.
+- `--rootfs DIR` — AArch64 userland overlay (default `~/phoenix`, prepared on
+  first use). Guest executables and libraries come from it; writes go into it;
+  reads fall back to the host tree.
 - `--lkm FILE` — load an AArch64 `ET_REL` kernel module. AArch64 `.ko` files
   are also detected automatically.
 - `--cores N` — CPU affinity and `cpuset.cpus` via cgroups v2.
 - `--ram M` — `memory.max` via cgroups v2.
+- `--usage` — show usage and examples.
 - `--quiet` — suppress the detailed translator trace on stderr (default).
 - `--trace` — enable the translator trace.
 - `--` — pass everything after it to the guest verbatim, including flags.
