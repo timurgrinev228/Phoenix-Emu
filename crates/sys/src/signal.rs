@@ -599,29 +599,11 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
         unsafe { raw::exit_group(128 + signo) };
     }
     let pc = (*ctx).pc;
-    state::log_str("phoenix-emu-sys: handler ");
-    state::log_u64(handler);
-    state::log_str(" flags ");
-    state::log_u64(flags);
-    state::log_str(" x19 ");
-    state::log_u64(unsafe { (*ctx).x[19] });
-    state::log_str(" restorer ");
-    state::log_u64(state::guest_restorer());
-    state::log_str(" lr ");
-    state::log_u64(unsafe { (*ctx).x[30] });
-    state::log_str("\n");
     let Ok((siginfo_addr, uc_addr, new_sp)) =
         synthesize_frame(&*ctx, signo, si_addr, pc, flags & SA_ONSTACK != 0, old_mask)
     else {
         return false;
     };
-    state::log_str("phoenix-emu-sys: frame uc ");
-    state::log_u64(uc_addr);
-    state::log_str(" sp ");
-    state::log_u64(new_sp);
-    state::log_str(" savedpc ");
-    state::log_u64(pc);
-    state::log_str("\n");
     // A blocking wait4 that returned EINTR only to let this frame run is
     // restarted on the SVC after rt_sigreturn. Put the original arguments
     // back into the saved context: the handler-visible x0..x8 are the
@@ -663,11 +645,7 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
 /// The kernel returns here via `rt_sigreturn` after the host handler exits.
 /// Re-enter the guest with the freshly installed signal frame.
 extern "C" fn signal_resume_trampoline() -> ! {
-    state::log_str("phoenix-emu-sys: signal resume trampoline\n");
     let ctx = state::current_context();
-    state::log_str("phoenix-emu-sys: resume ctx ");
-    state::log_u64(ctx as u64);
-    state::log_str("\n");
     if let Some(cb) = state::callbacks() {
         unsafe { (cb.resume_guest)(ctx) }
     }
