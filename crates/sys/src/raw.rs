@@ -56,6 +56,8 @@ pub const SYS_SETSID: u64 = 112;
 pub const SYS_GETRUSAGE: u64 = 98;
 pub const SYS_MSYNC: u64 = 26;
 pub const SYS_PROCESS_VM_READV: u64 = 310;
+pub const SYS_PROCESS_VM_WRITEV: u64 = 311;
+pub const SYS_SYNC_FILE_RANGE: u64 = 277;
 pub const SYS_GETPID: u64 = 39;
 /// x86-64 `getuid` / `getppid` (`unistd_64.h` 102 / 110); AArch64 uses 174 / 173.
 pub const SYS_GETUID: u64 = 102;

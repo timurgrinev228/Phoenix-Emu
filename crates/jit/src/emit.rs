@@ -476,8 +476,12 @@ impl Emitter {
                     a.jc(done)?;
                     a.jz(done)?;
                 } else {
+                    // Hi = CF=1 && ZF=0: skip when CF=0 or ZF=1.  `jnz`
+                    // here skipped exactly the ZF=0 case and made CSet.hi
+                    // false whenever the carry was set (libzstd's
+                    // ZSTD_isError inverted its error check).
                     a.jnc(done)?;
-                    a.jnz(done)?;
+                    a.jz(done)?;
                 }
                 a.mov(al, if cond == Cond::Hi { 1i32 } else { 0i32 })?;
                 a.set_label(&mut done)?;
@@ -3150,11 +3154,15 @@ impl Emitter {
                 }
             }
             IrOp::NeonUxtl { vd, vn, elem_bytes, high } => {
+                // UXTL zero-extends; PUNPCKL/H duplicates the bytes instead.
+                // libzstd's frame-header path widens a nonzero dword, so the
+                // duplicated low byte corrupted the sequence bit reader.
                 a.movdqu(xmm0, slot(*vn))?;
+                if *high { a.psrldq(xmm0, 8)?; }
                 match *elem_bytes {
-                    1 => { if *high { a.punpckhbw(xmm0, xmm0)?; } else { a.punpcklbw(xmm0, xmm0)?; } }
-                    2 => { if *high { a.punpckhwd(xmm0, xmm0)?; } else { a.punpcklwd(xmm0, xmm0)?; } }
-                    4 => { if *high { a.punpckhdq(xmm0, xmm0)?; } else { a.punpckldq(xmm0, xmm0)?; } }
+                    1 => a.pmovzxbw(xmm0, xmm0)?,
+                    2 => a.pmovzxwd(xmm0, xmm0)?,
+                    4 => a.pmovzxdq(xmm0, xmm0)?,
                     _ => return Err(JitError::Unsupported("NeonUxtl elem_bytes")),
                 }
                 a.movdqu(slot(*vd), xmm0)?;
@@ -3862,6 +3870,29 @@ impl Emitter {
                         _ => return Err(JitError::Unsupported("NeonLd1Multi elem_bytes")),
                     }
                     a.movdqu(dst, xmm0)?;
+                }
+                if *post {
+                    a.lea(rcx, qword_ptr(rdx + (*count as i32) * (*elem_bytes as i32)))?;
+                    self.store_reg(&mut a, *base, rcx)?;
+                }
+            }
+            IrOp::NeonSt1Multi { vt, count, base, elem_bytes, post } => {
+                let b = self.load_reg(&mut a, *base, rdx)?;
+                a.mov(rdx, b)?;
+                for i in 0..(*count as usize) {
+                    let src = ((*vt as usize + i) & 31) as u8;
+                    match *elem_bytes {
+                        16 => {
+                            a.movdqu(xmm0, slot(src))?;
+                            a.movdqu(xmmword_ptr(rdx + (i * 16) as i32), xmm0)?;
+                        }
+                        8 => {
+                            let off = (CTX_VREGS + (src as usize) * 16) as i32;
+                            a.movq(xmm0, qword_ptr(r14 + off))?;
+                            a.movq(qword_ptr(rdx + (i * 8) as i32), xmm0)?;
+                        }
+                        _ => return Err(JitError::Unsupported("NeonSt1Multi elem_bytes")),
+                    }
                 }
                 if *post {
                     a.lea(rcx, qword_ptr(rdx + (*count as i32) * (*elem_bytes as i32)))?;

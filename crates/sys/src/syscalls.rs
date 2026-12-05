@@ -501,6 +501,8 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::CLOSE => Translate { name: "close" },
         GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
         g::CHDIR => Translate { name: "chdir" },
+        // fsync-adjacent durability hint; x86-64 and AArch64 share the ABI.
+        g::SYNC_FILE_RANGE => Forward { host_nr: raw::SYS_SYNC_FILE_RANGE, name: "sync_file_range" },
         g::FCHDIR => Forward { host_nr: raw::SYS_FCHDIR, name: "fchdir" },
         // AArch64 generic numbers for the fastfetch syscall set. Only the
         // trivial scalar calls can be forwarded 1:1; `pipe2` uses a different
@@ -573,7 +575,9 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::CLONE3 => Translate { name: "clone3" },
         g::EXECVE => Translate { name: "execve" },
         g::EXECVEAT => Translate { name: "execveat" },
-        g::EXIT => Forward { host_nr: raw::SYS_EXIT, name: "exit" },
+        // The host-thread implementation must emulate CLONE_CHILD_CLEARTID
+        // before a guest worker disappears; pthread_join waits on that word.
+        g::EXIT => Translate { name: "exit" },
         g::EXIT_GROUP => Forward { host_nr: raw::SYS_EXIT_GROUP, name: "exit_group" },
         g::GETPID => Forward { host_nr: raw::SYS_GETPID, name: "getpid" },
         g::TGKILL => Translate { name: "tgkill" },
@@ -867,6 +871,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "rt_sigprocmask" => handle_rt_sigprocmask(a),
             "rt_sigreturn" => signal::handle_rt_sigreturn(c as *mut CpuState),
             "futex" => handle_futex(a),
+            "exit" => unsafe { handle_exit(a) },
             "clone" => handle_clone(a),
             "clone3" => handle_clone3(a),
             "execve" => exec::handle_exec(c as *mut CpuState, false),
@@ -1683,8 +1688,11 @@ unsafe fn handle_wait4(a: &[u64; 6], ctx: *mut CpuState) -> i64 {
         // No child is ready. Sleep briefly; a signal interrupts ppoll, and
         // the timeout closes the race where SIGCHLD arrives just before the
         // sleep starts.
+        // ppoll(fds, nfds, timeout, sigmask, sigsetsize): the timeout is the
+        // third argument. Passing it last made every poll EFAULT and turned
+        // this loop into a 100% CPU spin.
         let ts = [0i64, 2_000_000i64];
-        raw::syscall5(raw::SYS_PPOLL, 0, 0, 0, 8, ts.as_ptr() as u64);
+        raw::syscall5(raw::SYS_PPOLL, 0, 0, ts.as_ptr() as u64, 0, 0);
         if !ctx.is_null() && (*ctx).pending_signal != 0 {
             rewind(ctx);
             return -(EINTR as i64);
@@ -1955,6 +1963,14 @@ pub const fn translate_futex_op(op: u32) -> Option<u32> {
     }
 }
 
+/// Guest `exit`: emulate the kernel's clear-child-tid step for CLONE_THREAD
+/// workers before the host thread disappears.
+unsafe fn handle_exit(a: &[u64; 6]) -> i64 {
+    crate::state::clear_thread_ctid();
+    raw::syscall1(raw::SYS_EXIT, a[0]);
+    unreachable!()
+}
+
 unsafe fn handle_futex(a: &[u64; 6]) -> i64 {
     let Some(op) = translate_futex_op(a[1] as u32) else {
         return -(ENOSYS as i64);
@@ -2090,7 +2106,8 @@ unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     // until the child execs or exits, and the guest waits for its real PID.
     if x[0] & CLONE_VM != 0 && x[0] & CLONE_VFORK == 0 {
         if let Some(spawn) = crate::state::clone_thread_fn() {
-            return unsafe { spawn(parent, x[1]) };
+            // Layout after `clone_args_x86`: flags, stack, ptid, ctid, tls.
+            return unsafe { spawn(parent, x[1], x[0], x[2], x[3]) };
         }
     }
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
@@ -2184,7 +2201,15 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
                     args.flags, tls, parent
                 );
             }
-            return unsafe { spawn(parent, clone3_child_sp(&args)) };
+            return unsafe {
+                spawn(
+                    parent,
+                    clone3_child_sp(&args),
+                    args.flags,
+                    args.parent_tid,
+                    args.child_tid,
+                )
+            };
         }
     }
     // Keep the host stack pointer in a register across the syscall: the

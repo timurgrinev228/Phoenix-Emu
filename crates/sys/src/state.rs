@@ -76,16 +76,67 @@ pub fn clone_parent_hook() -> Option<unsafe extern "C" fn()> {
     }
 }
 
-pub fn set_clone_thread_fn(f: unsafe extern "C" fn(*mut CpuState, u64) -> i64) {
+/// Flags from `clone(2)` that the host-thread implementation must emulate.
+pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+pub fn set_clone_thread_fn(
+    f: unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64) -> i64,
+) {
     CLONE_THREAD_FN.store(f as usize as u64, Ordering::Release);
 }
 
 #[inline]
-pub fn clone_thread_fn() -> Option<unsafe extern "C" fn(*mut CpuState, u64) -> i64> {
+pub fn clone_thread_fn() -> Option<unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64) -> i64> {
     let p = CLONE_THREAD_FN.load(Ordering::Acquire);
     (p != 0).then(|| unsafe {
-        core::mem::transmute::<usize, unsafe extern "C" fn(*mut CpuState, u64) -> i64>(p as usize)
+        core::mem::transmute::<usize, unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64) -> i64>(
+            p as usize,
+        )
     })
+}
+
+thread_local! {
+    /// `child_tid` address registered by CLONE_CHILD_CLEARTID for this host
+    /// thread. Real host threads created by `std::thread` don't get the
+    /// kernel's clear-and-wake on exit, so the emulator performs it before
+    /// the thread issues its final `exit` syscall.
+    static THREAD_CTID: Cell<u64> = const { Cell::new(0) };
+}
+
+#[inline]
+pub fn set_thread_ctid(addr: u64) {
+    THREAD_CTID.with(|c| c.set(addr));
+}
+
+/// Kernel side of CLONE_CHILD_CLEARTID: zero the guest word and wake a
+/// joiner waiting on it. Called on every guest thread exit path.
+pub fn clear_thread_ctid() {
+    let addr = THREAD_CTID.with(|c| c.replace(0));
+    if addr == 0 {
+        return;
+    }
+    unsafe {
+        // The kernel's clear_child_tid uses put_user() and ignores a fault;
+        // a detached thread may already have unmapped its descriptor. Write
+        // through process_vm_writev so a bad address returns EFAULT instead
+        // of taking down the whole process.
+        let value: u32 = 0;
+        let local = [(&value as *const u32) as u64, 4u64];
+        let remote = [addr, 4u64];
+        let _ = raw::syscall6(
+            raw::SYS_PROCESS_VM_WRITEV,
+            raw::syscall0(raw::SYS_GETPID) as u64,
+            local.as_ptr() as u64,
+            1,
+            remote.as_ptr() as u64,
+            1,
+            0,
+        );
+        // FUTEX_WAKE (shared key space, matching glibc's pthread_join).
+        let _ = raw::syscall6(raw::SYS_FUTEX, addr, 1, 1, 0, 0, 0);
+    }
 }
 
 static CLONE_IN_PROGRESS: core::sync::atomic::AtomicBool =

@@ -1362,11 +1362,14 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
     // ---- MVNI Vd.<T>, #imm8 (not-immediate group) ------------------------
     // The MOVI matchers above exclude bit 29, so MVNI needs its own arm.
-    // Only the unshifted lane widths are modelled here; the shifted 16/32-bit
+    // Valid MVNI lane widths are 4S (cmode 0x0) and 8H (cmode 0x8); the Q bit
+    // only selects the 64-bit or 128-bit register alias. cmode 0xE is the
+    // 2D MOVI form and has no MVNI encoding (GAS rejects `mvni v0.2d`).
+    // Only the unshifted forms are modelled here; the shifted 16/32-bit
     // forms fall through as unsupported rather than being silently misdecoded.
-    if (word & 0xBF18_0000) == 0x2F00_0000 && (word & 0x6000_0000) != 0x6000_0000 {
+    if (word & 0xBF18_0000) == 0x2F00_0000 {
         let cmode = field(word, 12, 0xF);
-        let elem_bytes = match cmode { 0x0 => 4, 0x8 => 2, 0xE => 1, _ => 0 };
+        let elem_bytes = match cmode { 0x0 => 4, 0x8 => 2, _ => 0 };
         if elem_bytes != 0 {
             let imm8 = (((word >> 16) & 7) as u8) << 5
                 | (((word >> 8) & 3) as u8) << 3
@@ -2405,21 +2408,32 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             });
         }
     }
-    // ---- LD1 { Vt.<T>, Vt+1.<T>, ... }, [Xn] -----------------------------
-    if ((word & 0xFFE0_0000) == 0x4CC0_0000 || (word & 0xFFE0_0000) == 0x4C40_0000)
-        && (field(word, 16, 0x1F) == 0 || field(word, 16, 0x1F) == 31)
-    {
+    // ---- LD1 / ST1 { Vt.<T>, Vt+1.<T>, ... }, [Xn] ----------------------
+    // 0 Q 0 01100 0 L 0 Rm opcode size Rn Rt.  The Rm field is 0 for the
+    // no-writeback form and 31 for the post-index form; bit 23 mirrors that
+    // choice in the masked bits.  libzstd's ZSTD_wildcopy uses the two-vector
+    // ST1 form, so both the load and store halves must be modelled.
+    let multiple = word & 0xFFE0_0000;
+    let is_multi = matches!(
+        multiple,
+        0x4C40_0000 | 0x4CC0_0000 | 0x4C00_0000 | 0x4C80_0000
+            | 0x0C40_0000 | 0x0CC0_0000 | 0x0C00_0000 | 0x0C80_0000
+    );
+    if is_multi && (field(word, 16, 0x1F) == 0 || field(word, 16, 0x1F) == 31) {
         let count = match field(word, 12, 0xF) {
             0x7 => 1, 0xa => 2, 0x6 => 3, 0x2 => 4, _ => 0,
         };
         if count != 0 {
             let q = (word & 0x4000_0000) != 0;
-            return Some(IrOp::NeonLd1Multi {
-                vt: (word & 0x1F) as u8,
-                count,
-                base: sp_operand(field(word, 5, 0x1F) as RegIndex),
-                elem_bytes: if q { 16 } else { 8 },
-                post: field(word, 16, 0x1F) == 31,
+            let load = (word & 0x0040_0000) != 0;
+            let vt = (word & 0x1F) as u8;
+            let base = sp_operand(field(word, 5, 0x1F) as RegIndex);
+            let elem_bytes = if q { 16 } else { 8 };
+            let post = field(word, 16, 0x1F) == 31;
+            return Some(if load {
+                IrOp::NeonLd1Multi { vt, count, base, elem_bytes, post }
+            } else {
+                IrOp::NeonSt1Multi { vt, count, base, elem_bytes, post }
             });
         }
     }
@@ -2882,6 +2896,8 @@ mod tests {
         assert!(matches!(d(0x9e230001), IrOp::Ucvtf { vd: 1, rn: 0, wide: true, dbl: false }));
         assert!(matches!(d(0x2f000400), IrOp::NeonMvni { vd: 0, imm8: 0, elem_bytes: 4, q: false }));
         assert!(matches!(d(0x6f000400), IrOp::NeonMvni { vd: 0, imm8: 0, elem_bytes: 4, q: true }));
+        assert!(matches!(d(0x6f0104de), IrOp::NeonMvni { vd: 30, imm8: 0x26, elem_bytes: 4, q: true }));
+        assert!(matches!(d(0x2f0104de), IrOp::NeonMvni { vd: 30, imm8: 0x26, elem_bytes: 4, q: false }));
         assert!(matches!(d(0x0f000400), IrOp::NeonZero { vd: 0 }));
         assert!(matches!(
             d(0x9e43b020),
@@ -2933,6 +2949,11 @@ mod tests {
         assert!(matches!(d(0x0f00a420), IrOp::NeonMovImm16 { vd: 0, imm16: 0x100, q: false }));
         assert!(matches!(d(0x0f1f5400), IrOp::NeonShlImm { vd: 0, vn: 0, elem_bytes: 2, amount: 15 }));
         assert!(matches!(d(0x4c40a021), IrOp::NeonLd1Multi { vt: 1, count: 2, elem_bytes: 16, post: false, .. }));
+        assert!(matches!(d(0x4c00a2e0), IrOp::NeonSt1Multi { vt: 0, count: 2, elem_bytes: 16, post: false, .. }));
+        assert!(matches!(d(0x4c9fa2e0), IrOp::NeonSt1Multi { vt: 0, count: 2, elem_bytes: 16, post: true, .. }));
+        assert!(matches!(d(0x4c0022e0), IrOp::NeonSt1Multi { vt: 0, count: 4, elem_bytes: 16, post: false, .. }));
+        assert!(matches!(d(0x0c00a2e0), IrOp::NeonSt1Multi { vt: 0, count: 2, elem_bytes: 8, post: false, .. }));
+        assert!(matches!(d(0x0c40a2e0), IrOp::NeonLd1Multi { vt: 0, count: 2, elem_bytes: 8, post: false, .. }));
         assert!(matches!(d(0x6e638280), IrOp::NeonUmlal { vd: 0, vn: 20, vm: 3, elem_bytes: 2, high: true, sub: false, acc: true }));
         assert!(matches!(d(0x0ea0bc20), IrOp::NeonAddpB { vd: 0, vn: 1, vm: 0, lanes: 2 }));
         assert!(matches!(d(0x2ea1c001), IrOp::NeonUmlal { vd: 1, vn: 0, vm: 1, elem_bytes: 4, high: false, sub: false, acc: false }));

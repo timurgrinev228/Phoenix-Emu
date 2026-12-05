@@ -519,6 +519,8 @@ pub enum IrOp {
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// LD1 {Vt.<T>, ...}, [Xn]: load `count` consecutive vectors.
     NeonLd1Multi { vt: u8, count: u8, base: RegIndex, elem_bytes: u32, post: bool },
+    /// ST1 {Vt.<T>, ...}, [Xn]: store `count` consecutive vectors.
+    NeonSt1Multi { vt: u8, count: u8, base: RegIndex, elem_bytes: u32, post: bool },
     NeonStore { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
     /// Vector load/store with a register offset: [base + (index << lsl)].
     NeonStoreReg { vt: u8, base: RegIndex, index: RegIndex, lsl: u32, store: bool, size: u32 },
@@ -593,6 +595,7 @@ pub mod syscalls {
     pub const FSTAT: u64 = 62;
     /// AArch64 `chdir`/`fchdir` (asm-generic; x86_64 uses 80/81).
     pub const CHDIR: u64 = 49;
+    pub const SYNC_FILE_RANGE: u64 = 84;
     pub const FCHDIR: u64 = 50;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;

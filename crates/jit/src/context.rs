@@ -436,14 +436,29 @@ pub extern "C" fn phoenix_vshr(dst: *mut u8, src: *const u8, elem: u64, amount: 
 #[no_mangle]
 pub extern "C" fn phoenix_xtn(dst: *mut u8, src: *const u8, elem: u64, high: bool) {
     unsafe {
-        let b = core::slice::from_raw_parts(src.add(if high {8} else {0}), 8);
+        // XTN reads the full 128-bit source vector: the previous 8-byte
+        // window panicked (bounds check) for 8B/8H, which aborted libzstd
+        // decompression on high-ratio frames.
+        let b = core::slice::from_raw_parts(src, 16);
         let out = core::slice::from_raw_parts_mut(dst, 16);
-        let n = 16 / (elem as usize * 2);
+        let elem = elem as usize;
+        let n = 16 / (elem * 2); // narrowed elements in eight output bytes
+        let mut narrowed = [0u8; 8];
         for i in 0..n {
-            out[i * elem as usize] = b[i * elem as usize * 2];
+            let se = i * elem * 2;
+            // Keep the low half of each source element; the old byte-wise copy
+            // dropped the remaining bytes for 4H/2S narrowing.
+            narrowed[i * elem..(i + 1) * elem]
+                .copy_from_slice(&b[se..se + elem]);
         }
-        let upper = 8 * (1 - high as usize);
-        for i in upper..16 { out[i] = 0; }
+        if high {
+            // XTN2: destination lower 64 bits are preserved.
+            out[8..16].copy_from_slice(&narrowed);
+        } else {
+            // XTN writes a 64-bit vector and therefore zeroes the upper half.
+            out[..8].copy_from_slice(&narrowed);
+            out[8..16].fill(0);
+        }
     }
 }
 

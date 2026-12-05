@@ -284,7 +284,7 @@ pub struct Jit {
     chained: HashSet<(GuestVaddr, u32, GuestVaddr)>,
     /// Trampolines that unwind the callee-saved frame before entering a
     /// chained block. Kept alive as long as any branch slot points at them.
-    trampolines: Vec<Arc<cache::CodeBuffer>>,
+    trampolines: std::collections::HashMap<usize, Arc<cache::CodeBuffer>>,
     /// Blocks our decoder could not lower, compiled by phoenix-emu-translator.
     translator_blocks: HashMap<GuestVaddr, Arc<translator::NativeBlock>>,
     /// PCs the vendored backend had to leave to our native emitter.
@@ -326,7 +326,7 @@ impl Jit {
             registry,
             blocks: HashMap::new(),
             chained: HashSet::new(),
-            trampolines: Vec::new(),
+            trampolines: std::collections::HashMap::new(),
             translator_blocks: HashMap::new(),
             native_only: std::collections::HashSet::new(),
             child_context: None,
@@ -425,7 +425,7 @@ impl Jit {
         if stale.is_empty() {
             return Ok(());
         }
-        let tramp = chain_trampoline(entry)?;
+        let tramp = self.trampoline_for(entry)?;
         let addr = tramp.addr();
         for (from, off) in stale {
             if let Some(b) = self.blocks.get(&from) {
@@ -434,7 +434,6 @@ impl Jit {
                 let _ = b.buffer.patch_rel32(off as usize, addr);
             }
         }
-        self.trampolines.push(tramp);
         Ok(())
     }
 
@@ -450,8 +449,6 @@ impl Jit {
     pub fn chain_blocks(&mut self, from_pc: GuestVaddr, to_pc: GuestVaddr) -> Result<usize, JitError> {
         let target = self.blocks.get(&to_pc).ok_or(JitError::UnknownBlock(to_pc))?;
         let entry = target.entry_addr();
-        let tramp = chain_trampoline(entry)?;
-        let tramp_addr = tramp.addr();
         let from = self.blocks.get(&from_pc).ok_or(JitError::UnknownBlock(from_pc))?;
         let from_buf = Arc::clone(&from.buffer);
         let slots: Vec<u32> = {
@@ -466,16 +463,32 @@ impl Jit {
             }
             v
         };
+        // Most BlockEnd transitions have no branch slot to divert. Building a
+        // trampoline for them burned one RX page per dispatcher iteration
+        // (zlib/liblzma loops reached gigabytes of arena) and cost a pair of
+        // mprotect calls each time.
+        if slots.is_empty() {
+            return Ok(0);
+        }
+        let tramp = self.trampoline_for(entry)?;
+        let tramp_addr = tramp.addr();
         let mut patched = 0;
         for off in slots {
             from_buf.patch_rel32(off as usize, tramp_addr)?;
             self.chained.insert((from_pc, off, to_pc));
             patched += 1;
         }
-        if patched != 0 {
-            self.trampolines.push(tramp);
-        }
         Ok(patched)
+    }
+
+    /// Return the chain trampoline for a block entry, reusing one per target.
+    fn trampoline_for(&mut self, entry: usize) -> Result<Arc<cache::CodeBuffer>, JitError> {
+        if let Some(t) = self.trampolines.get(&entry) {
+            return Ok(Arc::clone(t));
+        }
+        let tramp = chain_trampoline(entry)?;
+        self.trampolines.insert(entry, Arc::clone(&tramp));
+        Ok(tramp)
     }
 
     /// Compile a block our decoder cannot lower with the vendored translator.

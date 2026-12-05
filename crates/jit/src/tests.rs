@@ -495,6 +495,30 @@ fn pc_map_drift_does_not_corrupt_bl_return_address() {
 }
 
 #[test]
+fn chain_blocks_reuses_one_trampoline_per_target() {
+    let mut jit = Jit::new();
+    let first = jit.trampoline_for(0x2000).unwrap();
+    let second = jit.trampoline_for(0x2000).unwrap();
+    assert_eq!(first.addr(), second.addr(), "same target entry must reuse its trampoline");
+    assert_eq!(jit.trampolines.len(), 1);
+}
+
+#[test]
+fn chain_without_branch_slots_allocates_no_trampoline() {
+    // The dispatcher calls chain_blocks on every BlockEnd transition. Blocks
+    // that fall through have no branch displacement to divert, so no
+    // trampoline may be allocated (that leak filled the RX arena).
+    let mut jit = Jit::new();
+    let mut target = block(vec![IrOp::Movz { rd: 0, imm: 1, shift: 0, wide: true }]);
+    target.pc_start = 0x2000;
+    jit.compile(&target).unwrap();
+    let source = block(vec![IrOp::Movz { rd: 0, imm: 2, shift: 0, wide: true }]);
+    jit.compile(&source).unwrap();
+    assert_eq!(jit.chain_blocks(0x1000, 0x2000).unwrap(), 0);
+    assert!(jit.trampolines.is_empty(), "a block without branch slots needs no trampoline");
+}
+
+#[test]
 fn chain_trampoline_spills_hot_regs_before_unwinding() {
     let t = chain_trampoline(0x1234).unwrap();
     // SAFETY: `addr()` points at the live RX mapping owned by `t`.
@@ -1582,6 +1606,111 @@ fn ld1_lane_loads_the_indexed_vector_half() {
 }
 
 #[test]
+fn cmn_then_cset_hi_uses_the_add_carry() {
+    // libzstd's ZSTD_isError: `cmn x0, #0x78; cset w0, hi`.  CMN is an ADD,
+    // so the guest carry is the x86 carry (not inverted); a negative error
+    // code has carry-out and must report hi = 1.
+    for (input, expect) in [(-20i64, 1u64), (-1, 1), (-120, 0), (10240, 0)] {
+        let mut state = CpuState::new(0x1000, 0x8000, 0);
+        state.x[0] = input as u64;
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        let block = IrBlock {
+            pc_start: 0x1000,
+            ops: vec![
+                IrOp::AddImm {
+                    rd: 31,
+                    rn: 0,
+                    imm: 0x78,
+                    flags: FlagInfo { flags_written: true, ..Default::default() },
+                    wide: true,
+                },
+                IrOp::Cset { rd: 1, cond: ir::Cond::Cs },
+                IrOp::Cset { rd: 2, cond: ir::Cond::Hi },
+            ],
+            pc_map: vec![(0, 0x1000)],
+            ..Default::default()
+        };
+        let mut jit = Jit::new();
+        jit.compile(&block).unwrap();
+        jit.enter(&mut state);
+        assert_eq!(state.x[1], u64::from((input as u64).wrapping_add(0x78) < input as u64), "cmn {input} then cset.cs");
+        assert_eq!(state.x[2], expect, "cmn {input} then cset.hi");
+    }
+}
+
+#[test]
+fn uxtl_zero_extends_instead_of_duplicating_bytes() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    // v1 = { 0x11223344, 0x55667788 } as two dwords.
+    jit.context.vregs[16..20].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    jit.context.vregs[20..24].copy_from_slice(&0x5566_7788u32.to_le_bytes());
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::NeonUxtl { vd: 0, vn: 1, elem_bytes: 4, high: false }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(
+        u64::from_le_bytes(jit.context.vregs[0..8].try_into().unwrap()),
+        0x1122_3344,
+        "low byte must be zero-extended, not duplicated"
+    );
+    assert_eq!(
+        u64::from_le_bytes(jit.context.vregs[8..16].try_into().unwrap()),
+        0x5566_7788,
+        "second dword must widen into the high qword"
+    );
+}
+
+#[test]
+fn xtn_narrows_full_source_vector_and_xtn2_preserves_lower_half() {
+    let src: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    let mut dst = [0xAAu8; 16];
+    unsafe { crate::context::phoenix_xtn(dst.as_mut_ptr(), src.as_ptr(), 1, false) };
+    assert_eq!(&dst[..8], &[1, 3, 5, 7, 9, 11, 13, 15], "xtn .8b keeps each low byte");
+    assert_eq!(&dst[8..], &[0; 8], "xtn zeroes the upper vector half");
+
+    let mut dst2 = [0xAAu8; 16];
+    unsafe { crate::context::phoenix_xtn(dst2.as_mut_ptr(), src.as_ptr(), 1, true) };
+    assert_eq!(&dst2[..8], &[0xAA; 8], "xtn2 preserves the lower half");
+    assert_eq!(&dst2[8..], &[1, 3, 5, 7, 9, 11, 13, 15], "xtn2 fills the upper half");
+
+    let mut dst4 = [0u8; 16];
+    unsafe { crate::context::phoenix_xtn(dst4.as_mut_ptr(), src.as_ptr(), 2, false) };
+    let expect: Vec<u8> = src.chunks(4).flat_map(|c| [c[0], c[1]]).collect();
+    assert_eq!(&dst4[..8], &expect[..], "xtn .4h keeps both low bytes of each word");
+}
+
+#[test]
+fn st1_multi_stores_consecutive_vectors_and_post_increments() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    let mut buf = [0u8; 64];
+    state.x[16] = buf.as_mut_ptr() as u64;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    for lane in 0..16 {
+        jit.context.vregs[4 * 16 + lane] = lane as u8;
+        jit.context.vregs[5 * 16 + lane] = 0x80 | lane as u8;
+    }
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::NeonSt1Multi { vt: 4, count: 2, base: 16, elem_bytes: 16, post: true }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(&buf[..16], &jit.context.vregs[4 * 16..5 * 16]);
+    assert_eq!(&buf[16..32], &jit.context.vregs[5 * 16..6 * 16]);
+    assert_eq!(state.x[16], buf.as_ptr() as u64 + 32, "post-index must advance by count * vector bytes");
+    assert!(buf[32..].iter().all(|b| *b == 0), "store must not touch beyond the vectors");
+}
+
+#[test]
 fn fmadd_matches_fused_multiply_add() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     unsafe { sys::set_gs_base(&state).unwrap() };
@@ -2170,4 +2299,22 @@ fn mvni_zero_fills_the_lanes_with_ones() {
     jit.enter(&mut state);
     let lo = u64::from_le_bytes(jit.context.vregs[0..8].try_into().unwrap());
     assert_eq!(lo, u64::MAX, "mvni #0 must store all ones");
+}
+
+#[test]
+fn mvni_q_register_form_uses_the_immediate() {
+    // `mvni v30.4s, #0x26` (0x6f0104de) is a 128-bit modified immediate.
+    // Rejecting bit 30 left the destination zero and broke zlib's tail
+    // counter in vectorized copy loops (gzip CRC failures).
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![IrOp::NeonMvni { vd: 30, imm8: 0x26, elem_bytes: 4, q: true }]))
+        .unwrap();
+    jit.enter(&mut state);
+    let bytes = &jit.context.vregs[30 * 16..31 * 16];
+    for lane in 0..4 {
+        let v = u32::from_le_bytes(bytes[lane * 4..lane * 4 + 4].try_into().unwrap());
+        assert_eq!(v, 0xffff_ffd9, "mvni #0x26 lane {lane}");
+    }
 }

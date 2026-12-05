@@ -19,7 +19,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use thunks::{host, ThunkTable};
 
 /// Runtime-resolved native graphics/session symbols. The thunk table keeps the
@@ -637,6 +637,9 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
 /// thread must use `exit_group`: returning into the dispatcher after a host
 /// fault would re-execute the faulting instruction forever.
 fn exit_guest_thread(code: i32) -> ! {
+    // Emulate the kernel's CLONE_CHILD_CLEARTID before this host thread goes
+    // away; pthread_join waits for the guest word to become zero.
+    sys::state::clear_thread_ctid();
     let pid = unsafe { libc_syscall3(39, 0, 0, 0) }; // SYS_getpid
     let tid = unsafe { libc_syscall3(186, 0, 0, 0) }; // SYS_gettid
     if tid == pid {
@@ -668,7 +671,13 @@ unsafe extern "C" fn clone_parent_hook() {
     jit.use_default_context();
 }
 
-unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
+unsafe extern "C" fn clone_thread(
+    parent: *mut CpuState,
+    child_sp: u64,
+    flags: u64,
+    parent_tid: u64,
+    child_tid: u64,
+) -> i64 {
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
     let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
     let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
@@ -709,26 +718,44 @@ unsafe extern "C" fn clone_thread(parent: *mut CpuState, child_sp: u64) -> i64 {
     // pthread_create record an impossible TID and later aborted in
     // allocatestack.c (`freesize < size`). Publish the real host TID from the
     // child and hand it back as the clone result.
-    let tid_slot: *const AtomicU64 = Box::into_raw(Box::new(AtomicU64::new(0)));
-    let tid_slot_addr = tid_slot as usize;
+    // The kernel publishes CLONE_PARENT_SETTID before the child can exit and
+    // clear CLONE_CHILD_CLEARTID. The host thread is started by us, so use a
+    // small gate: the child reports its TID, then waits until the parent has
+    // stored it before it runs any guest code.
+    let sync = Arc::new((AtomicU64::new(0), AtomicU64::new(0)));
+    let child_sync = Arc::clone(&sync);
     std::thread::spawn(move || unsafe {
         let child_ptr = child_addr as *mut CpuState;
         let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
-        (*(tid_slot_addr as *const AtomicU64))
-            .store(sys::raw::syscall0(sys::raw::SYS_GETTID) as u64, Ordering::Release);
+        let tid = sys::raw::syscall0(sys::raw::SYS_GETTID) as u64;
+        child_sync.0.store(tid, Ordering::Release);
         let _ = set_gs_base(&*child_ptr);
         set_current_context(child_ptr);
         sys::state::set_altstack(parent_altstack.0, parent_altstack.1);
         set_current_jit(child_jit as *mut Jit);
+        if flags & sys::state::CLONE_CHILD_SETTID != 0 && child_tid != 0 {
+            core::ptr::write_volatile(child_tid as *mut u32, tid as u32);
+        }
+        sys::state::set_thread_ctid(if flags & sys::state::CLONE_CHILD_CLEARTID != 0 {
+            child_tid
+        } else {
+            0
+        });
+        while child_sync.1.load(Ordering::Acquire) == 0 {
+            std::hint::spin_loop();
+        }
+        drop(child_sync);
         resume_guest(child_ptr);
     });
     let mut tid = 0u64;
     while tid == 0 {
-        tid = unsafe { (*tid_slot).load(Ordering::Acquire) };
+        tid = unsafe { sync.0.load(Ordering::Acquire) };
         std::hint::spin_loop();
     }
-    // The child only writes the slot once, before entering guest code.
-    drop(unsafe { Box::from_raw(tid_slot as *mut AtomicU64) });
+    if flags & sys::state::CLONE_PARENT_SETTID != 0 && parent_tid != 0 {
+        core::ptr::write_volatile(parent_tid as *mut u32, tid as u32);
+    }
+    sync.1.store(1, Ordering::Release);
     let _ = slot;
     tid as i64
 }
