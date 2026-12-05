@@ -1998,6 +1998,19 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- Scalar three-same: ADD/SUB Dd, Dn, Dm -----------------------------
+    // 0 1 U 1 1110 size 1 Rm 1 opcode Rn Rd.  libcrypto/libc execute the
+    // 64-bit scalar ADD; feeding it to the vector emitter truncated the carry
+    // to 32-bit lanes and the vendored translator refused the opcode.
+    if (word & 0xDF20_0000) == 0x5E20_0000 && field(word, 10, 0x3F) == 0x21 {
+        return Some(IrOp::NeonAddScalar64 {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            sub: (word & 0x2000_0000) != 0,
+        });
+    }
+
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
     // 64-bit three-source SIMD forms (Q=0) use 0x0E20_0000.
@@ -3180,6 +3193,8 @@ mod tests {
 
     #[test]
     fn golden_neon() {
+        assert!(matches!(d(0x5ee28421), IrOp::NeonAddScalar64 { vd: 1, vn: 1, vm: 2, sub: false }));
+        assert!(matches!(d(0x7ee28421), IrOp::NeonAddScalar64 { vd: 1, vn: 1, vm: 2, sub: true }));
         assert!(matches!(d(0x4e22d420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // fadd 4s
         assert!(matches!(d(0x4e62d420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 2 }));  // fadd 2d
         assert!(matches!(d(0x4ea2d420), IrOp::NeonSub { vd: 0, vn: 1, vm: 2, lanes: 4 }));  // fsub 4s

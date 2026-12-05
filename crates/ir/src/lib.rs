@@ -344,6 +344,9 @@ pub enum IrOp {
 
     // ---- NEON (subset; see jit) ----
     NeonAdd { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    /// Scalar three-same 64-bit integer add/sub (`add/sub Dd, Dn, Dm`).
+    /// Unlike the vector forms this carries across the whole 64-bit lane.
+    NeonAddScalar64 { vd: u8, vn: u8, vm: u8, sub: bool },
     /// NEON bitwise EOR/AND/ORR on 128-bit vectors.
     NeonBitwise { vd: u8, vn: u8, vm: u8, op: u8 },
     /// SHRN: shift right and narrow vector elements.

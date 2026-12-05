@@ -1639,6 +1639,34 @@ fn cmn_then_cset_hi_uses_the_add_carry() {
 }
 
 #[test]
+fn scalar_d_add_carries_across_64_bits() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.context.vregs[16..24].copy_from_slice(&u64::MAX.to_le_bytes());
+    jit.context.vregs[16 + 8..16 + 16].copy_from_slice(&0xdead_beef_u64.to_le_bytes());
+    jit.context.vregs[32..40].copy_from_slice(&1u64.to_le_bytes());
+    let block = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::NeonAddScalar64 { vd: 0, vn: 1, vm: 2, sub: false }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    jit.compile(&block).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(
+        u64::from_le_bytes(jit.context.vregs[0..8].try_into().unwrap()),
+        0,
+        "MAX + 1 must wrap to zero, not stop at 32 bits"
+    );
+    assert_eq!(
+        u64::from_le_bytes(jit.context.vregs[8..16].try_into().unwrap()),
+        0,
+        "a scalar SIMD write zeroes the upper half"
+    );
+}
+
+#[test]
 fn uxtl_zero_extends_instead_of_duplicating_bytes() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     unsafe { sys::set_gs_base(&state).unwrap() };

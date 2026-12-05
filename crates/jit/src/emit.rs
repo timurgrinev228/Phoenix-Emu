@@ -2226,6 +2226,17 @@ impl Emitter {
             IrOp::NeonAdd { vd, vn, vm, lanes } => {
                 self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Add)?;
             }
+            IrOp::NeonAddScalar64 { vd, vn, vm, sub } => {
+                a.movq(xmm0, slot(*vn))?;
+                a.movq(xmm1, slot(*vm))?;
+                a.movq(rax, xmm0)?;
+                a.movq(rdx, xmm1)?;
+                if *sub { a.sub(rax, rdx)?; } else { a.add(rax, rdx)?; }
+                a.movq(xmm0, rax)?;
+                a.movq(slot(*vd), xmm0)?;
+                // A scalar SIMD write clears the upper 64 bits of Vd.
+                a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32), 0i32)?;
+            }
             IrOp::NeonSub { vd, vn, vm, lanes } => {
                 self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Sub)?;
             }
