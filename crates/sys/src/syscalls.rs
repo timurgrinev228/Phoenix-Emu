@@ -75,6 +75,13 @@ pub const GUEST_FTRUNCATE_AARCH64: u64 = 46;
 pub const GUEST_FSYNC_AARCH64: u64 = 82;
 pub const GUEST_FDATASYNC_AARCH64: u64 = 83;
 pub const GUEST_FACCESSAT2_AARCH64: u64 = 439;
+pub const GUEST_FSTATFS_AARCH64: u64 = 44;
+pub const GUEST_FADVISE64_AARCH64: u64 = 223;
+pub const GUEST_CLOCK_GETRES_AARCH64: u64 = 114;
+pub const GUEST_SETRESUID_AARCH64: u64 = 147;
+pub const GUEST_GETRESUID_AARCH64: u64 = 148;
+pub const GUEST_SETRESGID_AARCH64: u64 = 149;
+pub const GUEST_GETRESGID_AARCH64: u64 = 150;
 pub const GUEST_UTIMENSAT_AARCH64: u64 = 88;
 pub const GUEST_SOCKET_AARCH64: u64 = 198;
 pub const GUEST_STATX_AARCH64: u64 = 291;
@@ -498,6 +505,13 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         GUEST_FACCESSAT2_AARCH64 => Translate { name: "faccessat2" },
         GUEST_UTIMENSAT_AARCH64 => Translate { name: "utimensat" },
         169 => Forward { host_nr: raw::SYS_GETTIMEOFDAY, name: "gettimeofday" },
+        GUEST_FSTATFS_AARCH64 => Translate { name: "fstatfs" },
+        GUEST_FADVISE64_AARCH64 => Forward { host_nr: raw::SYS_FADVISE64, name: "fadvise64" },
+        GUEST_CLOCK_GETRES_AARCH64 => Forward { host_nr: raw::SYS_CLOCK_GETRES, name: "clock_getres" },
+        GUEST_SETRESUID_AARCH64 => Forward { host_nr: raw::SYS_SETRESUID, name: "setresuid" },
+        GUEST_GETRESUID_AARCH64 => Forward { host_nr: raw::SYS_GETRESUID, name: "getresuid" },
+        GUEST_SETRESGID_AARCH64 => Forward { host_nr: raw::SYS_SETRESGID, name: "setresgid" },
+        GUEST_GETRESGID_AARCH64 => Forward { host_nr: raw::SYS_GETRESGID, name: "getresgid" },
         g::CLOSE => Translate { name: "close" },
         GUEST_FSTAT_AARCH64 => Translate { name: "fstat" },
         g::CHDIR => Translate { name: "chdir" },
@@ -859,6 +873,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "brk" => handle_brk(a[0]),
             "fstat" => handle_fstat(a[0] as i32, a[1]),
             "statfs" => handle_statfs(a),
+            "fstatfs" => handle_fstatfs(a),
             "faccessat" => handle_faccessat(a),
             "newfstatat" => handle_newfstatat(a),
             "ioctl" => handle_ioctl(a),
@@ -1551,6 +1566,10 @@ unsafe fn handle_statfs(a: &[u64; 6]) -> i64 {
     if ret < 0 {
         return ret;
     }
+    write_statfs(a[1], &h)
+}
+
+unsafe fn write_statfs(dst: u64, h: &HostStatfs) -> i64 {
     let g = GuestStatfs {
         f_type: h.f_type as u64,
         f_bsize: h.f_bsize as u64,
@@ -1566,10 +1585,26 @@ unsafe fn handle_statfs(a: &[u64; 6]) -> i64 {
         f_spare: h.f_spare.map(|v| v as u64),
     };
     let bytes = core::mem::size_of::<GuestStatfs>();
-    if memory::write_guest(a[1], &g as *const GuestStatfs as *const u8, bytes) != 0 {
+    if memory::write_guest(dst, &g as *const GuestStatfs as *const u8, bytes) != 0 {
         return -(EFAULT as i64);
     }
     0
+}
+
+unsafe fn handle_fstatfs(a: &[u64; 6]) -> i64 {
+    if a[1] == 0 {
+        return -(EFAULT as i64);
+    }
+    let mut h = HostStatfs::default();
+    let ret = raw::syscall2(
+        raw::SYS_FSTATFS,
+        a[0],
+        &mut h as *mut HostStatfs as u64,
+    );
+    if ret < 0 {
+        return ret;
+    }
+    write_statfs(a[1], &h)
 }
 
 unsafe fn handle_newfstatat(a: &[u64; 6]) -> i64 {

@@ -1163,7 +1163,14 @@ fn setup_stack(
         // Crypto extensions (AES/PMULL/SHA1/SHA2/CRC32/SHA3/SM3/SM4/SHA512)
         // are not decoded yet. Clearing those HWCAP bits makes libcrypto and
         // gnutls pick their portable C paths instead of faulting on SHA256H.
-        (16, 0x0000_0001_2fd1_ff03), // AT_HWCAP: no crypto, qemu-compatible baseline
+        // SVE is advertised to match qemu's CPU identity, but the JIT has no
+        // SVE emitter. AppImages opt out via PHOENIX_NO_SVE so glibc's IFUNC
+        // resolvers pick the NEON memcpy/memchr paths instead of `ld1b z0.b`.
+        (16, if std::env::var_os("PHOENIX_NO_SVE").is_some() {
+            0x0000_0001_2fd1_ff03 & !(1 << 22)
+        } else {
+            0x0000_0001_2fd1_ff03
+        }), // AT_HWCAP: no crypto, qemu-compatible baseline
         (25, random_addr),
         (26, 0x0000_bff4_7fc7_7fff), // AT_HWCAP2: full qemu-aarch64 identity
         (31, argv_addrs[0]), // AT_EXECFN: program name used by ld.so

@@ -320,6 +320,27 @@ fn store_pending_siginfo(info: *const KernelSigInfo) {
 }
 
 /// Host signal handler. Must stay async-signal-safe.
+
+/// Dump the host (and therefore guest) address space from a signal handler.
+fn fault_dump_maps() {
+    let path = b"/proc/self/maps\0";
+    let fd = unsafe { raw::syscall3(raw::SYS_OPENAT, (-100isize) as u64, path.as_ptr() as u64, 0) };
+    if fd < 0 {
+        return;
+    }
+    let mut buf = [0u8; 4096];
+    loop {
+        let n = unsafe {
+            raw::syscall3(raw::SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64)
+        };
+        if n <= 0 {
+            break;
+        }
+        unsafe { raw::syscall3(raw::SYS_WRITE, 2u64, buf.as_ptr() as u64, n as u64) };
+    }
+    unsafe { raw::syscall1(raw::SYS_CLOSE, fd as u64) };
+}
+
 pub extern "C" fn fault_handler(
     signo: i32,
     info: *mut KernelSigInfo,
@@ -383,6 +404,9 @@ pub extern "C" fn fault_handler(
         let ctx = state::current_context();
         state::log_u64(if ctx.is_null() { 0 } else { unsafe { (*ctx).sp } });
         state::log_str("\n");
+        if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
+            fault_dump_maps();
+        }
     }
     let raised = state::take_guest_raised_signal();
     if lookup != 0 && raised == signo {
@@ -476,17 +500,7 @@ pub extern "C" fn fault_handler(
             }
         }
         if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
-            let path = b"/proc/self/maps\0";
-            let fd = unsafe { raw::syscall3(raw::SYS_OPENAT, (-100isize) as u64, path.as_ptr() as u64, 0) };
-            if fd >= 0 {
-                let mut buf = [0u8; 4096];
-                loop {
-                    let n = unsafe { raw::syscall3(raw::SYS_READ, fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64) };
-                    if n <= 0 { break; }
-                    unsafe { raw::syscall3(raw::SYS_WRITE, 2u64, buf.as_ptr() as u64, n as u64) };
-                }
-                unsafe { raw::syscall1(raw::SYS_CLOSE, fd as u64) };
-            }
+            fault_dump_maps();
         }
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
