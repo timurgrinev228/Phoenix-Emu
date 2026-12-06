@@ -449,7 +449,7 @@ impl TargetCpu {
     }
 
     /// x86-64-v2 of the x86-64 psABI (SSE4.2, POPCNT, CMPXCHG8B,
-    /// CMPXCHG16B): the least host Phoenix runs on. Every other feature is
+    /// CMPXCHG16B): the least host Stela runs on. Every other feature is
     /// optional and has a fallback.
     pub const X86_64_V2: Self = Self::Sse42.with_popcnt().with_cx8().with_cx16();
     /// x86-64-v3: x86-64-v2 with AVX, AVX2, BMI1, BMI2, F16C, FMA, LZCNT and

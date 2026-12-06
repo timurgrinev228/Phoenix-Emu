@@ -3,10 +3,10 @@
 This file records every piece of code in this repository that was not written
 for Phoenix-Emu from scratch.
 
-## Stela — AArch64 → x86-64 translation core
+## Stambha — AArch64 → x86-64 translation core
 
 - **Path:** `crates/translator/`
-- **Upstream:** Stela
+- **Upstream:** Stambha (a fork of Stela by Tyler Smith)
 - **License:** GPL-2.0-or-later
 - **Use:** the decoder/translator that lowers guest AArch64 instructions into
   the intermediate representation consumed by Phoenix-Emu's JIT.

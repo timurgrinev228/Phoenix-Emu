@@ -285,7 +285,7 @@ fn flag_costs_are_as_recorded() {
 
 /// The host time of a compare-and-branch loop that scans bytes for two
 /// values, run as the engine runs a self-loop: `cargo test --release -p
-/// phoenix-compiler --lib time_compare_loop -- --ignored --nocapture`.
+/// stela-compiler --lib time_compare_loop -- --ignored --nocapture`.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 #[ignore = "manual: opt-in"]

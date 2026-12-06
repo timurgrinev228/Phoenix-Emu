@@ -271,11 +271,11 @@ mod native_component {
 
     #[test]
     fn emitted_exclusive_payloads_results_and_faults_match_private_abi() {
-        assert_eq!(size_of::<GuestState>(), 920);
+        assert_eq!(size_of::<GuestState>(), 928);
         assert_eq!(size_of::<ExclusiveData>(), EXCLUSIVE_DATA_BYTES);
         assert_eq!(align_of::<ExclusiveData>(), EXCLUSIVE_DATA_ALIGNMENT);
         let dump =
-            std::env::var_os("PHOENIX_EXCLUSIVE_COMPONENT_OUTPUT").map(std::path::PathBuf::from);
+            std::env::var_os("STELA_EXCLUSIVE_COMPONENT_OUTPUT").map(std::path::PathBuf::from);
         if let Some(path) = &dump {
             std::fs::create_dir_all(path).unwrap();
         }
@@ -958,7 +958,7 @@ fn profile_specialization_preserves_gpr_clear_bytes() {
         ));
     }
     let historical =
-        std::env::var_os("PHOENIX_EXCLUSIVE_HISTORICAL_BODIES").map(std::path::PathBuf::from);
+        std::env::var_os("STELA_EXCLUSIVE_HISTORICAL_BODIES").map(std::path::PathBuf::from);
     for (operand, historical_body) in cases {
         let mut enabled = crate::scalable_context::context_wrapper();
         let mut disabled = crate::scalable_context::context_wrapper();

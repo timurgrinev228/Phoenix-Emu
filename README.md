@@ -144,8 +144,8 @@ smoke test confirms end-to-end JIT execution on a minimal static guest.
 ## Credits
 
 The only third-party code in this project is the AArch64 → x86-64 translation
-core in `crates/translator`, vendored from **Stela** and licensed
-**GPL-2.0-or-later**. Everything else — the user-mode runner, loader, JIT/AOT
+core in `crates/translator`, vendored from **Stambha** (Garvit Surana's
+fork of Stela) and licensed **GPL-2.0-or-later**. Everything else — the user-mode runner, loader, JIT/AOT
 pipeline, syscall/filesystem/signal layers, hardware modelling and the
 virtual-KVM skeleton — is written from scratch for Phoenix-Emu.
 
@@ -177,5 +177,6 @@ Peter Cawley's work (MIT, 2022), as noted in its source headers.
 ## License
 
 Phoenix-Emu itself is GPL-3.0-or-later; see `LICENSE`. The vendored translation
-core in `crates/translator` comes from Stela and remains GPL-2.0-or-later; see
+core in `crates/translator` comes from Stambha/Stela and remains
+GPL-2.0-or-later; see
 `third_party.md` and its crate manifest.

@@ -8,7 +8,7 @@ use std::{fs, hint::black_box, time::Instant};
 fn sm4_costs() {
     let target = TargetCpu::detect();
     assert!(target.supports(TargetCpu::Gfni));
-    let output = std::env::temp_dir().join(format!("phoenix-sm4-costs-{}", std::process::id()));
+    let output = std::env::temp_dir().join(format!("stela-sm4-costs-{}", std::process::id()));
     fs::create_dir_all(&output).unwrap();
     std::println!(
         "SM4_COST_OUTPUT={} SOURCE_SHA256={}",
@@ -56,7 +56,7 @@ fn sm4_costs() {
             cases[0].1.run(&mut expected, &mut context);
             cases[1].1.run(&mut actual, &mut context);
             assert_eq!(actual, expected);
-            if std::env::var_os("PHOENIX_SM4_VERIFY_ONLY").is_some() {
+            if std::env::var_os("STELA_SM4_VERIFY_ONLY").is_some() {
                 continue;
             }
             for (_, native) in &cases {

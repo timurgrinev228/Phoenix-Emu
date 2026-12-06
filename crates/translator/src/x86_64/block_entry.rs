@@ -6,23 +6,23 @@ use crate::GuestState;
 
 #[cfg(target_os = "macos")]
 core::arch::global_asm!(
-    ".globl _phoenix_block_enter",
-    "_phoenix_block_enter:",
+    ".globl _stela_block_enter",
+    "_stela_block_enter:",
     "mov [rdi + {exit_rsp}], rsp",
     "jmp rcx",
     exit_rsp = const super::chain::EXIT_RSP_OFFSET,
 );
 #[cfg(not(target_os = "macos"))]
 core::arch::global_asm!(
-    ".globl phoenix_block_enter",
-    "phoenix_block_enter:",
+    ".globl stela_block_enter",
+    "stela_block_enter:",
     "mov [rdi + {exit_rsp}], rsp",
     "jmp rcx",
     exit_rsp = const super::chain::EXIT_RSP_OFFSET,
 );
 
 unsafe extern "sysv64" {
-    fn phoenix_block_enter(state: *mut GuestState, first: u64, second: u64, code: u64) -> u128;
+    fn stela_block_enter(state: *mut GuestState, first: u64, second: u64, code: u64) -> u128;
 }
 
 /// Enter `code` with RDI = `state` and RSI, RDX = `first`, `second`, the
@@ -35,5 +35,5 @@ unsafe extern "sysv64" {
 pub unsafe fn enter(code: *const u8, state: *mut GuestState, first: u64, second: u64) -> u128 {
     // SAFETY: the caller's contract; the entry only stores RSP in the state
     // and jumps.
-    unsafe { phoenix_block_enter(state, first, second, code as u64) }
+    unsafe { stela_block_enter(state, first, second, code as u64) }
 }

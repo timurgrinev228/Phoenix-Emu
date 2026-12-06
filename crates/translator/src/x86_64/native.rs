@@ -19,7 +19,7 @@ pub(crate) unsafe fn enter(
 
 #[cfg(target_os = "macos")]
 core::arch::global_asm!(
-    "_phoenix_counted_enter:",
+    "_stela_counted_enter:",
     "push r13",
     "mov r13, [rdi + {account}]",
     "lea r11, [rsp - 8]",
@@ -33,7 +33,7 @@ core::arch::global_asm!(
 );
 #[cfg(not(target_os = "macos"))]
 core::arch::global_asm!(
-    "phoenix_counted_enter:",
+    "stela_counted_enter:",
     "push r13",
     "mov r13, [rdi + {account}]",
     "lea r11, [rsp - 8]",
@@ -47,7 +47,7 @@ core::arch::global_asm!(
 );
 
 unsafe extern "sysv64" {
-    fn phoenix_counted_enter(state: *mut GuestState, first: u64, second: u64, code: u64) -> u128;
+    fn stela_counted_enter(state: *mut GuestState, first: u64, second: u64, code: u64) -> u128;
 }
 
 /// [`enter`] for code that runs on the chain's account
@@ -64,7 +64,7 @@ pub(crate) unsafe fn enter_counted(
     second: u64,
 ) -> u128 {
     // SAFETY: the caller's contract; the entry keeps R13 for its caller.
-    unsafe { phoenix_counted_enter(state, first, second, code as u64) }
+    unsafe { stela_counted_enter(state, first, second, code as u64) }
 }
 
 /// [`enter`] with what the code returns in RAX, or RAX and RDX, taken as

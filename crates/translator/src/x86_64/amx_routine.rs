@@ -108,7 +108,7 @@ unsafe fn complete(cell: *mut Cell, operation: u32, operand: u64) -> u64 {
 fn ticks() -> u64 {
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: RDTSC is unprivileged on every host Phoenix runs on.
+        // SAFETY: RDTSC is unprivileged on every host Stela runs on.
         unsafe { core::arch::x86_64::_rdtsc() }
     }
     #[cfg(not(target_arch = "x86_64"))]

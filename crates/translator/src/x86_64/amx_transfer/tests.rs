@@ -323,7 +323,7 @@ fn run(code: &[u8], state: &mut crate::GuestState) -> (u64, u64) {
 }
 
 /// The cost of a block of eight moves (ldx, ldy pairs, ldz, stz) per tier:
-/// `cargo test -p phoenix-compiler --lib amx_transfer_costs -- --ignored
+/// `cargo test -p stela-compiler --lib amx_transfer_costs -- --ignored
 /// --nocapture`.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]

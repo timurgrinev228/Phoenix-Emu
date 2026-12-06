@@ -270,7 +270,7 @@ impl NativeCode {
         ];
         code.extend(body);
         code.push(0xc3);
-        if let Ok(directory) = std::env::var("PHOENIX_ASIMD_COMPONENT_OUTPUT") {
+        if let Ok(directory) = std::env::var("STELA_ASIMD_COMPONENT_OUTPUT") {
             use core::sync::atomic::{AtomicUsize, Ordering};
             static NEXT_BODY: AtomicUsize = AtomicUsize::new(0);
             let number = NEXT_BODY.fetch_add(1, Ordering::Relaxed);

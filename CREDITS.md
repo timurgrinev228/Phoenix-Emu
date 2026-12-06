@@ -3,9 +3,13 @@
 Phoenix-Emu is an independent implementation. The only third-party code it
 contains is the AArch64 → x86-64 translation core.
 
-- **Stela** — the AArch64 → x86-64 translation core vendored in
-  `crates/translator/`, licensed **GPL-2.0-or-later**. This project reuses and
-  adapts that translator; all of the surrounding code is written from scratch.
+- **Stambha** — the AArch64 → x86-64 translation core vendored in
+  `crates/translator/`, licensed **GPL-2.0-or-later**. Stambha is Garvit
+  Surana's faster fork of Tyler Smith's Stela; this project reuses and adapts
+  that translator. All of the surrounding code is written from scratch.
+
+- **Stela** — the upstream translator Stambha is built on, by Tyler Smith
+  (tylertms), GPL-2.0-or-later.
 
 - **Peter Cawley** (2022, MIT) — original AMX model material retained inside
   the vendored translator (`crates/translator/src/amx/`), with its original

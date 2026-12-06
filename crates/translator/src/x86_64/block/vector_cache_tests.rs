@@ -546,8 +546,8 @@ pub(super) mod faulting {
     use core::{arch::global_asm, cell::Cell, ffi::c_void};
 
     global_asm!(
-        ".globl phoenix_vreg_test_enter",
-        "phoenix_vreg_test_enter:",
+        ".globl stela_vreg_test_enter",
+        "stela_vreg_test_enter:",
         "push rbp",
         "push rbx",
         "push r12",
@@ -566,8 +566,8 @@ pub(super) mod faulting {
         "pop rbx",
         "pop rbp",
         "ret",
-        ".globl phoenix_vreg_test_recover",
-        "phoenix_vreg_test_recover:",
+        ".globl stela_vreg_test_recover",
+        "stela_vreg_test_recover:",
         "mov rsp, [rdi]",
         "pop r15",
         "pop r14",
@@ -580,8 +580,8 @@ pub(super) mod faulting {
         exit_rsp = const core::mem::offset_of!(GuestState, exit_rsp),
     );
     unsafe extern "sysv64" {
-        fn phoenix_vreg_test_enter(state: *mut GuestState, code: usize, stack: *mut u64) -> u64;
-        fn phoenix_vreg_test_recover();
+        fn stela_vreg_test_enter(state: *mut GuestState, code: usize, stack: *mut u64) -> u64;
+        fn stela_vreg_test_recover();
     }
 
     /// Where a run faulted: its offset in the code, the GPRs in x86
@@ -664,7 +664,7 @@ pub(super) mod faulting {
                 gregs.add(RDI).write((&raw mut active.stack) as u64);
                 gregs
                     .add(RIP)
-                    .write(phoenix_vreg_test_recover as *const () as u64);
+                    .write(stela_vreg_test_recover as *const () as u64);
                 return;
             }
             // Not a test run's fault: default action on return.
@@ -738,7 +738,7 @@ pub(super) mod faulting {
                 fault: None,
             };
             ACTIVE.with(|cell| cell.set(&raw mut active));
-            let exit = phoenix_vreg_test_enter(state, page as usize, &raw mut active.stack);
+            let exit = stela_vreg_test_enter(state, page as usize, &raw mut active.stack);
             ACTIVE.with(|cell| cell.set(core::ptr::null_mut()));
             assert_eq!(munmap(page, bytes), 0);
             match active.fault {

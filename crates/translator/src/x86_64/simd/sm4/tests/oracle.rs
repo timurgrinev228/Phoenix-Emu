@@ -11,13 +11,13 @@ fn run(command: &mut Command) {
     );
 }
 #[test]
-#[ignore = "oracle: PHOENIX_TEST_LLD, PHOENIX_TEST_LLVM_MC, PHOENIX_TEST_SM4_QEMU"]
+#[ignore = "oracle: STELA_TEST_LLD, STELA_TEST_LLVM_MC, STELA_TEST_SM4_QEMU"]
 fn baseline_and_gfni_sm4_match_stock_aarch64_qemu() {
     let tool = |key| PathBuf::from(std::env::var_os(key).expect(key));
-    let qemu = tool("PHOENIX_TEST_SM4_QEMU");
-    let llvm = tool("PHOENIX_TEST_LLVM_MC");
-    let linker = tool("PHOENIX_TEST_LLD");
-    let output = std::env::temp_dir().join(format!("phoenix-sm4-oracle-{}", std::process::id()));
+    let qemu = tool("STELA_TEST_SM4_QEMU");
+    let llvm = tool("STELA_TEST_LLVM_MC");
+    let linker = tool("STELA_TEST_LLD");
+    let output = std::env::temp_dir().join(format!("stela-sm4-oracle-{}", std::process::id()));
     fs::create_dir_all(&output).unwrap();
     let mut text = String::from(
         ".text\n.global _start\n_start:\nadrp x19,inputs\nadd x19,x19,:lo12:inputs\nadrp x20,results\nadd x20,x20,:lo12:results\n",

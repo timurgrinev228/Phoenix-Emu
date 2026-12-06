@@ -444,7 +444,7 @@ mod native {
             const MAP_ANONYMOUS: i32 = 0x1000;
             #[cfg(not(target_os = "macos"))]
             const MAP_ANONYMOUS: i32 = 0x20;
-            if let Ok(directory) = std::env::var("PHOENIX_STRUCTURE_CHECKED_OUTPUT") {
+            if let Ok(directory) = std::env::var("STELA_STRUCTURE_CHECKED_OUTPUT") {
                 use core::sync::atomic::{AtomicUsize, Ordering};
                 static NEXT: AtomicUsize = AtomicUsize::new(0);
                 std::fs::create_dir_all(&directory).unwrap();

@@ -262,7 +262,7 @@ pub(super) fn cause(text: &str, kind: GuestKind, previous: &str, out_of_line: bo
 /// The instructions of `code` as objdump disassembles them, by offset.
 pub(super) fn listing(code: &[u8]) -> Vec<(usize, String)> {
     let path = std::env::temp_dir().join(format!(
-        "phoenix-listing-{}-{}.bin",
+        "stela-listing-{}-{}.bin",
         std::process::id(),
         code.len()
     ));

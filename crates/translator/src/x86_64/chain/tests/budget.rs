@@ -624,10 +624,10 @@ fn native_interruption_gate_costs() {
     const RUN: u64 = 50_000;
     const RUNS: u64 = 10;
     const ITERATIONS: u64 = RUN * RUNS;
-    let output = std::env::var_os("PHOENIX_TEST_CHAIN_BENCH_DIR")
+    let output = std::env::var_os("STELA_TEST_CHAIN_BENCH_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::temp_dir().join(format!("phoenix-chain-bench-{}", std::process::id()))
+            std::env::temp_dir().join(format!("stela-chain-bench-{}", std::process::id()))
         });
     fs::create_dir_all(&output).unwrap();
     let mut report = fs::File::create(output.join("results.txt")).unwrap();

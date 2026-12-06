@@ -17,7 +17,7 @@
 //! address is not native; when it is, the later address is within 2^30 of a
 //! native one, which `x86_64::guest_range` shows lands in a native range, a
 //! non-canonical address, the guard, or wraps as Arm's arithmetic does,
-//! never in Phoenix's window.
+//! never in Stela's window.
 //!
 //! The block's emitter asks [`Tracker::plan`] for each instruction it emits
 //! alone, tells [`Tracker::after`] what it emitted, and resets the tracker

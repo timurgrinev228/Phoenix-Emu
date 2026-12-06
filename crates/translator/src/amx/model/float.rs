@@ -1,6 +1,6 @@
 //! Lane arithmetic in the AMX floating-point environment: round to nearest
 //! even, no flushing, default NaN, no status. IEEE half, single and double use
-//! Phoenix's Arm evaluators with FPCR.DN; bf16 uses the corsix integer routines.
+//! Stela's Arm evaluators with FPCR.DN; bf16 uses the corsix integer routines.
 use crate::aarch64::floating::{
     self, BinaryOperation, FPCR_DN, Format,
     fused::{self, FusedOperation},

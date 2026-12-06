@@ -20,7 +20,7 @@ fn sve_merge_costs() {
         "requires GFNI, AVX2 and AVX-512 F/VL"
     );
     let output = std::env::temp_dir().join(std::format!(
-        "phoenix-sve-merge-{}-{}",
+        "stela-sve-merge-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -95,7 +95,7 @@ fn sve_merge_costs() {
                 &automatic.x86_64_code,
             )
             .unwrap();
-            if std::env::var_os("PHOENIX_MERGE_VERIFY_ONLY").is_some() {
+            if std::env::var_os("STELA_MERGE_VERIFY_ONLY").is_some() {
                 continue;
             }
             let mut state = GuestState::default();

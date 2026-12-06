@@ -1,5 +1,5 @@
 //! The native boundary a device site's access crosses, run on the host: an
-//! entry like the bare-metal host's (`phoenix_enter_block`) into a device
+//! entry like the bare-metal host's (`stela_enter_block`) into a device
 //! site's stub ([`chain::direct_exit`] with a System exit), which returns at
 //! once, and the way back.
 
@@ -11,8 +11,8 @@ use crate::{GuestAddress, GuestState, block::ExitKind};
 // chain's account and the flag word in and out, the call and the restore.
 core::arch::global_asm!(
     r#"
-.global phoenix_test_enter_block
-phoenix_test_enter_block:
+.global stela_test_enter_block
+stela_test_enter_block:
     push rbp
     push rbx
     push r12
@@ -92,14 +92,14 @@ struct BlockExit {
 }
 
 unsafe extern "sysv64" {
-    fn phoenix_test_enter_block(state: *mut GuestState, code: usize) -> BlockExit;
+    fn stela_test_enter_block(state: *mut GuestState, code: usize) -> BlockExit;
 }
 
 /// Host nanoseconds of one native entry into a device site's stub and the
 /// return from it: the part of a trapped device access that is neither the
 /// engine's handling (`device_site_cost`) nor the device's. A measurement,
 /// not a check:
-/// `cargo test --release -p phoenix-compiler device_site_boundary_cost -- --ignored --nocapture`.
+/// `cargo test --release -p stela-compiler device_site_boundary_cost -- --ignored --nocapture`.
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 #[test]
 #[ignore = "manual: opt-in"]
@@ -132,7 +132,7 @@ fn device_site_boundary_cost() {
         let mut state = GuestState::default();
         let started = std::time::Instant::now();
         for _ in 0..CALLS {
-            let exit = phoenix_test_enter_block(&mut state, page as usize);
+            let exit = stela_test_enter_block(&mut state, page as usize);
             assert_eq!(exit.next_pc, PC);
         }
         let each = started.elapsed().as_nanos() as f64 / CALLS as f64;

@@ -98,15 +98,23 @@ macro_rules! trace {
 static TRACE_FD: AtomicUsize = AtomicUsize::new(2);
 
 fn init_trace_fd() {
-    // fcntl(2, F_DUPFD_CLOEXEC=1030, 198) keeps the host log out of the
-    // low fd range the guest allocates for itself.
+    // A re-executed guest keeps the host log across execve by passing the
+    // descriptor in PHOENIX_TRACE_FD. The descriptor must not be close-on-exec.
+    if let Some(fd) = std::env::var_os("PHOENIX_TRACE_FD")
+        .and_then(|s| s.to_string_lossy().parse::<usize>().ok())
+    {
+        TRACE_FD.store(fd, Ordering::Relaxed);
+        return;
+    }
+    // fcntl(2, F_DUPFD=0, 198) keeps the host log out of the low fd range the
+    // guest allocates for itself while still surviving guest execve.
     let fd: isize;
     unsafe {
         core::arch::asm!(
             "syscall",
             inlateout("rax") 72isize => fd,
             in("rdi") 2isize,
-            in("rsi") 1030isize,
+            in("rsi") 0isize,
             in("rdx") 198isize,
             lateout("rcx") _,
             lateout("r11") _,
@@ -114,6 +122,7 @@ fn init_trace_fd() {
     }
     if fd >= 0 {
         TRACE_FD.store(fd as usize, Ordering::Relaxed);
+        std::env::set_var("PHOENIX_TRACE_FD", fd.to_string());
     }
 }
 
@@ -135,7 +144,7 @@ fn parse_args() -> Result<Options, String> {
     let mut lkm = None;
     let mut rootfs = None;
     let mut quiet = true;
-    let mut trace_blocks = false;
+    let mut trace_blocks = std::env::var_os("PHOENIX_TRACE_BLOCKS").is_some();
     let mut positional = Vec::<String>::new();
 
     while let Some(arg) = raw.next() {
@@ -972,32 +981,6 @@ fn untag_pc(pc: GuestVaddr) -> GuestVaddr {
     }
 }
 
-/// Diagnostic: PHOENIX_TRANSLATE_RANGES=lo-hi,lo-hi forces those guest PC
-/// ranges through the vendored backend so a miscompiled block can be bisected.
-fn forced_translator_range(pc: GuestVaddr) -> bool {
-    use std::sync::OnceLock;
-    static RANGES: OnceLock<Vec<(u64, u64)>> = OnceLock::new();
-    let ranges = RANGES.get_or_init(|| {
-        let Ok(spec) = std::env::var("PHOENIX_TRANSLATE_RANGES") else { return Vec::new() };
-        // `@path` reads the ranges from a file so the environment block keeps
-        // a constant size across bisection runs; ASLR places libs relative to
-        // the stack top, which shifts with the environment.
-        let spec = match spec.strip_prefix('@') {
-            Some(path) => std::fs::read_to_string(path).unwrap_or_default(),
-            None => spec,
-        };
-        spec.split(',')
-            .filter_map(|part| {
-                let (lo, hi) = part.split_once('-')?;
-                let lo = u64::from_str_radix(lo.trim().trim_start_matches("0x"), 16).ok()?;
-                let hi = u64::from_str_radix(hi.trim().trim_start_matches("0x"), 16).ok()?;
-                Some((lo, hi))
-            })
-            .collect()
-    });
-    ranges.iter().any(|&(lo, hi)| pc >= lo && pc < hi)
-}
-
 fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
     compile_at_inner(jit, image, pc)
 }
@@ -1009,20 +992,12 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     if bytes.len() < 4 {
         return Err(format!("cannot fetch guest code at {pc:#x}"));
     }
-    let block = decode_block(&bytes, pc, 64);
-    trace!("decode {pc:#x}: {} instruction(s)", block.ops.len());
-    for (index, op) in block.ops.iter().enumerate() {
-        trace!("  {index:02} {pc:#x} {op:?}");
-    }
-    // Our decoder emits `Raw` when it cannot lower an instruction. Hand the
-    // whole guest window to the vendored translator instead of trapping.
-    // PHOENIX_TRANSLATOR_ALL routes every block through the vendored backend so we
-    // can A/B test our own decoder/emitter without changing the default path.
-    if !jit.is_native_only(pc)
-        && (std::env::var_os("PHOENIX_TRANSLATOR_ALL").is_some()
-            || forced_translator_range(pc)
-            || block.ops.iter().any(|op| matches!(op, ir::IrOp::Raw(_) | ir::IrOp::AtomicRmw { .. })))
-    {
+    // Stambha's translator is the primary backend: it is faster and has a
+    // wider instruction coverage than the built-in decoder/emitter. The old
+    // native path stays reachable with PHOENIX_NATIVE_JIT=1 for A/B testing,
+    // and is still the fallback for blocks the translator refuses.
+    let native_jit = std::env::var_os("PHOENIX_NATIVE_JIT").is_some();
+    if !jit.is_native_only(pc) && !native_jit {
         match jit.compile_translator(&bytes, pc) {
             Ok(()) => {
                 if let Some((entry, len)) = jit.translator_block_info(pc) {
@@ -1037,6 +1012,11 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
                 trace!("translator refused {pc:#x}: {e:?}");
             }
         }
+    }
+    let block = decode_block(&bytes, pc, 64);
+    trace!("decode {pc:#x}: {} instruction(s)", block.ops.len());
+    for (index, op) in block.ops.iter().enumerate() {
+        trace!("  {index:02} {pc:#x} {op:?}");
     }
     let compiled = jit.compile(&block).map_err(|e| format!("emit failed: {e:?}"))?;
     let key = compiled.key.iter().map(|b| format!("{b:02x}")).collect::<String>();
@@ -1793,6 +1773,10 @@ fn main() {
         .and_then(|s| s.to_str())
         .map_or(false, |s| s.eq_ignore_ascii_case("AppImage"));
     let app_target = if is_appimage {
+        // Real AppImages link glibc IFUNC resolvers that select SVE routines
+        // from AT_HWCAP; the translator has no SVE emitter. Hide SVE so the
+        // portable NEON paths run instead. The flag survives guest execve.
+        std::env::set_var("PHOENIX_NO_SVE", "1");
         let dir = match try_open_appimage(&target_path) {
             Ok(d) => d,
             Err(e) => {
@@ -1858,6 +1842,11 @@ fn main() {
 
     VERBOSE.store(!opts.quiet, Ordering::Relaxed);
     TRACE_BLOCKS.store(opts.trace_blocks, Ordering::Relaxed);
+    // A guest execve re-runs this binary without the original CLI flags; keep
+    // block tracing on through the environment so post-exec code is visible.
+    if opts.trace_blocks {
+        std::env::set_var("PHOENIX_TRACE_BLOCKS", "1");
+    }
 
     // Every target passed to the emulator is treated as AArch64 guest code.
     // Never exec an x86-64 host binary: this tool is an emulator, not a

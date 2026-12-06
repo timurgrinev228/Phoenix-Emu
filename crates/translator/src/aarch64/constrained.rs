@@ -1,5 +1,5 @@
 //! Load/store encodings with CONSTRAINED UNPREDICTABLE register overlaps
-//! (LDPOVERLAP, WBOVERLAPLD, WBOVERLAPST) and the outcome Phoenix selects for each.
+//! (LDPOVERLAP, WBOVERLAPLD, WBOVERLAPST) and the outcome Stela selects for each.
 
 const PAIR_FORM_MASK: u32 = 0xffc0_0000;
 const LDPSW_X_OFFSET: u32 = 0x6940_0000;
