@@ -2464,6 +2464,10 @@ fn flag_behavior(op: &IrOp) -> (bool, bool, bool) {
         | IrOp::CcmpImm { .. } | IrOp::CcmpReg { .. } | IrOp::AdcSbc { .. } => {
             (true, false, false)
         }
+        // CBZ/TBNZ do not *read* NZCV, but a taken one leaves the superblock:
+        // flags written before it must survive into the target block even if
+        // a later instruction in the linear fallthrough path overwrites them.
+        IrOp::CBz { .. } | IrOp::TBz { .. } => (true, false, false),
         IrOp::Cmp { .. } | IrOp::CmpExt { .. } => (false, true, true),
         IrOp::Mrs { sysreg: SysReg::Nzcv, .. } => (true, false, false),
         IrOp::Msr { sysreg: SysReg::Nzcv, .. } => (false, true, false),
@@ -3245,6 +3249,23 @@ mod tests {
         assert_eq!(block.pc_map.len(), 2);
         assert_eq!(block.pc_map[0], (1, PC + 4));
         assert_eq!(block.pc_map[1], (2, PC + 8));
+    }
+
+    #[test]
+    fn flag_dce_keeps_flags_before_conditional_exit() {
+        // cmp x2,#0 ; cbnz x2,target ; cmp x3,#1 ; b.eq +0 ; ret
+        // The second cmp is live for b.eq, but the first one must also stay:
+        // when cbnz is taken, the target block reads the flags from cmp x2.
+        let bytes = [
+            0x5f, 0x00, 0x00, 0xf1,
+            0x22, 0x00, 0x00, 0xb5,
+            0x3f, 0x04, 0x00, 0xf1,
+            0x00, 0x00, 0x00, 0x54,
+            0xc0, 0x03, 0x5f, 0xd6,
+        ];
+        let block = decode_block(&bytes, PC, 16);
+        assert!(matches!(&block.ops[0], IrOp::SubImm { flags, .. } if flags.flags_written));
+        assert!(matches!(&block.ops[1], IrOp::CBz { .. }));
     }
 
     #[test]
