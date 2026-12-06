@@ -1691,6 +1691,14 @@ impl Emitter {
                 a.movzx(rax, al)?;
                 self.store_reg(&mut a, *rd, rax)?;
             }
+            IrOp::Csetm { rd, cond, wide } => {
+                self.restore_guest_flags(&mut a)?;
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(rax, al)?; // 1 when the condition holds
+                a.neg(rax)?;      // CSETM: all ones, zero-extended for W
+                if !wide { a.mov(eax, eax)?; }
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Load { rt, base, disp, size, signed } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;

@@ -268,6 +268,8 @@ pub enum IrOp {
     DcZva { rn: RegIndex },
     Csel { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond },
     Cset { rd: RegIndex, cond: Cond },
+    /// CSETM: -1 (all ones) when the condition holds, 0 otherwise.
+    Csetm { rd: RegIndex, cond: Cond, wide: bool },
 
     // ---- memory ----
     Load { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },

@@ -805,6 +805,37 @@ fn ldar_preserves_loaded_value_across_flag_reload() {
 }
 
 #[test]
+fn csetm_produces_all_ones_with_w_zero_extension() {
+    for (wide, expected) in [(true, u64::MAX), (false, 0xffff_ffffu64)] {
+        let mut state = CpuState::new(0x1000, 0x8000, 0);
+        state.x[0] = 1;
+        state.x[1] = 2;
+        unsafe { sys::set_gs_base(&state).unwrap() };
+        let mut jit = Jit::new();
+        jit.compile(&block(vec![
+            IrOp::Cmp { rn: 0, rm: 1, wide: true, shift_kind: 0, amount: 0, negate: false },
+            IrOp::Csetm { rd: 2, cond: ir::Cond::Ne, wide },
+        ]))
+        .unwrap();
+        jit.enter(&mut state);
+        assert_eq!(state.x[2], expected, "CSETM ne wide={wide}");
+    }
+
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    state.x[0] = 7;
+    state.x[1] = 7;
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.compile(&block(vec![
+        IrOp::Cmp { rn: 0, rm: 1, wide: true, shift_kind: 0, amount: 0, negate: false },
+        IrOp::Csetm { rd: 2, cond: ir::Cond::Ne, wide: true },
+    ]))
+    .unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[2], 0, "CSETM ne on equal values");
+}
+
+#[test]
 fn ccmp_equal_with_ne_predicate_clears_zero_flag() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     state.x[8] = 0x1234;

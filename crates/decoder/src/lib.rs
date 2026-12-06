@@ -955,6 +955,14 @@ fn decode_integer(word: u32) -> Option<IrOp> {
             // (with the inverted condition); other forms select a modified
             // second operand.
             if rn == 31 && rm == 31 {
+                if op && !op2 {
+                    // CSINV Xd, XZR, XZR, !cond == CSETM Xd, cond.
+                    return Some(IrOp::Csetm {
+                        rd,
+                        cond: invert_cond(cond),
+                        wide: (word & 0x8000_0000) != 0,
+                    });
+                }
                 return Some(IrOp::Cset { rd, cond: invert_cond(cond) });
             }
             let op = (word & 0x4000_0000) != 0; // bit 30
@@ -2460,7 +2468,8 @@ fn decode_neon(word: u32) -> Option<IrOp> {
 /// (reads flags, writes flags, op exists only to compute flags).
 fn flag_behavior(op: &IrOp) -> (bool, bool, bool) {
     match op {
-        IrOp::BCond { .. } | IrOp::Csel { .. } | IrOp::Cset { .. } | IrOp::CsInc { .. }
+        IrOp::BCond { .. } | IrOp::Csel { .. } | IrOp::Cset { .. } | IrOp::Csetm { .. }
+        | IrOp::CsInc { .. }
         | IrOp::CcmpImm { .. } | IrOp::CcmpReg { .. } | IrOp::AdcSbc { .. } => {
             (true, false, false)
         }
@@ -2753,6 +2762,8 @@ mod tests {
         assert!(matches!(d(0x1ac00840), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: false, wide: false }));
         assert!(matches!(d(0x9ac00c40), IrOp::DivReg { rd: 0, rn: 2, rm: 0, signed: true, wide: true }));
         assert!(matches!(d(0x9a9f07e0), IrOp::Cset { rd: 0, cond: Cond::Ne }));
+        assert!(matches!(d(0x5a9f03e0), IrOp::Csetm { rd: 0, cond: Cond::Ne, wide: false }));
+        assert!(matches!(d(0xda9f03e0), IrOp::Csetm { rd: 0, cond: Cond::Ne, wide: true }));
         // `cneg w0, w0, cc` selects the negated operand when Cc holds.
         assert!(matches!(
             d(0x5a802400),
