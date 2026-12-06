@@ -888,7 +888,12 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                 // `bfi w1, w0, #5, #1` encodes immr=27, imms=0.
                 let bits = imms + 1;
                 let dest_lsb = (width - immr % width) % width;
-                if immr == 0 || (immr < width && bits <= dest_lsb) {
+                // BFI has imms < immr (the source field wraps past the top
+                // bit); BFXIL has imms >= immr.  Comparing `bits` with the
+                // destination lsb misclassified `bfi x3, x26, #12, #52`
+                // (immr=52, imms=51) as BFXIL and corrupted the pointer the
+                // Prism/Pinecone launcher was building.
+                if immr == 0 || (immr < width && imms < immr) {
                     return Some(IrOp::Bfi {
                         rd,
                         rn,
@@ -897,13 +902,15 @@ fn decode_integer(word: u32) -> Option<IrOp> {
                         sf,
                     });
                 }
-                // BFXIL: insert `width` bits from the source at `lsb` into
-                // the LOW bits of Rd, preserving Rd's remaining bits. Mapping
-                // it to UBFM writes only the extracted byte and silently
-                // discards the rest of Rd (Bun's string flags were lost).
-                if immr < width {
+                // BFXIL: insert `imms - immr + 1` bits from the source at
+                // `lsb` into the LOW bits of Rd, preserving the rest of Rd.
+                if immr <= imms {
                     return Some(IrOp::Bfxil {
-                        rd, rn, lsb: immr, width: width - immr, wide: sf,
+                        rd,
+                        rn,
+                        lsb: immr as u32,
+                        width: (imms - immr + 1) as u32,
+                        wide: sf,
                     });
                 }
             }
@@ -1934,13 +1941,6 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- MVN (vector bitwise NOT) -----------------------------------------
-    if (word & 0xFFE0_FC00) == 0x2E20_1C00 || (word & 0xFFE0_FC00) == 0x0E20_1C00 {
-        return Some(IrOp::NeonNot {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            elem_bytes: 1u8 << field(word, 22, 0x3),
-        });
-    }
     // ---- FNEG (vector float negate) ----------------------------------------
     if (word & 0xFFE0_FC00) == 0x6EE0_F800 || (word & 0xFFE0_FC00) == 0x2EE0_F800 {
         return Some(IrOp::NeonFneg {
@@ -2019,6 +2019,30 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // Two-source AND/ORR/EOR/BIC on 64-bit vectors (Q=0). Without this,
+    // `and v0.8b, v0.8b, v9.8b` fell through to Raw and the PineconeMC
+    // launcher's SIMD string scan looped forever.
+    if (word & 0xDF20_0000) == 0x0E20_0000
+        && (word & 0x5F20_FC00) == 0x0E20_1C00
+    {
+        let u = (word & 0x2000_0000) != 0;
+        let size = field(word, 22, 0x3);
+        let op = match (u, size) {
+            (false, 0) => 0, // AND
+            (false, 1) => 1, // ORR
+            (true, 0) => 2,  // EOR
+            (true, 1) => 6,  // BIC
+            (false, 2) => 1, // ORR
+            (true, 2) => 2,  // EOR
+            _ => 0,
+        };
+        return Some(IrOp::NeonBitwise {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            op,
+        });
+    }
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
     // 64-bit three-source SIMD forms (Q=0) use 0x0E20_0000.
@@ -3036,6 +3060,36 @@ mod tests {
             d(0x9b00_7e73), // mul x19, x19, x0 (Ra = XZR, no widening)
             IrOp::Madd { rd: 19, rn: 19, rm: 0, ra: 31, sf: true, sub: false }
         ));
+    }
+
+    #[test]
+    fn vector_and_is_not_mvn() {
+        assert!(matches!(
+            d(0x0e291c00),
+            IrOp::NeonBitwise { vd: 0, vn: 0, vm: 9, op: 0 }
+        ), "{:?}", d(0x0e291c00));
+        assert!(matches!(d(0x2e205820), IrOp::NeonMvn8 { vd: 0, vn: 1 }));
+        assert!(matches!(d(0x6e205820), IrOp::NeonMvn8 { vd: 0, vn: 1 } | IrOp::NeonMvn16 { vd: 0, vn: 1 }));
+    }
+
+    #[test]
+    fn bfi_wide_field_is_not_bfxil() {
+        // bfi x3, x26, #12, #52 from the PineconeMC payload: immr=52, imms=51.
+        let op = d(0xb374cf43);
+        assert!(matches!(
+            op,
+            IrOp::Bfi { rd: 3, rn: 26, lsb: 12, width: 52, sf: true }
+        ), "{op:?}");
+    }
+
+    #[test]
+    fn bfxil_field_width_is_not_to_top_of_register() {
+        // bfxil x0, x1, #8, #16: immr=8, imms=23.
+        let op = d(0xb3485c20);
+        assert!(matches!(
+            op,
+            IrOp::Bfxil { rd: 0, rn: 1, lsb: 8, width: 16, wide: true }
+        ), "{op:?}");
     }
 
     #[test]
