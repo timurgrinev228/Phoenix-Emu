@@ -362,10 +362,20 @@ pub extern "C" fn fault_handler(
             state::log_u64(c.x[0]);
             state::log_str(" x1 ");
             state::log_u64(c.x[1]);
+            state::log_str(" x2 ");
+            state::log_u64(c.x[2]);
+            state::log_str(" x3 ");
+            state::log_u64(c.x[3]);
+            state::log_str(" x4 ");
+            state::log_u64(c.x[4]);
             state::log_str(" x8 ");
             state::log_u64(c.x[8]);
             state::log_str(" x19 ");
             state::log_u64(c.x[19]);
+            state::log_str(" x20 ");
+            state::log_u64(c.x[20]);
+            state::log_str(" x21 ");
+            state::log_u64(c.x[21]);
         }
         state::log_str("\n");
         return;
