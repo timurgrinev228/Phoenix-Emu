@@ -2024,6 +2024,8 @@ impl Emitter {
                     SysReg::TpidrroEl0 => { a.mov(rax, 0u64)?; }
                     SysReg::CntvctEl0 => { a.mov(rax, gs(OFF_CNTVCT))?; }
                     SysReg::CntfrqEl0 => { a.mov(rax, 19_200_000u64)?; }
+                    // qemu-aarch64's CTR_EL0: 64-byte DminLine, 4-byte IminLine.
+                    SysReg::CtrEl0 => { a.mov(rax, 0x8003_8003u64)?; }
                     SysReg::Nzcv => {
                         if self.flags_live { self.spill_flags(&mut a)?; self.flags_live = false; }
                         self.flags_to_nzcv(&mut a, self.carry_inverted)?;
@@ -2031,9 +2033,9 @@ impl Emitter {
                     }
                     SysReg::Fpcr => { a.mov(rax, gs32(OFF_FPCR))?; }
                     SysReg::Fpsr => { a.mov(rax, gs32(OFF_FPSR))?; }
-                    // DCZID_EL0.BS=4: 4 << 4 = 64-byte zero blocks. qemu-user
-                    // reports the same and glibc's memset relies on it.
-                    SysReg::DczidEl0 => { a.mov(rax, 4u64)?; }
+                    // qemu-aarch64 reports BS=7 (no advertised DC ZVA).
+                    // The service still executes DC ZVA if a guest issues it.
+                    SysReg::DczidEl0 => { a.mov(rax, 7u64)?; }
                     SysReg::Other(_) => { a.mov(rax, 0u64)?; }
                 }
                 self.store_reg(&mut a, *rt, rax)?;
@@ -2052,7 +2054,7 @@ impl Emitter {
                     }
                     SysReg::Fpcr => { a.mov(gs32(OFF_FPCR), eax)?; }
                     SysReg::Fpsr => { a.mov(gs32(OFF_FPSR), eax)?; }
-                    SysReg::TpidrroEl0 | SysReg::CntfrqEl0 | SysReg::DczidEl0 | SysReg::Other(_) => {}
+                    SysReg::TpidrroEl0 | SysReg::CntfrqEl0 | SysReg::CtrEl0 | SysReg::DczidEl0 | SysReg::Other(_) => {}
                 }
             }
             IrOp::Barrier { kind } => {

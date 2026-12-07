@@ -666,6 +666,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                     "phoenix: signal resume: unsupported guest opcode {op:#010x} at {:#x}\n",
                     ctx.pc
                 );
+                log_unsupported(ctx.pc, op);
                 signal_log(msg.as_ptr(), msg.len());
                 terminate_guest_thread();
             }
@@ -1090,6 +1091,21 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
                 // In A/B mode an unsupported encoding must not stop the run:
                 // fall through to our original emitter for that one block.
                 trace!("translator refused {pc:#x}: {e:?}");
+                if let Some(path) = std::env::var_os("PHOENIX_UNSUPPORTED_LOG") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        for (i, chunk) in bytes.chunks_exact(4).enumerate() {
+                            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                            let _ = writeln!(f, "{:016x} {word:08x}", pc + (i * 4) as u64);
+                        }
+                    }
+                }
+                if let Some(path) = std::env::var_os("PHOENIX_TRANSLATOR_LOG") {
+                    use std::io::Write;
+                    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+                        let _ = writeln!(f, "{pc:016x} # {e}");
+                    }
+                }
             }
         }
     }
@@ -1489,6 +1505,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             }
             ExitReason::Unsupported(op) => {
                 eprintln!("phoenix: unsupported guest opcode {op:#010x} at {:#x}", state.pc);
+                log_unsupported(state.pc, op);
                 code = 1;
                 break;
             }
@@ -1808,6 +1825,18 @@ fn ensure_graphical_env() {
         // Wayland backend so the guest shares the host compositor surface.
         if std::env::var_os("QT_QPA_PLATFORM").is_none() {
             std::env::set_var("QT_QPA_PLATFORM", "wayland");
+        }
+    }
+}
+
+/// Record decode gaps found at runtime: one `pc opcode` pair per event, so a
+/// corpus run can be mined and each missing encoding implemented against the
+/// ARM ARM and checked with qemu-aarch64.
+fn log_unsupported(pc: u64, op: u32) {
+    if let Some(path) = std::env::var_os("PHOENIX_UNSUPPORTED_LOG") {
+        use std::io::Write;
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(f, "{pc:016x} {op:08x}");
         }
     }
 }

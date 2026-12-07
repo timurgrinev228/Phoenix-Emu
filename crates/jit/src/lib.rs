@@ -559,7 +559,7 @@ impl Jit {
         // Freshness compares the first guest word against this source, so it
         // must be the original bytes: the sanitized copy has NOP where the
         // guest still holds the PAC hint.
-        let block = Arc::new(translator::NativeBlock::new(compiled, original, budgeted)?);
+        let block = Arc::new(translator::NativeBlock::new_at(compiled, original, budgeted, pc)?);
         self.translator_blocks.insert(pc, block);
         let _ = len;
         Ok(())
@@ -775,6 +775,21 @@ impl Jit {
                 | Ok(ExitKind::Indirect)
                 | Ok(ExitKind::Return)
                 | Ok(ExitKind::Clock) => {}
+                Ok(ExitKind::System) => {
+                    let pc = exit.next_pc;
+                    let mut handled = None;
+                    if let Some(word) = block.word_at(pc) {
+                        handled = translator::apply_system_exit(&mut guest, state, pc, word);
+                    }
+                    if let Some(next) = handled {
+                        translator::apply_state(state, &guest);
+                        translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
+                        return ExitReason::BlockEnd(next);
+                    }
+                    translator::apply_state(state, &guest);
+                    translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
+                    return block.reason(exit, state);
+                }
                 _ => {
                     translator::apply_state(state, &guest);
                     translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });

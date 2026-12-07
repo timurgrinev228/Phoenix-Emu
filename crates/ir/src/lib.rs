@@ -604,6 +604,7 @@ pub enum SysReg {
     TpidrroEl0,
     CntvctEl0,
     CntfrqEl0,
+    CtrEl0,
     Nzcv,
     Fpcr,
     Fpsr,

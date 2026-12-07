@@ -61,6 +61,7 @@ fn decode_sysreg(encoded: u16) -> SysReg {
         0xDE83 => SysReg::TpidrroEl0,
         0xDF02 => SysReg::CntvctEl0,
         0xDF00 => SysReg::CntfrqEl0,
+        0xD801 => SysReg::CtrEl0,
         0xDA10 => SysReg::Nzcv,
         0xDA20 => SysReg::Fpcr,
         0xDA21 => SysReg::Fpsr,
@@ -3759,6 +3760,7 @@ mod tests {
         assert!(matches!(d(0xd53bd060), IrOp::Mrs { rt: 0, sysreg: SysReg::TpidrroEl0 }));
         assert!(matches!(d(0xd53be040), IrOp::Mrs { rt: 0, sysreg: SysReg::CntvctEl0 }));
         assert!(matches!(d(0xd53be000), IrOp::Mrs { rt: 0, sysreg: SysReg::CntfrqEl0 }));
+        assert!(matches!(d(0xd53b0020), IrOp::Mrs { rt: 0, sysreg: SysReg::CtrEl0 }));
         assert!(matches!(d(0xd53b4200), IrOp::Mrs { rt: 0, sysreg: SysReg::Nzcv }));
         assert!(matches!(d(0xd53b4400), IrOp::Mrs { rt: 0, sysreg: SysReg::Fpcr }));
         assert!(matches!(d(0xd53b4420), IrOp::Mrs { rt: 0, sysreg: SysReg::Fpsr }));

@@ -17,7 +17,7 @@ use crate::context::JitContext;
 use crate::{ExitReason, JitError};
 use ir::CpuState;
 use phoenix_emu_translator::{
-    block::{BlockExit, BlockProfile, CompiledBlock, ExitKind},
+    block::{BlockExit, BlockProfile, CompiledBlock, ExitKind, Features},
     GuestAddress, GuestState, Options, TargetCpu,
 };
 
@@ -32,26 +32,107 @@ pub fn compile_budgeted(
     source: &[u8],
     pc: u64,
 ) -> Result<(CompiledBlock, bool), phoenix_emu_translator::CompileError> {
-    let options = Options::new(BlockProfile::ORDINARY, TargetCpu::Baseline);
-    // Keep eligible internal loop edges resident inside one native call: the
-    // dispatcher only sees the loop after it has retired a whole budget. This
-    // is the difference between ~10 MIPS and near-native execution for tight
-    // scalar loops (drawing, compression, crypto).
+    // Keep the proven SSE2 lowering: guest signal/clone frames do not save
+    // YMM state, so a host-detected AVX2 target would emit code that loses
+    // registers across guest context switches.
+    let target = TargetCpu::Baseline;
+    let options = Options::new(BlockProfile::ORDINARY, target);
+    let budgeted = std::env::var_os("PHOENIX_NO_RESIDENT").is_none();
     let plan = phoenix_emu_translator::block::CompilationPlan::new(
         source,
         GuestAddress(pc),
         &options,
+    );
+    let plan = if budgeted { plan.map(|p| p.with_resident_loops()) } else { plan };
+    if let Ok(block) = plan.and_then(|p| p.compile()) {
+        return Ok((block, budgeted));
+    }
+    // Stela exposes the whole 0xd5 class behind service features. Our
+    // user-mode runtime supplies those services (apply_system_exit), so ask
+    // for the exits instead of letting the block fail. Only blocks with a
+    // System word pay for the second compile.
+    let system = Options::new(
+        BlockProfile::new(Features::SYSTEM.union(Features::SYSTEM_REGISTERS)),
+        target,
+    );
+    let plan = phoenix_emu_translator::block::CompilationPlan::new(
+        source,
+        GuestAddress(pc),
+        &system,
     )?;
-    let plan = if std::env::var_os("PHOENIX_NO_RESIDENT").is_some() {
-        plan
-    } else {
-        plan.with_resident_loops()
-    };
-    let budgeted = plan
-        .profile()
-        .has(phoenix_emu_translator::block::Features::RESIDENT_LOOPS);
     let block = plan.compile()?;
-    Ok((block, budgeted))
+    Ok((block, false))
+}
+
+/// Apply a System-class instruction the translator left to its runtime exit.
+///
+/// Stela decodes the whole `MRS`/`MSR`/`SYS` family but exposes it as a
+/// service boundary: the guest runtime owns the register values and the cache
+/// maintenance. Phoenix keeps `TPIDR_EL0` and `CNTVCT_EL0` in `CpuState` and
+/// maps guest virtual addresses directly, so the service is local. Returns
+/// the architectural next PC when the word was consumed.
+pub fn apply_system_exit(
+    guest: &mut GuestState,
+    state: &mut CpuState,
+    pc: u64,
+    word: u32,
+) -> Option<u64> {
+    let next = pc.checked_add(4)?;
+    let rt = (word & 31) as usize;
+    let put = |guest: &mut GuestState, value: u64| {
+        if rt < 31 {
+            guest.x[rt] = value;
+        }
+    };
+    if word & 0xfff0_0000 == 0xd530_0000 {
+        // MRS <Xt>, <systemreg> (A64 DDI 0596, "MRS").
+        let access = phoenix_emu_translator::aarch64::system::registers::decode(word)?;
+        let e = access.encoding();
+        let value = match (e.op0(), e.op1(), e.crn(), e.crm(), e.op2()) {
+            (3, 3, 13, 0, 2) | (3, 3, 13, 0, 3) => state.tpidr_el0,
+            (3, 3, 14, 0, 2) => state.cntvct_el0,
+            (3, 3, 14, 0, 1) => state.cntvct_el0, // CNTPCT_EL0
+            (3, 3, 14, 0, 0) => 1_000_000_000, // CNTFRQ_EL0
+            (3, 3, 0, 0, 1) => 0x8003_8003, // CTR_EL0, matching qemu-aarch64
+            (3, 3, 0, 0, 7) => 7, // DCZID_EL0: ZVA not advertised
+            (2, 0, 6, 2, 1) => ir::GUEST_HWCAP2 as u64,
+            _ => 0,
+        };
+        put(guest, value);
+        return Some(next);
+    }
+    if word & 0xfff0_0000 == 0xd510_0000 {
+        // MSR <systemreg>, <Xt>: EL0 writes are ignored except TPIDR_EL0.
+        let access = phoenix_emu_translator::aarch64::system::registers::decode(word)?;
+        let e = access.encoding();
+        if (e.op0(), e.op1(), e.crn(), e.crm(), e.op2()) == (3, 3, 13, 0, 2) && rt < 31 {
+            state.tpidr_el0 = guest.x[rt];
+        }
+        return Some(next);
+    }
+    if word & 0xfff8_0000 == 0xd508_0000 || word & 0xfff8_0000 == 0xd528_0000 {
+        // SYS/SYSL: AT, DC, IC and TLBI. All are cache/TLB hints in a
+        // user-mode guest except DC ZVA, which zeroes a 64-byte block.
+        let access = phoenix_emu_translator::aarch64::system::registers::decode_sys(word)?;
+        let e = access.encoding();
+        if (e.op0(), e.op1(), e.crn(), e.crm(), e.op2()) == (1, 3, 7, 4, 1) && rt < 31 {
+            let address = guest.x[rt] as *mut u8;
+            if !address.is_null() {
+                unsafe { core::ptr::write_bytes(address, 0, 64) };
+            }
+        }
+        if word & 0xfff8_0000 == 0xd528_0000 {
+            put(guest, 0);
+        }
+        return Some(next);
+    }
+    // Hints, barriers and CLREX share the 0xd5 class. With one guest PE and
+    // host memory ordering they retire as NOPs; consuming them here keeps the
+    // dispatcher from recompiling the same word forever.
+    if word & 0xff00_0000 == 0xd500_0000 {
+        return Some(next);
+    }
+    None
 }
 
 /// Copy the architectural guest state into the frame the translator expects.
@@ -123,6 +204,24 @@ pub struct NativeBlock {
 
 impl NativeBlock {
     pub fn new(native: CompiledBlock, source: &[u8], budgeted: bool) -> Result<Self, JitError> {
+        let pc = native
+            .native
+            .source_map
+            .first()
+            .map(|p| p.0.0)
+            .unwrap_or(0);
+        Self::new_at(native, source, budgeted, pc)
+    }
+
+    /// Seal a block compiled from a prefix of `source`. Freshness must watch
+    /// the first word at the block's guest PC, not whichever instruction the
+    /// compiler happened to put first in its source map.
+    pub fn new_at(
+        native: CompiledBlock,
+        source: &[u8],
+        budgeted: bool,
+        pc: u64,
+    ) -> Result<Self, JitError> {
         let words = native
             .native
             .source_map
@@ -135,10 +234,11 @@ impl NativeBlock {
                     .map(|word| (pc.0, u32::from_le_bytes(word)))
             })
             .collect();
-        let first = native.native.source_map.first().and_then(|(pc, off)| {
-            source.get(*off..off.checked_add(4)?).and_then(|b| b.try_into().ok())
-                .map(|b| (pc.0, u32::from_le_bytes(b)))
-        }).unwrap_or((native.native.source_map.first().map(|p| p.0.0).unwrap_or(0), 0));
+        let first = source
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(|b| (pc, u32::from_le_bytes(b)))
+            .unwrap_or((pc, 0));
         let code = Arc::new(CodeBuffer::new(&native.native.x86_64_code)?);
         if std::env::var_os("PHOENIX_DUMP_BLOCKS").is_some() {
             eprintln!("[block] pc={:#x} budgeted={budgeted} bytes={}", first.0, native.native.x86_64_code.len());
@@ -171,7 +271,7 @@ impl NativeBlock {
         self.native.native.x86_64_code.len()
     }
 
-    fn word_at(&self, pc: u64) -> Option<u32> {
+    pub fn word_at(&self, pc: u64) -> Option<u32> {
         self.words
             .iter()
             .find(|(at, _)| *at == pc)
@@ -201,7 +301,18 @@ impl NativeBlock {
                 ExitReason::BlockEnd(exit.next_pc)
             }
             Ok(ExitKind::Clock) => ExitReason::BlockEnd(exit.next_pc),
-            Ok(ExitKind::Trap | ExitKind::System) => {
+            Ok(ExitKind::System) => {
+                let pc = exit.next_pc;
+                if let Some(word) = self.word_at(pc) {
+                    let mut guest = to_translator_state(state);
+                    if let Some(next) = apply_system_exit(&mut guest, state, pc, word) {
+                        apply_state(state, &guest);
+                        return ExitReason::BlockEnd(next);
+                    }
+                }
+                ExitReason::Miss(exit.next_pc)
+            }
+            Ok(ExitKind::Trap) => {
                 let word = self.word_at(exit.next_pc)
                     .or_else(|| exit.next_pc.checked_sub(4).and_then(|pc| self.word_at(pc)));
                 if let Some(word) = word {

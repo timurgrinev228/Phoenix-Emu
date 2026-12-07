@@ -2033,14 +2033,14 @@ fn neon_cmlt_zero_sets_lanes_for_negative_bytes() {
 }
 
 #[test]
-fn dczid_reports_64_byte_blocks() {
+fn dczid_matches_qemu() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     unsafe { sys::set_gs_base(&state).unwrap() };
     let block = crate::tests::block(vec![IrOp::Mrs { rt: 0, sysreg: ir::SysReg::DczidEl0 }]);
     let mut jit = Jit::new();
     jit.compile(&block).unwrap();
     jit.enter(&mut state);
-    assert_eq!(state.x[0], 4, "DCZID_EL0.BS=4 means 4 << 4 = 64 bytes");
+    assert_eq!(state.x[0], 7, "qemu-aarch64 reports BS=7 (no advertised ZVA)");
 }
 
 #[test]
@@ -2453,3 +2453,71 @@ fn pac_hints_are_rewritten_to_nop() {
     assert_eq!(&patched[4..8], 0xD503_201Fu32.to_le_bytes());
     assert_eq!(&patched[8..12], 0xD503_201Fu32.to_le_bytes());
 }
+
+#[test]
+fn stela_system_profile_services_tpidr_and_cache_words() {
+    // MRS TPIDR_EL0, X1; DC ZVA, X0; RET. The plain user profile refuses
+    // the system class, so the bridge must retry with System exits.
+    let words: [u32; 3] = [0xd53b_d041, 0xd50b_7420, 0xd65f_03c0];
+    let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (native, budgeted) = translator::compile_budgeted(&source, 0x1000).unwrap();
+    assert!(!budgeted, "system blocks must not carry a loop budget");
+    let block = translator::NativeBlock::new(native, &source, budgeted).unwrap();
+    let mut guest = translator::to_translator_state(&CpuState::new(0x1000, 0x8000, 0));
+    let exit = unsafe { block.enter_guest(&mut guest) };
+    assert_eq!(exit.kind, ExitKind::System as u64, "MRS must exit to the runtime");
+    let mut state = CpuState::new(0x1000, 0x8000, 0x7000);
+    let next = translator::apply_system_exit(&mut guest, &mut state, exit.next_pc, words[0]).unwrap();
+    assert_eq!(next, 0x1004);
+    assert_eq!(guest.x[1], 0x7000);
+    translator::apply_state(&mut state, &guest);
+    assert_eq!(state.x[1], 0x7000);
+}
+
+#[test]
+fn stela_system_profile_writes_tpidr_el0() {
+    let words: [u32; 2] = [0xd51b_d041, 0xd65f_03c0];
+    let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (native, budgeted) = translator::compile_budgeted(&source, 0x1000).unwrap();
+    let block = translator::NativeBlock::new(native, &source, budgeted).unwrap();
+    let mut guest = translator::to_translator_state(&CpuState::new(0x1000, 0x8000, 0));
+    guest.x[1] = 0xdead_beef;
+    unsafe { block.enter_guest(&mut guest) };
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    assert!(translator::apply_system_exit(&mut guest, &mut state, 0x1000, words[0]).is_some());
+    assert_eq!(state.tpidr_el0, 0xdead_beef);
+}
+
+#[test]
+fn stela_system_profile_exits_for_ctr_and_dczid() {
+    for (word, expected) in [(0xd53b0020_u32, 0x8003_8003), (0xd53b00e0, 7)] {
+        let source = word.to_le_bytes().to_vec();
+        let (native, _) = translator::compile_budgeted(&source, 0x1000).unwrap();
+        let block = translator::NativeBlock::new(native, &source, false).unwrap();
+        let mut guest = translator::to_translator_state(&CpuState::new(0x1000, 0x8000, 0));
+        let exit = unsafe { block.enter_guest(&mut guest) };
+        assert_eq!(exit.kind, ExitKind::System as u64, "{word:#x}");
+        let mut state = CpuState::new(0x1000, 0x8000, 0);
+        assert!(translator::apply_system_exit(&mut guest, &mut state, 0x1000, word).is_some());
+        assert_eq!(guest.x[0], expected, "{word:#x}");
+    }
+}
+
+#[test]
+fn stela_system_profile_exits_for_full_mrs_sequence() {
+    let words: [u32; 7] = [
+        0xd53bd040, 0xd51bd041, 0xd53bd041, 0xd53bd062, 0xd51bd040, 0xd53b0023, 0xd53b00e4,
+    ];
+    let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let (native, budgeted) = translator::compile_budgeted(&source, 0x4004c8).unwrap();
+    assert!(!budgeted);
+    let block = translator::NativeBlock::new(native, &source, false).unwrap();
+    let mut guest = translator::to_translator_state(&CpuState::new(0x4004c8, 0x8000, 0));
+    let exit = unsafe { block.enter_guest(&mut guest) };
+    assert_eq!(exit.kind, ExitKind::System as u64, "first MRS exit");
+    assert_eq!(exit.next_pc, 0x4004c8);
+    let mut state = CpuState::new(0x4004c8, 0x8000, 0x7000);
+    let next = translator::apply_system_exit(&mut guest, &mut state, exit.next_pc, words[0]).unwrap();
+    assert_eq!(next, 0x4004cc);
+}
+
