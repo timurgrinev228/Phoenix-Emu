@@ -66,6 +66,9 @@ use ir::{CpuState, GuestVaddr, IrBlock};
 use context::{BlockRegistry, ExitInfo, RawEntry};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+static RANGE_COUNT: AtomicU64 = AtomicU64::new(0);
+static ALL_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Detected host CPU features used by the emitter and by the AOT feature gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -392,6 +395,17 @@ impl Jit {
             return Err(JitError::EmptyCode);
         }
 
+        if let Ok(spec) = std::env::var("PHOENIX_DUMP_NATIVE") {
+            let lo = u64::from_str_radix(spec.trim_start_matches("0x"), 16).unwrap_or(0);
+            if block.pc_start >= lo && block.pc_start <= lo + 0x1000 {
+                eprintln!("[native] pc={:#x} len={} spill={}", block.pc_start, code.len(), self.features.bits());
+                let dir = std::env::var_os("PHOENIX_DUMP_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(std::path::Path::new(&dir).join(format!("nat_{:x}.bin", block.pc_start)), &code);
+            }
+        }
         let buffer = Arc::new(cache::CodeBuffer::new(&code)?);
         let ctx_ptr: *mut JitContext = &mut *self.context;
         let compiled = CompiledBlock {
@@ -498,6 +512,19 @@ impl Jit {
     /// same `BlockEnd(pc)` as an ordinary block, so the existing dispatcher
     /// keeps owning control flow, syscalls and signals.
     pub fn compile_translator(&mut self, source: &[u8], pc: GuestVaddr) -> Result<(), JitError> {
+        {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static COUNT: AtomicU64 = AtomicU64::new(0);
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            if std::env::var_os("PHOENIX_STATS").is_some() && n % 50000 == 49999 {
+                eprintln!(
+                    "[stats] translator compiles = {} invalidate_range = {} invalidate_all = {}",
+                    n + 1,
+                    RANGE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
+                    ALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+                );
+            }
+        }
         // PAC/AUT/XPAC hints are no-ops for a user-mode guest without PAC
         // keys, but the vendored translator rejects them and refuses the
         // whole block. Rewriting them to NOP keeps libgcrypt's SHA1 loop on
@@ -505,16 +532,46 @@ impl Jit {
         // emitter.
         let original = source;
         let sanitized = pac_hints_to_nops(original);
-        let compiled = translator::compile(&sanitized, pc)
+        let (compiled, budgeted) = translator::compile_budgeted(&sanitized, pc)
             .map_err(|e| JitError::Translator(format!("{e:?}")))?;
         let len = compiled.native.x86_64_code.len();
         // Freshness compares the first guest word against this source, so it
         // must be the original bytes: the sanitized copy has NOP where the
         // guest still holds the PAC hint.
-        let block = Arc::new(translator::NativeBlock::new(compiled, original)?);
+        let block = Arc::new(translator::NativeBlock::new(compiled, original, budgeted)?);
         self.translator_blocks.insert(pc, block);
         let _ = len;
         Ok(())
+    }
+
+    /// Drop the blocks that start in `[start, end)` after guest executable
+    /// memory changed there.
+    ///
+    /// Guest `mmap`/`munmap`/`mprotect` used to flush the whole cache. malloc
+    /// areas and Qt's buffers map and unmap constantly, so the app recompiled
+    /// every block thousands of times. Only a mapping that overwrites or
+    /// remaps compiled code needs its blocks dropped.
+    pub fn invalidate_range(&mut self, start: GuestVaddr, end: GuestVaddr) {
+        RANGE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if start >= end {
+            return;
+        }
+        // Chained direct exits are patched in place; dropping a trampoline
+        // under a live patch would jump into freed code. Flush everything
+        // when a chain points into the changed range (rare: JIT code the
+        // dispatcher already ran).
+        if self.chained.iter().any(|(_, _, tgt)| *tgt >= start && *tgt < end) {
+            self.invalidate_all();
+            return;
+        }
+        self.registry.by_pc.retain(|pc, _| !(*pc >= start && *pc < end));
+        self.blocks.retain(|pc, _| !(*pc >= start && *pc < end));
+        self.translator_blocks
+            .retain(|pc, _| !(*pc >= start && *pc < end));
+        self.native_only.retain(|pc| !(*pc >= start && *pc < end));
+        self.chained.retain(|(from, _, tgt)| {
+            !(*tgt >= start && *tgt < end) && !(*from >= start && *from < end)
+        });
     }
 
     /// Drop every translated block after guest executable memory changed.
@@ -523,6 +580,12 @@ impl Jit {
     /// mprotect. Keeping a block compiled from the old bytes silently ran
     /// stale instructions, so a memory-permission syscall flushes the map.
     pub fn invalidate_all(&mut self) {
+        {
+            let n = ALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if std::env::var_os("PHOENIX_STATS").is_some() && n % 1000 == 999 {
+                eprintln!("[stats] invalidate_all = {}", n + 1);
+            }
+        }
         self.registry.by_pc.clear();
         self.blocks.clear();
         self.translator_blocks.clear();
@@ -626,33 +689,11 @@ impl Jit {
 
     fn enter_inner(&mut self, state: &mut CpuState) -> ExitReason {
         let pc = state.pc;
-        if !self.is_native_only(pc) {
-        if let Some(block) = self.translator_blocks.get(&pc).cloned() {
-            if !block.is_fresh() {
-                // Guest code was rewritten after compilation (e.g. Bun JIT).
-                self.translator_blocks.remove(&pc);
-                return ExitReason::Miss(pc);
-            }
-            let ctx = self.active_context();
-            let (mut reason, be) = unsafe { block.enter(state, &mut *ctx) };
-            if be.kind == ExitKind::FloatingPoint as u64 {
-                // The vendored backend leaves FP to our emitter; force the
-                // whole block there instead of retrying the same exit.
-                self.native_only.insert(pc);
-                self.native_only.insert(be.next_pc);
-            }
-            reason = self.lower_unsupported(reason, be.next_pc, pc);
-            if let ExitReason::Svc { imm, .. } = reason {
-                // Vendored blocks exit on SVC instead of calling our syscall
-                // helper from generated code. Run the same helper here so the
-                // guest sees identical arguments, result and signal behavior.
-                let nr = state.x[8];
-                let ret = unsafe { ((*ctx).syscall_fn)(state, nr) };
-                state.x[0] = ret as u64;
-                return ExitReason::Svc { imm, ret };
-            }
-            return reason;
-        }
+        if std::env::var_os("PHOENIX_NO_TRANSLATOR_CHAIN").is_none()
+            && !self.is_native_only(pc)
+            && self.translator_blocks.contains_key(&pc)
+        {
+            return self.enter_translator_chain(state, pc);
         }
         let Some(h) = self.registry.by_pc.get(&pc) else {
             return ExitReason::Miss(pc);
@@ -661,6 +702,76 @@ impl Jit {
         let f: RawEntry = unsafe { std::mem::transmute::<usize, RawEntry>(entry) };
         let ctx = self.active_context();
         decode_exit(unsafe { f(state, &mut *ctx) })
+    }
+
+    /// Run consecutive translated blocks against one `GuestState` frame.
+    ///
+    /// Translating and copying the whole architectural state (X0..X30, SP,
+    /// NZCV and 512 bytes of NEON) at every block boundary costs more than
+    /// the block itself on GUI code. A chain keeps the frame alive across
+    /// fallthroughs, calls and direct branches and writes it back only when
+    /// control leaves the translated set or a syscall/signal must be
+    /// handled. The cap bounds signal latency.
+    fn enter_translator_chain(&mut self, state: &mut CpuState, start: GuestVaddr) -> ExitReason {
+        let ctx = self.active_context();
+        let mut guest = translator::to_translator_state(state);
+        translator::load_vregs(unsafe { &(*ctx).vregs }, &mut guest);
+        let mut at = start;
+        let mut budget = 256u32;
+        loop {
+            let Some(block) = self.translator_blocks.get(&at).cloned() else {
+                translator::apply_state(state, &guest);
+                translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
+                return ExitReason::BlockEnd(at);
+            };
+            if !block.is_fresh() {
+                self.translator_blocks.remove(&at);
+                translator::apply_state(state, &guest);
+                translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
+                return ExitReason::Miss(at);
+            }
+            let exit = unsafe { block.enter_guest(&mut guest) };
+            if exit.kind == ExitKind::FloatingPoint as u64 {
+                // The vendored backend leaves FP to our emitter; force the
+                // whole block there instead of retrying the same exit.
+                self.native_only.insert(at);
+                self.native_only.insert(exit.next_pc);
+            }
+            match ExitKind::try_from(exit.kind) {
+                Ok(ExitKind::Call) => {
+                    // The emitter stops at BL; publish LR before the callee.
+                    guest.x[30] = block.return_after_call();
+                }
+                Ok(ExitKind::Fallthrough)
+                | Ok(ExitKind::Direct)
+                | Ok(ExitKind::Indirect)
+                | Ok(ExitKind::Return)
+                | Ok(ExitKind::Clock) => {}
+                _ => {
+                    translator::apply_state(state, &guest);
+                    translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
+                    let mut reason = block.reason(exit, state);
+                    reason = self.lower_unsupported(reason, exit.next_pc, at);
+                    if let ExitReason::Svc { imm, .. } = reason {
+                        let nr = state.x[8];
+                        let ret = unsafe { ((*ctx).syscall_fn)(state, nr) };
+                        state.x[0] = ret as u64;
+                        return ExitReason::Svc { imm, ret };
+                    }
+                    return reason;
+                }
+            }
+            at = exit.next_pc;
+            budget -= 1;
+            if budget == 0
+                || self.is_native_only(at)
+                || !self.translator_blocks.contains_key(&at)
+            {
+                translator::apply_state(state, &guest);
+                translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
+                return ExitReason::BlockEnd(at);
+            }
+        }
     }
 
     /// Push onto the software RAS (useful when entering a block at a call

@@ -21,45 +21,37 @@ use phoenix_emu_translator::{
     GuestAddress, GuestState, Options, TargetCpu,
 };
 
-// Ordinary (direct-RAM) blocks return with `ret` after reloading RSP from
-// `GuestState::exit_rsp`. Calling the emitted code directly from Rust would
-// therefore fault with RSP=0: the return address must sit at rsp-8 when the
-// block is entered. This is the translator's own reference entry stub.
-std::arch::global_asm!(
-    r#"
-.global phoenix_emu_translator_enter
-phoenix_emu_translator_enter:
-    push rbp
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    push rdi
-    mov rax, rsi
-    lea r11, [rsp - 8]
-    mov [rdi + {exit_rsp}], r11
-    call rax
-    pop rdi
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    pop rbp
-    ret
-"#,
-    exit_rsp = const core::mem::offset_of!(GuestState, exit_rsp),
-);
-
-unsafe extern "sysv64" {
-    fn phoenix_emu_translator_enter(state: *mut GuestState, code: usize) -> BlockExit;
-}
-
 /// Translate one guest block with the direct-RAM profile.
 pub fn compile(source: &[u8], pc: u64) -> Result<CompiledBlock, phoenix_emu_translator::CompileError> {
+    compile_budgeted(source, pc).map(|(block, _)| block)
+}
+
+/// Compile one block and report whether its ABI carries the resident-loop
+/// budget (the code then reads the budget pointer from RSI).
+pub fn compile_budgeted(
+    source: &[u8],
+    pc: u64,
+) -> Result<(CompiledBlock, bool), phoenix_emu_translator::CompileError> {
     let options = Options::new(BlockProfile::ORDINARY, TargetCpu::Baseline);
-    phoenix_emu_translator::compile(source, GuestAddress(pc), &options)
+    // Keep eligible internal loop edges resident inside one native call: the
+    // dispatcher only sees the loop after it has retired a whole budget. This
+    // is the difference between ~10 MIPS and near-native execution for tight
+    // scalar loops (drawing, compression, crypto).
+    let plan = phoenix_emu_translator::block::CompilationPlan::new(
+        source,
+        GuestAddress(pc),
+        &options,
+    )?;
+    let plan = if std::env::var_os("PHOENIX_NO_RESIDENT").is_some() {
+        plan
+    } else {
+        plan.with_resident_loops()
+    };
+    let budgeted = plan
+        .profile()
+        .has(phoenix_emu_translator::block::Features::RESIDENT_LOOPS);
+    let block = plan.compile()?;
+    Ok((block, budgeted))
 }
 
 /// Copy the architectural guest state into the frame the translator expects.
@@ -97,7 +89,7 @@ pub fn apply_state(dst: &mut CpuState, src: &GuestState) {
 /// Our NEON register file is a byte array of 32 x 16 bytes; the translator's
 /// is 32 pairs of 64-bit halves. Both are little-endian, so copy explicitly
 /// instead of casting (alignment and layout are otherwise different).
-fn load_vregs(from: &[u8; 512], to: &mut GuestState) {
+pub fn load_vregs(from: &[u8; 512], to: &mut GuestState) {
     for (i, lane) in to.v.iter_mut().enumerate() {
         let off = i * 16;
         lane[0] = u64::from_le_bytes(from[off..off + 8].try_into().unwrap());
@@ -105,7 +97,7 @@ fn load_vregs(from: &[u8; 512], to: &mut GuestState) {
     }
 }
 
-fn store_vregs(from: &GuestState, to: &mut [u8; 512]) {
+pub fn store_vregs(from: &GuestState, to: &mut [u8; 512]) {
     for (i, lane) in from.v.iter().enumerate() {
         let off = i * 16;
         to[off..off + 8].copy_from_slice(&lane[0].to_le_bytes());
@@ -124,10 +116,13 @@ pub struct NativeBlock {
     /// after this block was compiled (Bun's JIT patches code in place).
     first_pc: u64,
     first_word: u32,
+    /// The block keeps eligible internal loop edges resident and expects a
+    /// `LoopBudget` in RSI (the RESIDENT_LOOPS ABI).
+    budgeted: bool,
 }
 
 impl NativeBlock {
-    pub fn new(native: CompiledBlock, source: &[u8]) -> Result<Self, JitError> {
+    pub fn new(native: CompiledBlock, source: &[u8], budgeted: bool) -> Result<Self, JitError> {
         let words = native
             .native
             .source_map
@@ -145,7 +140,15 @@ impl NativeBlock {
                 .map(|b| (pc.0, u32::from_le_bytes(b)))
         }).unwrap_or((native.native.source_map.first().map(|p| p.0.0).unwrap_or(0), 0));
         let code = Arc::new(CodeBuffer::new(&native.native.x86_64_code)?);
-        Ok(Self { code, native, words, first_pc: first.0, first_word: first.1 })
+        if std::env::var_os("PHOENIX_DUMP_BLOCKS").is_some() {
+            eprintln!("[block] pc={:#x} budgeted={budgeted} bytes={}", first.0, native.native.x86_64_code.len());
+            let dir = std::env::var_os("PHOENIX_DUMP_DIR")
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir);
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("blk_{:x}.bin", first.0)), &native.native.x86_64_code);
+        }
+        Ok(Self { code, native, words, first_pc: first.0, first_word: first.1, budgeted })
     }
 
     /// Whether the guest bytes this block was compiled from are still current.
@@ -177,7 +180,7 @@ impl NativeBlock {
 
     /// Classify a translator exit, decoding SVC/BRK from the source word when
     /// the translator reported it as a System or Trap boundary.
-    fn reason(&self, exit: BlockExit, state: &mut CpuState) -> ExitReason {
+    pub fn reason(&self, exit: BlockExit, state: &mut CpuState) -> ExitReason {
         match ExitKind::try_from(exit.kind) {
             Ok(ExitKind::Call) => {
                 // The vendored emitter stops at BL without executing it:
@@ -225,6 +228,48 @@ impl NativeBlock {
         }
     }
 
+    /// The architectural LR value after a `bl`: the block stops on the call.
+    pub fn return_after_call(&self) -> u64 {
+        self.native
+            .native
+            .source_map
+            .last()
+            .map(|pc| pc.0.0.wrapping_add(4))
+            .unwrap_or(0)
+    }
+
+    /// Run the native block against an already converted `GuestState`.
+    ///
+    /// Used by the chaining dispatcher: consecutive blocks share one state
+    /// frame and are copied back to `CpuState` only when the chain ends.
+    ///
+    /// # Safety
+    /// As for [`Self::enter`].
+    pub unsafe fn enter_guest(&self, guest: &mut GuestState) -> BlockExit {
+        let raw = if self.budgeted {
+            let mut budget =
+                phoenix_emu_translator::block::loop_budget::LoopBudget::new(10_000);
+            unsafe {
+                phoenix_emu_translator::x86_64::block_entry::enter(
+                    self.code.addr() as *const u8,
+                    guest,
+                    &mut budget as *mut _ as u64,
+                    0,
+                )
+            }
+        } else {
+            unsafe {
+                phoenix_emu_translator::x86_64::block_entry::enter(
+                    self.code.addr() as *const u8,
+                    guest,
+                    0,
+                    0,
+                )
+            }
+        };
+        unsafe { core::mem::transmute(raw) }
+    }
+
     /// Enter the block with converted guest state, including NEON registers.
     ///
     /// # Safety
@@ -238,7 +283,7 @@ impl NativeBlock {
     ) -> (ExitReason, BlockExit) {
         let mut guest = to_translator_state(state);
         load_vregs(&ctx.vregs, &mut guest);
-        let exit = unsafe { phoenix_emu_translator_enter(&mut guest, self.code.addr()) };
+        let exit = unsafe { self.enter_guest(&mut guest) };
         apply_state(state, &guest);
         store_vregs(&guest, &mut ctx.vregs);
         let reason = self.reason(exit, state);
@@ -308,7 +353,7 @@ mod tests {
         // add x0, x0, #1; the ordinary profile exits with next_pc = pc + 4.
         let source = 0x9100_0400u32.to_le_bytes();
         let block = compile(&source, 0x4000).expect("translator must compile ADD imm");
-        let native = NativeBlock::new(block, &source).expect("RX mapping");
+        let native = NativeBlock::new(block, &source, false).expect("RX mapping");
         let mut state = CpuState::new(0x4000, 0x8000, 0);
         let mut ctx = JitContext::new(std::ptr::null_mut());
         state.x[0] = 41;
@@ -322,7 +367,7 @@ mod tests {
     fn neon_registers_survive_a_translated_block() {
         let source = 0x9100_0400u32.to_le_bytes();
         let block = compile(&source, 0x4000).expect("translator must compile ADD imm");
-        let native = NativeBlock::new(block, &source).expect("RX mapping");
+        let native = NativeBlock::new(block, &source, false).expect("RX mapping");
         let mut state = CpuState::new(0x4000, 0x8000, 0);
         let mut ctx = JitContext::new(std::ptr::null_mut());
         for i in 0..16 {
