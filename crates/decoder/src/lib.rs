@@ -2101,14 +2101,6 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             elem_bytes: if field(word, 22, 0x3) == 3 { 8 } else { 4 },
         });
     }
-    // ---- SCVTF / FCVTZS (vector int <-> float) ----------------------------
-    if (word & 0xFFE0_FC00) == 0x4E60_D800 || (word & 0xFFE0_FC00) == 0x0E60_D800 {
-        return Some(IrOp::NeonScvtf {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            elem_bytes: if field(word, 22, 0x3) == 3 { 8 } else { 4 },
-        });
-    }
     if (word & 0xFFE0_FC00) == 0x4EE0_B800 || (word & 0xFFE0_FC00) == 0x0EE0_B800 {
         return Some(IrOp::NeonFcvtzs {
             vd: (word & 0x1F) as u8,
@@ -2255,6 +2247,23 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
             elem_bytes: if (word & 0x4000_0000) != 0 { 16 } else { 8 },
+        });
+    }
+
+    // ---- SCVTF / UCVTF (vector integer lanes -> FP lanes) -----------------
+    // 0 Q U 01110 sz 1 0000 1 110 0 1 Rn Rd; sz=0 converts 32-bit lanes,
+    // sz=1 converts 64-bit lanes. Half-precision forms are not supported.
+    let int_to_fp = word & 0xFFE0_FC00;
+    if matches!(int_to_fp,
+        0x0E20_D800 | 0x2E20_D800 | 0x4E20_D800 | 0x6E20_D800
+        | 0x0E60_D800 | 0x2E60_D800 | 0x4E60_D800 | 0x6E60_D800)
+    {
+        return Some(IrOp::NeonIntToFp {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if (word & 0x0040_0000) != 0 { 8 } else { 4 },
+            q: (word & 0x4000_0000) != 0,
+            unsigned: (word & 0x2000_0000) != 0,
         });
     }
 
@@ -3661,6 +3670,8 @@ mod tests {
         assert!(matches!(d(0x6e22dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 4, .. }));  // fmul 4s
         assert!(matches!(d(0x6e62dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 2, .. }));  // fmul 2d
         assert!(matches!(d(0x4e22cc20), IrOp::NeonFmla { vd: 0, vn: 1, vm: 2, lanes: 4, .. })); // fmla 4s
+        assert!(matches!(d(0x6e21d863), IrOp::NeonIntToFp { vd: 3, vn: 3, elem_bytes: 4, q: true, unsigned: true }));
+        assert!(matches!(d(0x4e61d863), IrOp::NeonIntToFp { vd: 3, vn: 3, elem_bytes: 8, q: true, unsigned: false }));
         assert!(matches!(d(0x4e26fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: false }));
         assert!(matches!(d(0x4e66fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 8, q: true, rsqrts: false }));
         assert!(matches!(d(0x4ea6fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: true }));

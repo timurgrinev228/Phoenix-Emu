@@ -2356,23 +2356,7 @@ impl Emitter {
                 a.movdqu(xmm0, slot(*vn))?;
                 a.pxor(xmm0, xmm1)?;
                 a.movdqu(slot(*vd), xmm0)?;
-            }
-            IrOp::NeonScvtf { vd, vn, elem_bytes } => {
-                if *elem_bytes == 8 {
-                    let off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
-                    a.mov(rax, qword_ptr(r14 + off))?;
-                    a.cvtsi2sd(xmm0, rax)?;
-                    a.mov(rax, qword_ptr(r14 + off + 8))?;
-                    a.cvtsi2sd(xmm1, rax)?;
-                    a.punpcklqdq(xmm0, xmm1)?;
-                    a.movdqu(slot(*vd), xmm0)?;
-                } else {
-                    a.movdqu(xmm0, slot(*vn))?;
-                    a.cvtdq2ps(xmm0, xmm0)?;
-                    a.movdqu(slot(*vd), xmm0)?;
-                }
-            }
-            IrOp::NeonFcvtzs { vd, vn, elem_bytes } => {
+            }            IrOp::NeonFcvtzs { vd, vn, elem_bytes } => {
                 if *elem_bytes == 8 {
                     let off = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
                     a.movq(xmm0, qword_ptr(r14 + off))?;
@@ -3283,6 +3267,16 @@ impl Emitter {
                     a.movd(dword_ptr(r14 + off), xmm0)?;
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
+            }
+            IrOp::NeonIntToFp { vd, vn, elem_bytes, q, unsigned } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?;
+                a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                let flags = *elem_bytes as u64 | ((*q as u64) << 8) | ((*unsigned as u64) << 16);
+                a.mov(rdx, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_int_to_fp))?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonRecipStep { vd, vn, vm, elem_bytes, q, rsqrts } => {
                 a.mov(rdi, r14)?;

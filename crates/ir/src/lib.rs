@@ -467,7 +467,6 @@ pub enum IrOp {
     /// FNEG Vd.<T>, Vn.<T>: negate each floating-point lane.
     NeonFneg { vd: u8, vn: u8, elem_bytes: u8 },
     /// Vector signed integer -> floating point conversion.
-    NeonScvtf { vd: u8, vn: u8, elem_bytes: u8 },
     /// Vector floating point -> signed integer conversion (truncating).
     NeonFcvtzs { vd: u8, vn: u8, elem_bytes: u8 },
     /// UZP1: deinterleave even elements from two vectors.
@@ -491,6 +490,8 @@ pub enum IrOp {
     NeonSub { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8 },
+    /// SCVTF/UCVTF vector: integer lanes to same-width FP lanes.
+    NeonIntToFp { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool },
     /// FRECPS/FRSQRTS: reciprocal/square-root reciprocal step per lane.
     NeonRecipStep { vd: u8, vn: u8, vm: u8, elem_bytes: u8, q: bool, rsqrts: bool },
     NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8, elem_bytes: u8, extend: bool },

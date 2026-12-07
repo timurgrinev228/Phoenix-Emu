@@ -145,6 +145,7 @@ pub struct HostHelpers {
     pub phoenix_tbl: u64,
     pub phoenix_fmla_elem: u64,
     pub phoenix_recip_step: u64,
+    pub phoenix_int_to_fp: u64,
 }
 
 impl HostHelpers {
@@ -181,6 +182,7 @@ impl HostHelpers {
             phoenix_tbl: addr!(phoenix_tbl),
             phoenix_fmla_elem: addr!(phoenix_fmla_elem),
             phoenix_recip_step: addr!(phoenix_recip_step),
+            phoenix_int_to_fp: addr!(phoenix_int_to_fp),
         }
     }
 }
@@ -556,6 +558,37 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
     }
 }
 
+
+
+#[no_mangle]
+/// SCVTF/UCVTF: convert integer vector lanes to same-width FP lanes.
+/// `flags` is elem_bytes | q << 8 | unsigned << 16.
+pub extern "C" fn phoenix_int_to_fp(dst: *mut u8, src: *const u8, flags: u64) {
+    let elem = flags & 0xFF;
+    let q = (flags >> 8) & 1;
+    let unsigned = (flags >> 16) & 1;
+    unsafe {
+        let sv = core::slice::from_raw_parts(src, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        if elem == 8 {
+            let n = if q != 0 { 2 } else { 1 };
+            for i in 0..n {
+                let bits = u64::from_le_bytes(sv[i*8..i*8+8].try_into().unwrap());
+                let r = if unsigned != 0 { bits as f64 } else { (bits as i64) as f64 };
+                out[i*8..i*8+8].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 1 { out[8..16].fill(0); }
+        } else {
+            let n = if q != 0 { 4 } else { 2 };
+            for i in 0..n {
+                let bits = u32::from_le_bytes(sv[i*4..i*4+4].try_into().unwrap());
+                let r = if unsigned != 0 { bits as f32 } else { (bits as i32) as f32 };
+                out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 2 { out[8..16].fill(0); }
+        }
+    }
+}
 
 #[no_mangle]
 /// FRECPS/FRSQRTS: compute 2 - a*b, or (3 - a*b)/2, per lane. Writes a zero
