@@ -1559,7 +1559,9 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- CMTST Vd,Vn,Vm.<T> ------------------------------------------------
-    if (word & 0xFFE0_FC00) == 0x4E20_8C00 {
+    // Q is ignored so the mask must not include bit 30; the element size lives
+    // in bits 22..23 and is read after the match.
+    if (word & 0xBF00_FC00) == 0x0E00_8C00 {
         return Some(IrOp::NeonCmtst {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
@@ -3219,6 +3221,7 @@ mod tests {
         assert!(matches!(d(0x7ee1d401), IrOp::Fabd { vd: 1, vn: 0, vm: 1, size: 8 }));
         assert!(matches!(d(0x6e30a884), IrOp::NeonUmaxv { vd: 4, vn: 4, elem_bytes: 1 }));
         assert!(matches!(d(0x4e268cc0), IrOp::NeonCmtst { vd: 0, vn: 6, vm: 6, elem_bytes: 1 }));
+        assert!(matches!(d(0x4ea28c42), IrOp::NeonCmtst { vd: 2, vn: 2, vm: 2, elem_bytes: 4 }));
         assert!(matches!(d(0x4e0c1d40), IrOp::NeonInsGpr { vd: 0, rn: 10, dst: 1, elem_bytes: 4 }));
         assert!(matches!(d(0x6e042413), IrOp::NeonMovLane { vd: 19, vn: 0, dst: 0, src: 1, elem_bytes: 4 }));
         assert!(matches!(d(0x4cdf25f4), IrOp::NeonLd1Multi { vt: 20, count: 4, elem_bytes: 16, post: true, .. }));
