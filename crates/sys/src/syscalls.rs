@@ -1446,10 +1446,10 @@ unsafe fn handle_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
             return n as i64;
         }
     }
-    // libdrm enumeration in the AArch64 build follows raw readdir order,
-    // which on this host puts card1 (NVIDIA) before card0 (AMD). The x86-64
-    // build sorts DRM nodes by name; do the same generically so both report
-    // the same GPU order without hardcoding a vendor or card name.
+    // GPU order must match the host's Mesa/udev view: udev sorts DRM nodes by
+    // device syspath, which puts 0000:01:00.0 (NVIDIA) before 0000:0c:00.0
+    // (AMD) even though the kernel names them card1 and card0. Sorting by name
+    // would expose the AMD card as GPU 1. Sort by the resolved device path.
     {
         let is_drm_dir = std::fs::read_link(format!("/proc/self/fd/{fd}"))
             .map(|p| p == std::path::Path::new("/sys/class/drm"))
@@ -1472,7 +1472,16 @@ unsafe fn handle_getdents64(fd: u64, buf: u64, len: u64) -> i64 {
                 entries.push((tmp[off + 19..name_end].to_vec(), tmp[off..off + reclen].to_vec()));
                 off += reclen;
             }
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            entries.sort_by_cached_key(|(name, _)| {
+                let name = String::from_utf8_lossy(name);
+                let node = name.split('-').next().unwrap_or(&name);
+                if node.starts_with("card") || node.starts_with("renderD") {
+                    if let Ok(dev) = std::fs::read_link(format!("/sys/class/drm/{name}/device")) {
+                        return (0u8, dev.to_string_lossy().into_owned(), name.into_owned());
+                    }
+                }
+                (1, String::new(), name.into_owned())
+            });
             let mut out = Vec::with_capacity(n as usize);
             for (i, (_, mut entry)) in entries.into_iter().enumerate() {
                 entry[8..16].copy_from_slice(&(i as u64 + 1).to_le_bytes());
