@@ -30,30 +30,49 @@ fn runtime_dir() -> PathBuf {
 }
 
 fn socket_path() -> PathBuf {
-    runtime_dir().join("phoenix-vgpu.sock")
+    runtime_dir().join("phoenix-vgpu-gpu.sock")
 }
 
 fn server_socket_alive(path: &Path) -> bool {
     UnixStream::connect(path).is_ok()
 }
 
-/// First render node in udev order, which is the same order the host's
-/// Vulkan loader reports physical devices in.
-fn default_render_node() -> Option<PathBuf> {
+/// DRM nodes in udev order, which is also the order the host's Vulkan
+/// loader reports physical devices in.
+fn drm_nodes() -> Vec<(String, PathBuf)> {
     let mut nodes: Vec<(String, PathBuf)> = std::fs::read_dir("/sys/class/drm")
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name().into_string().ok()?;
-            if !name.starts_with("renderD") {
-                return None;
-            }
-            let dev = std::fs::read_link(format!("/sys/class/drm/{name}/device")).ok()?;
-            Some((dev.to_string_lossy().into_owned(), PathBuf::from("/dev/dri").join(&name)))
+        .map(|d| {
+            d.flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    if !name.starts_with("renderD") {
+                        return None;
+                    }
+                    let dev =
+                        std::fs::read_link(format!("/sys/class/drm/{name}/device")).ok()?;
+                    Some((dev.to_string_lossy().into_owned(), PathBuf::from("/dev/dri").join(&name)))
+                })
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     nodes.sort();
-    nodes.into_iter().next().map(|(_, n)| n)
+    nodes
+}
+
+fn default_render_node() -> Option<PathBuf> {
+    drm_nodes().into_iter().next().map(|(_, n)| n)
+}
+
+/// PCI vendor and device of the primary adapter, read from sysfs so the
+/// choice follows the host instead of a hard-coded board.
+fn primary_gpu_ids(node: &Path) -> Option<(u32, u32)> {
+    let name = node.file_name()?.to_str()?;
+    let base = format!("/sys/class/drm/{name}/device");
+    let read = |f: &str| {
+        let text = std::fs::read_to_string(format!("{base}/{f}")).ok()?;
+        u32::from_str_radix(text.trim().trim_start_matches("0x"), 16).ok()
+    };
+    Some((read("vendor")?, read("device")?))
 }
 
 fn ensure_server() -> Option<PathBuf> {
@@ -80,6 +99,20 @@ fn ensure_server() -> Option<PathBuf> {
         .open(log)
         .ok();
     let mut cmd = Command::new(&server);
+    if std::env::var_os("PHOENIX_VGPU_ALL_GPUS").is_none() {
+        if let Some(node) = std::env::var_os("PHOENIX_VGPU_RENDERNODE")
+            .map(PathBuf::from)
+            .or_else(default_render_node)
+        {
+            if let Some((vendor, device)) = primary_gpu_ids(&node) {
+                // The guest should see one physical adapter. Filter on the
+                // server side: virglrenderer builds its Vulkan instance from
+                // the host loader, so Venus only ever reports that device.
+                cmd.env("VK_LOADER_VENDOR_ID_FILTER", format!("0x{vendor:04x}"));
+                cmd.env("VK_LOADER_DEVICE_ID_FILTER", format!("0x{device:04x}"));
+            }
+        }
+    }
     cmd.arg("--venus")
         .arg("--no-fork")
         .arg("--multi-clients")
