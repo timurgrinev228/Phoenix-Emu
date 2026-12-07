@@ -425,8 +425,9 @@ pub enum IrOp {
     ScvtfFixed { vd: u8, rn: RegIndex, src64: bool, dst64: bool, unsigned: bool, fbits: u8 },
     /// FCVT (scalar): convert between single and double precision in place.
     FcvtScalar { vd: u8, vn: u8, from_bytes: u8, to_bytes: u8 },
-    /// Vector FP divide (4S/2D).
-    NeonFdiv { vd: u8, vn: u8, vm: u8, size: u8 },
+    /// Vector FP divide. `size` is the element width in bytes; `q` selects
+    /// the 128-bit form (4S/2D) over the 64-bit form (2S/1D).
+    NeonFdiv { vd: u8, vn: u8, vm: u8, size: u8, q: bool },
     /// Vector FRINTM (round toward minus infinity).
     NeonFrint { vd: u8, vn: u8, size: u8 },
     /// MOV Dd,Vn.d[lane]: extract a vector FP lane to a scalar register.

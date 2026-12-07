@@ -2424,3 +2424,32 @@ fn mvni_q_register_form_uses_the_immediate() {
         assert_eq!(v, 0xffff_ffd9, "mvni #0x26 lane {lane}");
     }
 }
+
+#[test]
+fn neon_fdiv_2s_divides_two_lanes_and_zeroes_the_upper_half() {
+    // PineconeMC's launcher reaches `fdiv v8.2s, v8.2s, v2.2s` (0x2e22fd08).
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    for (lane, v) in [1.0f32, 2.0, 3.0, 4.0].into_iter().enumerate() {
+        jit.context.vregs[16 + lane * 4..20 + lane * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (lane, v) in [2.0f32, 4.0, 8.0, 16.0].into_iter().enumerate() {
+        jit.context.vregs[32 + lane * 4..36 + lane * 4].copy_from_slice(&v.to_le_bytes());
+    }
+    jit.context.vregs[0..16].fill(0xAA);
+    jit.compile(&block(vec![IrOp::NeonFdiv { vd: 0, vn: 1, vm: 2, size: 4, q: false }]))
+        .unwrap();
+    jit.enter(&mut state);
+    assert_eq!(&jit.context.vregs[0..8], &[0.5f32.to_le_bytes(), 0.5f32.to_le_bytes()].concat()[..]);
+    assert!(jit.context.vregs[8..16].iter().all(|b| *b == 0), "Q=0 result must zero the upper 64 bits");
+}
+
+#[test]
+fn pac_hints_are_rewritten_to_nop() {
+    let source = [0x3f, 0x23, 0x03, 0xd5, 0xbf, 0x23, 0x03, 0xd5, 0x1f, 0x20, 0x03, 0xd5];
+    let patched = pac_hints_to_nops(&source);
+    assert_eq!(&patched[0..4], 0xD503_201Fu32.to_le_bytes());
+    assert_eq!(&patched[4..8], 0xD503_201Fu32.to_le_bytes());
+    assert_eq!(&patched[8..12], 0xD503_201Fu32.to_le_bytes());
+}

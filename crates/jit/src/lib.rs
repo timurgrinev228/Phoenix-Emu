@@ -498,10 +498,20 @@ impl Jit {
     /// same `BlockEnd(pc)` as an ordinary block, so the existing dispatcher
     /// keeps owning control flow, syscalls and signals.
     pub fn compile_translator(&mut self, source: &[u8], pc: GuestVaddr) -> Result<(), JitError> {
-        let compiled = translator::compile(source, pc)
+        // PAC/AUT/XPAC hints are no-ops for a user-mode guest without PAC
+        // keys, but the vendored translator rejects them and refuses the
+        // whole block. Rewriting them to NOP keeps libgcrypt's SHA1 loop on
+        // the fast path instead of silently falling back to the native
+        // emitter.
+        let original = source;
+        let sanitized = pac_hints_to_nops(original);
+        let compiled = translator::compile(&sanitized, pc)
             .map_err(|e| JitError::Translator(format!("{e:?}")))?;
         let len = compiled.native.x86_64_code.len();
-        let block = Arc::new(translator::NativeBlock::new(compiled, source)?);
+        // Freshness compares the first guest word against this source, so it
+        // must be the original bytes: the sanitized copy has NOP where the
+        // guest still holds the PAC hint.
+        let block = Arc::new(translator::NativeBlock::new(compiled, original)?);
         self.translator_blocks.insert(pc, block);
         let _ = len;
         Ok(())
@@ -663,3 +673,15 @@ impl Jit {
 
 #[cfg(test)]
 mod tests;
+
+/// Rewrite PAC/AUT/XPAC/BTI hints to NOP.
+fn pac_hints_to_nops(source: &[u8]) -> Vec<u8> {
+    let mut bytes = source.to_vec();
+    for word in bytes.chunks_exact_mut(4) {
+        let w = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+        if (w & 0xFFFF_F000) == 0xD503_2000 {
+            word.copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+        }
+    }
+    bytes
+}

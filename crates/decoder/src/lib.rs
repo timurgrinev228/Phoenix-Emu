@@ -2007,12 +2007,14 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- Vector FDIV -------------------------------------------------------
-    if (word & 0xFFE0_FC00) == 0x6E60_FC00 || (word & 0xFFE0_FC00) == 0x6E20_FC00 {
+    // Bit 30 is Q, bit 22 picks D/S: 4S/2D when Q=1, 2S/1D when Q=0.
+    if matches!(word & 0xFFE0_FC00, 0x6E20_FC00 | 0x6E60_FC00 | 0x2E20_FC00 | 0x2E60_FC00) {
         return Some(IrOp::NeonFdiv {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
             vm: field(word, 16, 0x1F) as u8,
-            size: if (word & 0xFFE0_FC00) == 0x6E60_FC00 { 8 } else { 4 },
+            size: if (word & 0x0040_0000) != 0 { 8 } else { 4 },
+            q: (word & 0x4000_0000) != 0,
         });
     }
 
@@ -3309,7 +3311,8 @@ mod tests {
         assert!(matches!(d(0x1e654000), IrOp::Frint { vd: 0, vn: 0, size: 8, mode: 0 }));
         assert!(matches!(d(0x1e780028), IrOp::Fcvtzs { rd: 8, vn: 1, size: 8, wide: false, mode: 0 }));
         assert!(matches!(d(0x9e6403c5), IrOp::Fcvtzs { rd: 5, vn: 30, wide: true, mode: 4, .. }));
-        assert!(matches!(d(0x6e64fc42), IrOp::NeonFdiv { vd: 2, vn: 2, vm: 4, size: 8 }));
+        assert!(matches!(d(0x6e64fc42), IrOp::NeonFdiv { vd: 2, vn: 2, vm: 4, size: 8, q: true }));
+        assert!(matches!(d(0x2e22fd08), IrOp::NeonFdiv { vd: 8, vn: 8, vm: 2, size: 4, q: false }));
         assert!(matches!(d(0x4e619842), IrOp::NeonFrint { vd: 2, vn: 2, size: 8 }));
         assert!(matches!(d(0x5e180443), IrOp::FmovFromLane { vd: 3, vn: 2, lane: 1, size: 8 }));
         match d(0x6f03f600) {

@@ -2558,11 +2558,12 @@ impl Emitter {
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_vfrint))?;
                 self.call_safe(&mut a)?;
             }
-            IrOp::NeonFdiv { vd, vn, vm, size } => {
+            IrOp::NeonFdiv { vd, vn, vm, size, q } => {
                 a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
                 a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
                 a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
                 a.mov(rcx, if *size == 8 { 8i64 } else { 4 })?;
+                a.mov(r8, if *q { 16 / *size } else { 8 / *size } as i64)?;
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_vfdiv))?;
                 self.call_safe(&mut a)?;
             }

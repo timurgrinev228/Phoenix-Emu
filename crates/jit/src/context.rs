@@ -558,15 +558,19 @@ pub extern "C" fn phoenix_frint(x: f64, mode: u64) -> f64 {
 }
 
 #[no_mangle]
-pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: u64) {
+pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: u64, lanes: u64) {
     unsafe {
         let av=core::slice::from_raw_parts(a,16); let bv=core::slice::from_raw_parts(b,16);
         let out=core::slice::from_raw_parts_mut(dst,16);
+        let elem = elem as usize;
+        let n = (lanes as usize).min(16 / elem);
         match elem {
-            8 => for i in 0..2 { let x=f64::from_le_bytes(av[i*8..i*8+8].try_into().unwrap()); let y=f64::from_le_bytes(bv[i*8..i*8+8].try_into().unwrap()); out[i*8..i*8+8].copy_from_slice(&(x/y).to_le_bytes()); },
-            4 => for i in 0..4 { let x=f32::from_le_bytes(av[i*4..i*4+4].try_into().unwrap()); let y=f32::from_le_bytes(bv[i*4..i*4+4].try_into().unwrap()); out[i*4..i*4+4].copy_from_slice(&(x/y).to_le_bytes()); },
-            _ => {}
+            8 => for i in 0..n { let x=f64::from_le_bytes(av[i*8..i*8+8].try_into().unwrap()); let y=f64::from_le_bytes(bv[i*8..i*8+8].try_into().unwrap()); out[i*8..i*8+8].copy_from_slice(&(x/y).to_le_bytes()); },
+            4 => for i in 0..n { let x=f32::from_le_bytes(av[i*4..i*4+4].try_into().unwrap()); let y=f32::from_le_bytes(bv[i*4..i*4+4].try_into().unwrap()); out[i*4..i*4+4].copy_from_slice(&(x/y).to_le_bytes()); },
+            _ => return,
         }
+        // A 64-bit vector result zeroes the upper half of the register.
+        for byte in &mut out[n*elem..] { *byte = 0; }
     }
 }
 
