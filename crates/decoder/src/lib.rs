@@ -2036,6 +2036,25 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- FCVT*U: FP scalar to unsigned GPR --------------------------------
+    // Same layout as the signed forms with U (bit 16) set.
+    if let Some(mode) = match word & 0xFFFF_FC00 {
+        0x1E21_0000 | 0x9E21_0000 | 0x1E61_0000 | 0x9E61_0000 => Some(1u8), // FCVTNU
+        0x1E25_0000 | 0x9E25_0000 | 0x1E65_0000 | 0x9E65_0000 => Some(4),   // FCVTAU
+        0x1E29_0000 | 0x9E29_0000 | 0x1E69_0000 | 0x9E69_0000 => Some(2),   // FCVTPU
+        0x1E31_0000 | 0x9E31_0000 | 0x1E71_0000 | 0x9E71_0000 => Some(3),   // FCVTMU
+        0x1E39_0000 | 0x9E39_0000 | 0x1E79_0000 | 0x9E79_0000 => Some(0),   // FCVTZU
+        _ => None,
+    } {
+        return Some(IrOp::Fcvtus {
+            rd: (word & 0x1F) as RegIndex,
+            vn: field(word, 5, 0x1F) as u8,
+            size: if (word >> 22) & 1 != 0 { 8 } else { 4 },
+            wide: (word & 0x8000_0000) != 0,
+            mode,
+        });
+    }
+
     // ---- FCVT*S: FP scalar to signed GPR ----------------------------------
     // 9E6x/9E7x (x dest) and 1E2x/1E3x (w dest) cover all rounding modes.
     if let Some(mode) = match word & 0xFFFF_FC00 {
@@ -2289,6 +2308,20 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             vd: (word & 0x1F) as u8,
             vn: field(word, 5, 0x1F) as u8,
             elem_bytes: if (word & 0x4000_0000) != 0 { 16 } else { 8 },
+        });
+    }
+
+    // ---- FCVTZS/FCVTZU (vector, integer) ---------------------------------
+    // 0 Q U 01110 0 sz 10000 110000 Rn Rd, with bit 28 marking the scalar
+    // Dd/Sd form. Used by HotSpot for float-to-integer conversions.
+    if (word & 0x8F20_FC00) == 0x0E20_B800 {
+        return Some(IrOp::NeonFcvtzInt {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            elem_bytes: if word & 0x0040_0000 != 0 { 8 } else { 4 },
+            q: word & 0x4000_0000 != 0,
+            scalar: word & 0x1000_0000 != 0,
+            unsigned: word & 0x2000_0000 != 0,
         });
     }
 
@@ -3328,6 +3361,8 @@ mod tests {
         assert!(matches!(d(0x1e644020), IrOp::Frint { vd: 0, vn: 1, size: 8, mode: 4 }));
         assert!(matches!(d(0x1e654000), IrOp::Frint { vd: 0, vn: 0, size: 8, mode: 0 }));
         assert!(matches!(d(0x1e780028), IrOp::Fcvtzs { rd: 8, vn: 1, size: 8, wide: false, mode: 0 }));
+        assert!(matches!(d(0x1e6901f7), IrOp::Fcvtus { rd: 23, vn: 15, size: 8, wide: false, mode: 2 }));
+        assert!(matches!(d(0x7ee1bbff), IrOp::NeonFcvtzInt { vd: 31, vn: 31, elem_bytes: 8, q: true, scalar: true, unsigned: true }));
         assert!(matches!(d(0x9e6403c5), IrOp::Fcvtzs { rd: 5, vn: 30, wide: true, mode: 4, .. }));
         assert!(matches!(d(0x6e64fc42), IrOp::NeonFdiv { vd: 2, vn: 2, vm: 4, size: 8, q: true }));
         assert!(matches!(d(0x2e22fd08), IrOp::NeonFdiv { vd: 8, vn: 8, vm: 2, size: 4, q: false }));

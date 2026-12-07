@@ -1,0 +1,149 @@
+//! Virtual GPU: Venus (Vulkan) and virgl/zink (OpenGL) over the
+//! `virgl_test_server` vtest socket.
+//!
+//! The guest never touches the host's render nodes. Its Mesa virtio Vulkan
+//! driver serializes Vulkan calls into the Venus ring; the guest virgl driver
+//! does the same for Gallium. Both are shipped in the aarch64 rootfs already,
+//! and virglrenderer on the host replays them against the real GPU. GL goes
+//! through Mesa's zink on top of the same Venus device, so OpenGL 4.6 works
+//! without a separate GL transport.
+//!
+//! The server is started on demand and shared by every phoenix process: the
+//! socket lives in the runtime dir, which the rootfs overlay passes through.
+
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// Guest paths of the Mesa virtio ICD and the vtest socket name variable.
+const VIRTIO_ICD: &str = "/usr/share/vulkan/icd.d/virtio_icd.json";
+
+fn runtime_dir() -> PathBuf {
+    match std::env::var_os("XDG_RUNTIME_DIR") {
+        Some(v) if !v.is_empty() => PathBuf::from(v),
+        _ => {
+            let uid = unsafe { libc_syscall3(102, 0, 0, 0) };
+            PathBuf::from(format!("/run/user/{uid}"))
+        }
+    }
+}
+
+fn socket_path() -> PathBuf {
+    runtime_dir().join("phoenix-vgpu.sock")
+}
+
+fn server_socket_alive(path: &Path) -> bool {
+    UnixStream::connect(path).is_ok()
+}
+
+/// First render node in udev order, which is the same order the host's
+/// Vulkan loader reports physical devices in.
+fn default_render_node() -> Option<PathBuf> {
+    let mut nodes: Vec<(String, PathBuf)> = std::fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().into_string().ok()?;
+            if !name.starts_with("renderD") {
+                return None;
+            }
+            let dev = std::fs::read_link(format!("/sys/class/drm/{name}/device")).ok()?;
+            Some((dev.to_string_lossy().into_owned(), PathBuf::from("/dev/dri").join(&name)))
+        })
+        .collect();
+    nodes.sort();
+    nodes.into_iter().next().map(|(_, n)| n)
+}
+
+fn ensure_server() -> Option<PathBuf> {
+    if std::env::var_os("PHOENIX_VGPU").map_or(false, |v| v == "0") {
+        return None;
+    }
+    let path = std::env::var_os("PHOENIX_VGPU_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(socket_path);
+    if server_socket_alive(&path) {
+        return Some(path);
+    }
+    let _ = std::fs::remove_file(&path);
+    let server = std::env::var_os("PHOENIX_VIRGL_SERVER")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/virgl_test_server"));
+    if !server.exists() {
+        return None;
+    }
+    let log = runtime_dir().join("phoenix-vgpu.log");
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)
+        .ok();
+    let mut cmd = Command::new(&server);
+    cmd.arg("--venus")
+        .arg("--no-fork")
+        .arg("--socket-path")
+        .arg(&path)
+        .stdin(Stdio::null());
+    if let Some(node) = std::env::var_os("PHOENIX_VGPU_RENDERNODE") {
+        cmd.arg("--rendernode").arg(node);
+    } else if let Some(node) = default_render_node() {
+        cmd.arg("--rendernode").arg(node);
+    }
+    match log {
+        Some(f) => {
+            let err = f.try_clone().ok();
+            cmd.stdout(Stdio::from(f));
+            cmd.stderr(err.map(Stdio::from).unwrap_or_else(Stdio::null));
+        }
+        None => {
+            cmd.stdout(Stdio::null()).stderr(Stdio::null());
+        }
+    }
+    if cmd.spawn().is_err() {
+        return None;
+    }
+    // The socket is created before the first client connects; poll briefly so
+    // the guest never starts without a usable device.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if server_socket_alive(&path) {
+            return Some(path);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    None
+}
+
+/// Point the guest Mesa stack at the virtual GPU unless the caller already
+/// chose a driver. /dev/dri stays hidden; everything goes through the socket.
+pub fn install(rootfs: &Path) {
+    let have_icd = rootfs.join(VIRTIO_ICD.trim_start_matches('/')).exists();
+    if !have_icd {
+        return;
+    }
+    let Some(socket) = ensure_server() else { return };
+    let socket = socket.to_string_lossy().into_owned();
+    if std::env::var_os("VK_ICD_FILENAMES").is_none()
+        && std::env::var_os("VK_DRIVER_FILES").is_none()
+    {
+        std::env::set_var("VK_ICD_FILENAMES", VIRTIO_ICD);
+        std::env::set_var("VK_DRIVER_FILES", VIRTIO_ICD);
+    }
+    if std::env::var_os("VN_DEBUG").is_none() {
+        std::env::set_var("VN_DEBUG", "vtest");
+    }
+    if std::env::var_os("VTEST_SOCKET_NAME").is_none() {
+        std::env::set_var("VTEST_SOCKET_NAME", socket);
+    }
+    if std::env::var_os("GALLIUM_DRIVER").is_none() {
+        std::env::set_var("GALLIUM_DRIVER", "zink");
+    }
+    if std::env::var_os("MESA_LOADER_DRIVER_OVERRIDE").is_none() {
+        std::env::set_var("MESA_LOADER_DRIVER_OVERRIDE", "zink");
+    }
+}
+
+unsafe fn libc_syscall3(nr: u64, a: u64, b: u64, c: u64) -> i64 {
+    sys::raw::syscall3(nr, a, b, c)
+}

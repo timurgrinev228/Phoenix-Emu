@@ -4,6 +4,7 @@
 //! The AArch64 userland defaults to `~/phoenix` and is prepared on first use.
 
 mod lkm;
+mod vgpu;
 
 use decoder::decode_block;
 use ir::{CpuState, GuestVaddr};
@@ -1851,6 +1852,11 @@ fn main() {
             eprintln!("phoenix: {e}");
             std::process::exit(2);
         }
+    }
+    // Route Vulkan and OpenGL to the virtual GPU (Venus/zink over the vtest
+    // socket) and leave the host's render nodes alone.
+    if let Some(root) = std::env::var_os("PHOENIX_ROOTFS") {
+        vgpu::install(Path::new(&root));
     }
     if std::env::var_os(sys::exec::INSTALL_ENV).is_some()
         || sys::exec::is_installer_name(

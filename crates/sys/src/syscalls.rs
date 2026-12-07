@@ -527,6 +527,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         // fsync-adjacent durability hint; x86-64 and AArch64 share the ABI.
         g::SYNC_FILE_RANGE => Forward { host_nr: raw::SYS_SYNC_FILE_RANGE, name: "sync_file_range" },
         g::FALLOCATE => Forward { host_nr: raw::SYS_FALLOCATE, name: "fallocate" },
+        g::GETCPU => Forward { host_nr: raw::SYS_GETCPU, name: "getcpu" },
         g::FCHDIR => Forward { host_nr: raw::SYS_FCHDIR, name: "fchdir" },
         // AArch64 generic numbers for the fastfetch syscall set. Only the
         // trivial scalar calls can be forwarded 1:1; `pipe2` uses a different
@@ -1236,6 +1237,13 @@ fn passthrough_host_device(path: &[u8]) -> bool {
     path.starts_with(b"/dev/dri/") || path.starts_with(b"/dev/nvidia")
 }
 
+/// Render nodes reach the guest only when explicitly asked for. The virtual
+/// GPU owns Vulkan and GL by default, matching a machine with one discrete
+/// adapter rather than a chroot sharing the desktop's hardware.
+fn host_gpu_hidden(path: &[u8]) -> bool {
+    passthrough_host_device(path) && std::env::var_os("PHOENIX_HOST_GPU").is_none()
+}
+
 /// AArch64 and x86-64 swap the O_DIRECTORY/O_DIRECT bit values and place
 /// O_NOFOLLOW differently. glibc's `opendir` depends on O_DIRECTORY: without
 /// this translation fastfetch cannot enumerate /sys/class/drm and loses every
@@ -1267,6 +1275,12 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         Ok(s) => s,
         Err(_) => return -(EINVAL as i64),
     };
+    // The host GPU is not passed through by default. Vulkan/OpenGL reach it
+    // through the virtual Venus device; exposing render nodes would let Mesa
+    // bind the same hardware twice and pick the wrong enumeration order.
+    if host_gpu_hidden(cstr.to_bytes()) {
+        return -2; // ENOENT
+    }
     // The host /etc/ld.so.cache lists x86-64 libraries. When the AArch64
     // loader asks for a bare SONAME, resolving it through that cache yields
     // host stubs ("file too short"). Prefer the guest's AArch64 sysroot.

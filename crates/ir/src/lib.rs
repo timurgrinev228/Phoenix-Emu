@@ -417,6 +417,8 @@ pub enum IrOp {
     Fsqrt { vd: u8, vn: u8, size: u8 },
     /// FCVTZS: scalar FP to signed integer GPR.
     Fcvtzs { rd: RegIndex, vn: u8, size: u8, wide: bool, mode: u8 },
+    /// FCVTNU/FCVTAU/FCVTPU/FCVTMU/FCVTZU (FP scalar to unsigned GPR).
+    Fcvtus { rd: RegIndex, vn: u8, size: u8, wide: bool, mode: u8 },
     /// FCVTZU: scalar FP to unsigned integer GPR.
     Fcvtzu { rd: RegIndex, vn: u8, size: u8, wide: bool },
     /// FCVTZS/FCVTZU (fixed-point): scaled FP to integer.
@@ -511,6 +513,9 @@ pub enum IrOp {
     NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8 },
     /// FCVTZS/FCVTZU vector, fixed-point: FP lanes to integer lanes.
     NeonFcvtzFixed { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool, fbits: u8 },
+    /// FCVTZS/FCVTZU (vector, integer): per-lane FP to integer, no scaling.
+    /// `scalar` is the Dd/Sd form that writes only the low lane.
+    NeonFcvtzInt { vd: u8, vn: u8, elem_bytes: u8, q: bool, scalar: bool, unsigned: bool },
     /// SCVTF/UCVTF vector, fixed-point: integer lanes to FP lanes.
     NeonScvtfFixed { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool, fbits: u8 },
     /// SCVTF/UCVTF vector: integer lanes to same-width FP lanes.
@@ -691,6 +696,8 @@ pub mod syscalls {
     pub const MREMAP: u64 = 216;
     pub const LSEEK: u64 = 62;
     pub const GETRUSAGE: u64 = 165;
+    /// AArch64 `__NR_getcpu` (asm-generic; x86_64 uses 309).
+    pub const GETCPU: u64 = 168;
     pub const MSYNC: u64 = 227;
     pub const PROCESS_VM_READV: u64 = 270;
     pub const FUTEX: u64 = 98;

@@ -2610,6 +2610,18 @@ impl Emitter {
                 self.call_safe(&mut a)?;
                 self.store_reg(&mut a, *rd, rax)?;
             }
+            IrOp::Fcvtus { rd, vn, size, wide, mode } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                a.mov(rdi, qword_ptr(r14 + src))?;
+                let mut flags = 0u64;
+                if *size == 8 { flags |= 2; }
+                if *wide { flags |= 4; }
+                flags |= (*mode as u64) << 8;
+                a.mov(rsi, flags)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvt_int))?;
+                self.call_safe(&mut a)?;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
             IrOp::Fcvtzs { rd, vn, size, wide, mode } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
                 a.mov(rdi, qword_ptr(r14 + src))?;
@@ -3287,10 +3299,13 @@ impl Emitter {
                 }
             }
             IrOp::NeonFcvtzFixed { vd, vn, elem_bytes, q, unsigned, fbits } => {
-                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, *fbits, false)?;
+                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, *fbits, false, false)?;
+            }
+            IrOp::NeonFcvtzInt { vd, vn, elem_bytes, q, scalar, unsigned } => {
+                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, 0, false, *scalar)?;
             }
             IrOp::NeonScvtfFixed { vd, vn, elem_bytes, q, unsigned, fbits } => {
-                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, *fbits, true)?;
+                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, *fbits, true, false)?;
             }
             IrOp::NeonIntToFp { vd, vn, elem_bytes, q, unsigned } => {
                 a.mov(rdi, r14)?;
@@ -4277,13 +4292,14 @@ impl Emitter {
         unsigned: bool,
         fbits: u8,
         to_fp: bool,
+        scalar: bool,
     ) -> Result<(), JitError> {
         a.mov(rdi, r14)?;
         a.add(rdi, (CTX_VREGS + (vd as usize & 31) * 16) as i32)?;
         a.mov(rsi, r14)?;
         a.add(rsi, (CTX_VREGS + (vn as usize & 31) * 16) as i32)?;
         let flags = elem_bytes as u64 | ((q as u64) << 8) | ((unsigned as u64) << 16)
-            | ((fbits as u64) << 32);
+            | ((scalar as u64) << 24) | ((fbits as u64) << 32);
         a.mov(rdx, flags as i64)?;
         if to_fp {
             self.load_helper(a, core::mem::offset_of!(HostHelpers, phoenix_scvtf_fixed_vec))?;

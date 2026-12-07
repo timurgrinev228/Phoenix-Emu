@@ -764,13 +764,14 @@ pub extern "C" fn phoenix_fcvtz_fixed_vec(dst: *mut u8, src: *const u8, flags: u
     let elem = (flags & 0xFF) as usize;
     let q = (flags >> 8) & 1 != 0;
     let unsigned = (flags >> 16) & 1 != 0;
+    let scalar = (flags >> 24) & 1 != 0;
     let fbits = (flags >> 32) as i32;
     unsafe {
         let sv = core::slice::from_raw_parts(src, 16);
         let out = core::slice::from_raw_parts_mut(dst, 16);
         let scale = 2f64.powi(fbits);
         if elem == 8 {
-            let n = if q { 2 } else { 1 };
+            let n = if scalar { 1 } else if q { 2 } else { 1 };
             for i in 0..n {
                 let x = f64::from_le_bytes(sv[i*8..i*8+8].try_into().unwrap());
                 let y = x * scale;
@@ -779,14 +780,14 @@ pub extern "C" fn phoenix_fcvtz_fixed_vec(dst: *mut u8, src: *const u8, flags: u
             }
             if n == 1 { out[8..16].fill(0); }
         } else {
-            let n = if q { 4 } else { 2 };
+            let n = if scalar { 1 } else if q { 4 } else { 2 };
             for i in 0..n {
                 let x = f32::from_le_bytes(sv[i*4..i*4+4].try_into().unwrap());
                 let y = (x as f64) * scale;
                 let r: u32 = if unsigned { y.trunc() as u32 } else { (y.trunc() as i64) as u32 };
                 out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
             }
-            if n == 2 { out[8..16].fill(0); }
+            if n < 4 { out[n*4..16].fill(0); }
         }
     }
 }
