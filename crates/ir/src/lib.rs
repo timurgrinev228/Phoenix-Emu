@@ -488,6 +488,8 @@ pub enum IrOp {
     NeonFcvtzs { vd: u8, vn: u8, elem_bytes: u8 },
     /// UZP1: deinterleave even elements from two vectors.
     NeonUzp { vd: u8, vn: u8, vm: u8, elem_bytes: u8, q: bool, part: u8 },
+    /// ZIP1/ZIP2: interleave the lower or upper halves of two vectors.
+    NeonZip { vd: u8, vn: u8, vm: u8, elem_bytes: u8, q: bool, part: u8 },
     /// SMAX: lane-wise signed maximum of two vectors.
     NeonSmax { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// Vector lane-wise unsigned maximum/minimum.
@@ -663,6 +665,15 @@ pub mod syscalls {
     pub const CLOSE_RANGE: u64 = 436;
     /// AArch64 `__NR_sched_getaffinity` (asm-generic; x86_64 uses 204).
     pub const SCHED_GETAFFINITY: u64 = 123;
+    /// AArch64 `sched_*scheduler` / priority range. Qt's QThread::start probes
+    /// the range; -ENOSYS makes it warn and later abort in glibc's futex path.
+    pub const SCHED_SETPARAM: u64 = 118;
+    pub const SCHED_SETSCHEDULER: u64 = 119;
+    pub const SCHED_GETSCHEDULER: u64 = 120;
+    pub const SCHED_GETPARAM: u64 = 121;
+    pub const SCHED_GET_PRIORITY_MAX: u64 = 125;
+    pub const SCHED_GET_PRIORITY_MIN: u64 = 126;
+    pub const SCHED_RR_GET_INTERVAL: u64 = 127;
     /// AArch64 `__NR_readlinkat` (asm-generic; x86_64 uses 267).
     pub const READLINKAT: u64 = 78;
     /// AArch64 `getrusage` / `msync` / `process_vm_readv`.

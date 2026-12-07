@@ -2145,6 +2145,21 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             });
         }
     }
+    // ---- ZIP1 / ZIP2 (interleave lower/upper halves) ----------------------
+    {
+        let key = word & 0xBF20_FC00;
+        if key == 0x0E00_3800 || key == 0x0E00_7800 {
+            let size = field(word, 22, 0x3);
+            return Some(IrOp::NeonZip {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                vm: field(word, 16, 0x1F) as u8,
+                elem_bytes: 1u8 << size,
+                q: (word & 0x4000_0000) != 0,
+                part: if key == 0x0E00_7800 { 2 } else { 1 },
+            });
+        }
+    }
     // ---- REV64/REV32/REV16 Vd.<T>, Vn.<T> --------------------------------
     if (word & 0x9F20_FC00) == 0x0E20_0800 {
         let kind = if (word & 0x2000_0000) != 0 { 1 } else { 0 };
@@ -3302,6 +3317,9 @@ mod tests {
         assert!(matches!(d(0x4e031821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 1 }));
         assert!(matches!(d(0x4e431821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 2, q: true, part: 1 }));
         assert!(matches!(d(0x4e035821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 2 }));
+        // zip1 v2.2d, v2.2d, v3.2d; zip2 v2.4s, v2.4s, v3.4s
+        assert!(matches!(d(0x4ec33842), IrOp::NeonZip { vd: 2, vn: 2, vm: 3, elem_bytes: 8, q: true, part: 1 }));
+        assert!(matches!(d(0x4e837842), IrOp::NeonZip { vd: 2, vn: 2, vm: 3, elem_bytes: 4, q: true, part: 2 }));
         assert!(matches!(d(0x4fa698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 3, elem_bytes: 4 }));
         assert!(matches!(d(0x4fc698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 1, elem_bytes: 8 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));

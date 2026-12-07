@@ -665,9 +665,7 @@ impl Emitter {
     }
 
     fn call_helper_at(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
-        a.sub(rsp, 8i32)?;
         self.call_safe(a)?;
-        a.add(rsp, 8i32)?;
         Ok(())
     }
 
@@ -677,6 +675,11 @@ impl Emitter {
     /// call is free to destroy them. Saving them around the call keeps the
     /// guest register file intact; the 32-byte push keeps stack alignment.
     fn call_safe(&self, a: &mut CodeAssembler) -> Result<(), JitError> {
+        // Block entry has rsp%16 == 8 (the host call pushed its return
+        // address) and the prologue's six pushes keep it there. SysV wants
+        // rsp%16 == 0 at the call, so the 8-byte pad belongs here. Helpers
+        // using `movapd` to the stack faulted without it.
+        a.sub(rsp, 8i32)?;
         a.push(r8)?;
         a.push(r9)?;
         a.push(r10)?;
@@ -686,6 +689,7 @@ impl Emitter {
         a.pop(r10)?;
         a.pop(r9)?;
         a.pop(r8)?;
+        a.add(rsp, 8i32)?;
         Ok(())
     }
 
@@ -2381,6 +2385,18 @@ impl Emitter {
                 let flags = *elem_bytes as u64 | ((*q as u64) << 8) | ((*part as u64) << 16);
                 a.mov(rcx, flags as i64)?;
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_uzp))?;
+                self.call_safe(&mut a)?;
+            }
+            IrOp::NeonZip { vd, vn, vm, elem_bytes, q, part } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?;
+                a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?;
+                a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                let flags = *elem_bytes as u64 | ((*q as u64) << 8) | ((*part as u64) << 16);
+                a.mov(rcx, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_zip))?;
                 self.call_safe(&mut a)?;
             }
             IrOp::NeonSmax { vd, vn, vm, elem_bytes } => {

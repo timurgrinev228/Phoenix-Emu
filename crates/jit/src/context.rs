@@ -89,6 +89,20 @@ impl PcMap {
     pub fn get(&self, pc: &u64) -> Option<&BlockHandle> {
         self.map.get(pc)
     }
+
+    /// Forget the blocks whose start the predicate rejects and drop the
+    /// inline caches that may point at them.
+    pub fn retain(&mut self, mut keep: impl FnMut(&u64, &BlockHandle) -> bool) {
+        let before = self.map.len();
+        self.map.retain(|pc, handle| keep(pc, handle));
+        if self.map.len() != before {
+            let ctx = self.ctx.get();
+            if !ctx.is_null() {
+                // SAFETY: as `insert`; the caller holds `&mut Jit`.
+                unsafe { (*ctx).clear_icache() };
+            }
+        }
+    }
 }
 
 impl Deref for PcMap {
@@ -150,6 +164,7 @@ pub struct HostHelpers {
     pub phoenix_scvtf_fixed_vec: u64,
     pub phoenix_shrn: u64,
     pub phoenix_uzp: u64,
+    pub phoenix_zip: u64,
     pub phoenix_recip_estimate: u64,
     pub phoenix_vec_log_imm: u64,
 }
@@ -193,6 +208,7 @@ impl HostHelpers {
             phoenix_scvtf_fixed_vec: addr!(phoenix_scvtf_fixed_vec),
             phoenix_shrn: addr!(phoenix_shrn),
             phoenix_uzp: addr!(phoenix_uzp),
+            phoenix_zip: addr!(phoenix_zip),
             phoenix_recip_estimate: addr!(phoenix_recip_estimate),
             phoenix_vec_log_imm: addr!(phoenix_vec_log_imm),
         }
@@ -670,6 +686,32 @@ pub extern "C" fn phoenix_uzp(dst: *mut u8, vn: *const u8, vm: *const u8, flags:
             };
             let off = lane * elem;
             out[i * elem..i * elem + elem].copy_from_slice(&buf[off..off + elem]);
+        }
+        if !q {
+            out[8..16].fill(0);
+        }
+    }
+}
+
+#[no_mangle]
+/// ZIP1/ZIP2: interleave the lower or upper halves of two vectors.
+/// `flags` is elem_bytes | q << 8 | part << 16.
+pub extern "C" fn phoenix_zip(dst: *mut u8, vn: *const u8, vm: *const u8, flags: u64) {
+    let elem = (flags & 0xFF) as usize;
+    let q = (flags >> 8) & 1 != 0;
+    let part = (flags >> 16) & 0x3;
+    unsafe {
+        let a = core::slice::from_raw_parts(vn, 16);
+        let b = core::slice::from_raw_parts(vm, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let operand_lanes = 16 / elem;
+        let result_lanes = if q { 16 / elem } else { 8 / elem };
+        let offset = if part == 2 { operand_lanes / 2 } else { 0 };
+        for i in 0..result_lanes / 2 {
+            let lane = offset + i;
+            let off = lane * elem;
+            out[2 * i * elem..2 * i * elem + elem].copy_from_slice(&a[off..off + elem]);
+            out[(2 * i + 1) * elem..(2 * i + 2) * elem].copy_from_slice(&b[off..off + elem]);
         }
         if !q {
             out[8..16].fill(0);
