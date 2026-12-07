@@ -1902,7 +1902,8 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- USHR Vd.<T>, Vn.<T>, #imm -----------------------------------------
-    if (word & 0xFFE0_FC00) == 0x6F00_0400 || (word & 0xFFE0_FC00) == 0x6F40_0400 || (word & 0xFFE0_FC00) == 0x6F60_0400 {
+    if (word & 0xFFE0_FC00) == 0x6F00_0400 || (word & 0xFFE0_FC00) == 0x6F20_0400
+        || (word & 0xFFE0_FC00) == 0x6F40_0400 || (word & 0xFFE0_FC00) == 0x6F60_0400 {
         let immh = field(word, 19, 0xF);
         let elem_bytes = if immh & 8 != 0 { 8 } else if immh & 4 != 0 { 4 } else if immh & 2 != 0 { 2 } else { 1 };
         let immb = field(word, 16, 0x7);
@@ -3302,6 +3303,7 @@ mod tests {
         assert!(matches!(d(0x0ea0bc20), IrOp::NeonAddpB { vd: 0, vn: 1, vm: 0, lanes: 2 }));
         assert!(matches!(d(0x2ea1c001), IrOp::NeonUmlal { vd: 1, vn: 0, vm: 1, elem_bytes: 4, high: false, sub: false, acc: false }));
         assert!(matches!(d(0x6f510421), IrOp::NeonVshrImm { vd: 1, vn: 1, elem_bytes: 8, amount: 47 }));
+        assert!(matches!(d(0x6f280402), IrOp::NeonVshrImm { vd: 2, vn: 0, elem_bytes: 4, amount: 24 }));
         assert!(matches!(d(0x0ea12821), IrOp::NeonXtn { vd: 1, vn: 1, elem_bytes: 4, high: false }));
         assert!(matches!(d(0x0420e3e8), IrOp::CntB { rd: 8 }));
         assert!(matches!(d(0x38e86a6a), IrOp::LoadS32RegOff { rt: 10, base: 19, index: 8, size: 1, .. }));
