@@ -1079,6 +1079,16 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         return Some(IrOp::Adr { rd, target });
     }
 
+    // ---- PRFM/PRFUM: prefetch hints, architecturally a no-op ---------------
+    // Must be claimed before the generic load/store forms: size=11/opc=10
+    // overlaps the register-offset LDUR window.
+    {
+        let key = word & 0xFFC0_0000;
+        if key == 0xF880_0000 || key == 0xF8A0_0000 || key == 0xF980_0000 {
+            return Some(IrOp::Nop);
+        }
+    }
+
     // ---- LDR / STR (unsigned scaled immediate) -----------------------------
     // size 111 001 opc imm12 Rn Rt, with V (bit 26) == 0.
     if (word & 0x3F00_0000) == 0x3900_0000 {
@@ -3285,7 +3295,7 @@ mod tests {
         assert!(matches!(d(0x0f1f8421), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: false }));
         assert!(matches!(d(0x0f1f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: true }));
         assert!(matches!(d(0x0f3f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 4, q: false, shift: 1, round: true }));
-        println!("FRECPE -> {:?}", d(0x4ea1da26));
+        assert!(matches!(d(0xf8b46820), IrOp::Nop));
         assert!(matches!(d(0x6ee71c40), IrOp::NeonBitwise { vd: 0, vn: 2, vm: 7, op: 5 }));
         assert!(matches!(d(0x4e031821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 1 }));
         assert!(matches!(d(0x4e431821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 2, q: true, part: 1 }));
