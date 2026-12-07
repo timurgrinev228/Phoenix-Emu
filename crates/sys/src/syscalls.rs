@@ -576,6 +576,13 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::FCNTL => Translate { name: "fcntl" },
         g::CLOSE_RANGE => Forward { host_nr: raw::SYS_CLOSE_RANGE, name: "close_range" },
         g::SCHED_GETAFFINITY => Forward { host_nr: raw::SYS_SCHED_GETAFFINITY, name: "sched_getaffinity" },
+        g::SCHED_SETPARAM => Forward { host_nr: raw::SYS_SCHED_SETPARAM, name: "sched_setparam" },
+        g::SCHED_SETSCHEDULER => Forward { host_nr: raw::SYS_SCHED_SETSCHEDULER, name: "sched_setscheduler" },
+        g::SCHED_GETSCHEDULER => Forward { host_nr: raw::SYS_SCHED_GETSCHEDULER, name: "sched_getscheduler" },
+        g::SCHED_GETPARAM => Forward { host_nr: raw::SYS_SCHED_GETPARAM, name: "sched_getparam" },
+        g::SCHED_GET_PRIORITY_MAX => Forward { host_nr: raw::SYS_SCHED_GET_PRIORITY_MAX, name: "sched_get_priority_max" },
+        g::SCHED_GET_PRIORITY_MIN => Forward { host_nr: raw::SYS_SCHED_GET_PRIORITY_MIN, name: "sched_get_priority_min" },
+        g::SCHED_RR_GET_INTERVAL => Forward { host_nr: raw::SYS_SCHED_RR_GET_INTERVAL, name: "sched_rr_get_interval" },
         g::LSEEK => Forward { host_nr: raw::SYS_LSEEK, name: "lseek" },
         g::GETRUSAGE => Forward { host_nr: raw::SYS_GETRUSAGE, name: "getrusage" },
         g::MSYNC => Forward { host_nr: raw::SYS_MSYNC, name: "msync" },
@@ -2119,6 +2126,22 @@ unsafe fn handle_futex(a: &[u64; 6]) -> i64 {
     if trace && is_main && matches!(cmd, 0 | 6 | 9) {
         eprintln!("[futex] tid {tid} op {op} addr {:#x} ret {ret}", a[0]);
     }
+    if ret < 0 && std::env::var_os("PHOENIX_STATS").is_some() {
+        let errno = -ret as i32;
+        // EAGAIN, EINTR and ETIMEDOUT are the expected futex outcomes.
+        if !matches!(errno, 11 | 4 | 110 | 22) {
+            eprintln!(
+                "[futex] unexpected errno {errno} op {op} addr {:#x} val {:#x} arg {:#x} timeout {:#x}",
+                a[0],
+                unsafe { core::ptr::read_volatile(a[0] as *const u32) },
+                a[2],
+                a[3]
+            );
+        }
+        if errno == 22 {
+            eprintln!("[futex] EINVAL op {op} addr {:#x} arg {:#x} timeout {:#x}", a[0], a[2], a[3]);
+        }
+    }
     ret
 }
 
@@ -2176,6 +2199,7 @@ unsafe fn handle_brk(request: u64) -> i64 {
 const CLONE_VM: u64 = 0x0010_0000;
 const CLONE_VFORK: u64 = 0x0000_4000;
 const CLONE_SETTLS: u64 = 0x0008_0000;
+const CLONE_CLEAR_SIGHAND: u64 = 0x1_0000_0000;
 
 fn host_clone_flags(flags: u64) -> u64 {
     flags & !(CLONE_VFORK | CLONE_SETTLS)
@@ -2320,6 +2344,20 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     // A host thread with CLONE_VM has its own TCB, but a vfork child must
     // suspend the parent until it execs/exits. Use the real kernel vfork for
     // that path below; the thread emulation is only for ordinary CLONE_VM.
+    if std::env::var_os("PHOENIX_STATS").is_some() && args.flags & CLONE_VFORK != 0 {
+        let ctx = crate::state::current_context();
+        let pc = if ctx.is_null() { 0 } else { unsafe { (*ctx).pc } };
+        eprintln!(
+            "[clone3] vfork flags={:#x} guest_pc={:#x} stack={:#x}",
+            args.flags, pc, args.stack
+        );
+    }
+    // `CLONE_CLEAR_SIGHAND` resets every host signal disposition in the
+    // child to SIG_DFL, including phoenix's SIGSEGV/SIGILL/SIGBUS handlers
+    // that turn JIT faults into guest signals. Without them, a posix_spawn
+    // child that faults dies untranslated and looks like a crash. Keep the
+    // handlers; the guest's own dispositions are emulated on top of them.
+    args.flags &= !CLONE_CLEAR_SIGHAND;
     if args.flags & CLONE_VM != 0 && args.flags & CLONE_VFORK == 0 {
         if let Some(spawn) = crate::state::clone_thread_fn() {
             let parent = crate::state::current_context();

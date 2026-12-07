@@ -183,6 +183,30 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
                 return -2; // ENOENT
             }
         }
+        Some(root) => {
+            // A bare name: dpkg and other tools execvp() helper programs such
+            // as `rm` and `dpkg-split`. The host kernel does not search PATH,
+            // so look in the guest's standard directories. Resolving inside
+            // the rootfs keeps host x86 tools out of the guest.
+            let mut found = None;
+            for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin", "/usr/local/bin"] {
+                let candidate = std::path::Path::new(&root)
+                    .join(dir.trim_start_matches('/'))
+                    .join(&guest_path);
+                if candidate.is_file() {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            match found {
+                Some(candidate) => {
+                    let mut bytes = candidate.to_string_lossy().as_bytes().to_vec();
+                    bytes.push(0);
+                    bytes
+                }
+                None => return -2, // ENOENT
+            }
+        }
         _ => path.clone(),
     };
 
@@ -313,6 +337,16 @@ pub unsafe fn handle_exec(ctx: *mut ir::CpuState, is_execveat: bool) -> i64 {
     }
     if install_root {
         new_env.push(std::ffi::CString::new(format!("{INSTALL_ENV}=1")).unwrap());
+    }
+    // The re-exec has no `--rootfs` argument: carry the selected rootfs in
+    // the environment so the child translates the same tree.
+    if let Some(root) = std::env::var_os("PHOENIX_ROOTFS") {
+        if let Ok(item) = std::ffi::CString::new(format!(
+            "PHOENIX_ROOTFS={}",
+            root.to_string_lossy()
+        )) {
+            new_env.push(item);
+        }
     }
     new_env.push(std::ffi::CString::new(argv_env).unwrap());
     new_env.push(std::ffi::CString::new(envp_env).unwrap());
