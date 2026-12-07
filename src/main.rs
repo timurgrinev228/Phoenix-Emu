@@ -170,16 +170,19 @@ fn parse_args() -> Result<Options, String> {
     let mut positional = Vec::<String>::new();
 
     while let Some(arg) = raw.next() {
-        // Everything after `--` belongs to the guest, even flags.
-        if arg == "--" {
-            positional.extend(raw);
-            break;
-        }
         // Once the guest program is known, every following token is its
-        // argument, including `--help`, `-h` and flags phoenix also knows.
+        // argument, including `--help`, `-h`, `--` and flags phoenix also
+        // knows. In particular `--` must reach the guest: dpkg maintainer
+        // scripts pass it to dpkg-maintscript-helper, and swallowing it
+        // made every conffile migration fail with "missing arguments".
         if !positional.is_empty() {
             positional.push(arg);
             continue;
+        }
+        // Everything after phoenix's own `--` belongs to the guest.
+        if arg == "--" {
+            positional.extend(raw);
+            break;
         }
         match arg.as_str() {
             "--cores" => {

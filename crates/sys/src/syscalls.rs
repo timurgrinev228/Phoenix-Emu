@@ -526,6 +526,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::CHDIR => Translate { name: "chdir" },
         // fsync-adjacent durability hint; x86-64 and AArch64 share the ABI.
         g::SYNC_FILE_RANGE => Forward { host_nr: raw::SYS_SYNC_FILE_RANGE, name: "sync_file_range" },
+        g::FALLOCATE => Forward { host_nr: raw::SYS_FALLOCATE, name: "fallocate" },
         g::FCHDIR => Forward { host_nr: raw::SYS_FCHDIR, name: "fchdir" },
         // AArch64 generic numbers for the fastfetch syscall set. Only the
         // trivial scalar calls can be forwarded 1:1; `pipe2` uses a different
@@ -2474,6 +2475,17 @@ fn log_unsupported(nr: u64) {
 
 #[inline]
 fn log_unsupported_name(nr: u64, name: &str) {
+    // One line per missing number: Mesa probes a syscall in a retry loop and
+    // the unthrottled message produced millions of lines per second.
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LOGGED: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+    let word = (nr / 64) as usize;
+    let bit = 1u64 << (nr % 64);
+    if word < LOGGED.len() {
+        if LOGGED[word].fetch_or(bit, Ordering::Relaxed) & bit != 0 {
+            return;
+        }
+    }
     let msg = alloc::format!("phoenix-emu-sys: unsupported guest syscall {name} (#{nr}) -> -ENOSYS\n");
     state::log_bytes(msg.as_bytes());
 }

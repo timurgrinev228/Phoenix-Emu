@@ -40,6 +40,7 @@ pub const SYS_IOCTL: u64 = 16;
 pub const SYS_FCNTL: u64 = 72;
 pub const SYS_CLOSE_RANGE: u64 = 436;
 pub const SYS_SCHED_GETAFFINITY: u64 = 204;
+pub const SYS_FALLOCATE: u64 = 285;
 pub const SYS_SCHED_SETPARAM: u64 = 142;
 pub const SYS_SCHED_GETPARAM: u64 = 143;
 pub const SYS_SCHED_SETSCHEDULER: u64 = 144;

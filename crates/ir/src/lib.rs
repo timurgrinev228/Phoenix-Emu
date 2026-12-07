@@ -648,6 +648,8 @@ pub mod syscalls {
     /// AArch64 `chdir`/`fchdir` (asm-generic; x86_64 uses 80/81).
     pub const CHDIR: u64 = 49;
     pub const SYNC_FILE_RANGE: u64 = 84;
+    /// AArch64 `__NR_fallocate` (asm-generic; x86_64 uses 285).
+    pub const FALLOCATE: u64 = 47;
     pub const FCHDIR: u64 = 50;
     pub const MMAP: u64 = 222;
     pub const MPROTECT: u64 = 226;
