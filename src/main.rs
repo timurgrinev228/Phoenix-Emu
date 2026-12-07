@@ -67,6 +67,9 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
 static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
+/// Guest address ranges whose executable contents changed. Applied between
+/// blocks, because code memory cannot be freed while a block runs.
+static PENDING_RANGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 /// Serialize block compilation across guest threads: one PC must never be
 /// decoded/compiled concurrently by the parent and a clone child.
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
@@ -137,6 +140,25 @@ fn write_trace(args: core::fmt::Arguments<'_>) {
     }
 }
 
+/// Guest code probes CPU features by faulting on purpose (fastfetch does).
+/// Their children die by SIGSEGV; the host then writes a multi-gigabyte core
+/// of the emulator's address space, which took ~12 s per probe. The guest
+/// keeps its own core limit semantics if it asks, but the default is none.
+fn disable_core_dumps() {
+    #[repr(C)]
+    struct RLimit {
+        cur: u64,
+        max: u64,
+    }
+    let limit = RLimit { cur: 0, max: 0 };
+    if std::env::var_os("PHOENIX_CORE").is_some() {
+        return;
+    }
+    unsafe {
+        sys::raw::syscall2(160, 4, &limit as *const RLimit as u64); // setrlimit(RLIMIT_CORE)
+    }
+}
+
 fn parse_args() -> Result<Options, String> {
     let mut raw = std::env::args_os().skip(1).map(|s| s.to_string_lossy().into_owned());
     let mut cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -152,6 +174,12 @@ fn parse_args() -> Result<Options, String> {
         if arg == "--" {
             positional.extend(raw);
             break;
+        }
+        // Once the guest program is known, every following token is its
+        // argument, including `--help`, `-h` and flags phoenix also knows.
+        if !positional.is_empty() {
+            positional.push(arg);
+            continue;
         }
         match arg.as_str() {
             "--cores" => {
@@ -582,11 +610,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                 ctx.pending_signal = 0;
             }
         }
-        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel)
-            && std::env::var_os("PHOENIX_NO_INVALIDATE").is_none()
-        {
-            jit.invalidate_all();
-        }
+        drain_pending_invalidations(jit);
         if jit.lookup(ctx.pc).is_none() && !jit.has_translator(ctx.pc) {
             // A guest signal handler or a clone child may start at a PC that
             // was never reached by normal dispatch; compile it here.
@@ -901,6 +925,24 @@ fn disable_guest_aslr() {
     }
 }
 
+fn drain_pending_invalidations(jit: &mut Jit) {
+    if std::env::var_os("PHOENIX_NO_INVALIDATE").is_some() {
+        PENDING_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        PENDING_INVALIDATE.store(false, Ordering::Release);
+        return;
+    }
+    let ranges: Vec<(u64, u64)> = {
+        let mut pending = PENDING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+        core::mem::take(&mut *pending)
+    };
+    for (lo, hi) in ranges {
+        jit.invalidate_range(lo, hi);
+    }
+    if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
+        jit.invalidate_all();
+    }
+}
+
 unsafe fn libc_syscall4(nr: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
     let ret: isize;
     core::arch::asm!(
@@ -940,12 +982,35 @@ pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
         let result = dispatch(ctx, nr);
         trace!("syscall #{nr} -> {result}");
         // AArch64 mmap/mremap/mprotect/munmap can change or publish guest
-        // executable bytes. JIT blocks compiled from the previous contents
-        // would be stale, so flush them after a successful mapping change.
-        if result >= 0 && matches!(nr, 215 | 216 | 222 | 226) {
-            // Cannot free code while the calling JIT block is still on the
-            // host stack; the dispatch loop applies the flush after it exits.
-            PENDING_INVALIDATE.store(true, Ordering::Release);
+        // executable bytes. Only the affected ranges are dropped: an
+        // anonymous mmap at a fresh address cannot overlap compiled code,
+        // and mprotecting data executable is the JIT publishing new code.
+        if result >= 0 {
+            let a0 = args[0];
+            let a1 = args[1];
+            let mut range = None;
+            match nr {
+                215 => range = Some((a0, a0.saturating_add(a1))), // munmap
+                216 => range = Some((a0, a0.saturating_add(a1))), // mremap
+                222 => {
+                    // mmap: only MAP_FIXED (0x10) can replace live code.
+                    if args[3] & 0x10 != 0 {
+                        range = Some((a0, a0.saturating_add(a1)));
+                    }
+                }
+                226 => {
+                    // mprotect: only permission changes to executable.
+                    if args[2] & 0x4 != 0 {
+                        range = Some((a0, a0.saturating_add(a1)));
+                    }
+                }
+                _ => {}
+            }
+            if let Some((lo, hi)) = range {
+                if hi > lo {
+                    PENDING_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((lo, hi));
+                }
+            }
         }
         result
     }
@@ -1360,11 +1425,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         }
         trace_block!("block {at:#x}: enter");
         let reason = jit.enter(state);
-        if PENDING_INVALIDATE.swap(false, Ordering::AcqRel)
-            && std::env::var_os("PHOENIX_NO_INVALIDATE").is_none()
-        {
-            jit.invalidate_all();
-        }
+        drain_pending_invalidations(jit);
         // Publish the exit PC *before* a deferred signal builds its frame.
         // BlockEnd/Miss carry the next PC in the payload and leave CpuState.pc
         // pointing at the block start; saving that PC in the frame made
@@ -1757,6 +1818,7 @@ fn main() {
         }
     }
     disable_guest_aslr();
+    disable_core_dumps();
     // Resolve native Wayland/graphics symbols once at startup via the thunk
     // table; guest programs can be bound to these addresses by the bridge.
     host_thunks();
