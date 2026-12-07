@@ -125,12 +125,13 @@ pub fn install(rootfs: &Path) {
     }
     let Some(socket) = ensure_server() else { return };
     let socket = socket.to_string_lossy().into_owned();
-    if std::env::var_os("VK_ICD_FILENAMES").is_none()
-        && std::env::var_os("VK_DRIVER_FILES").is_none()
-    {
-        std::env::set_var("VK_ICD_FILENAMES", VIRTIO_ICD);
-        std::env::set_var("VK_DRIVER_FILES", VIRTIO_ICD);
-    }
+    // The virtual GPU is the only Vulkan provider on purpose. Drop loader
+    // filters inherited from an experiment (VK_LOADER_DRIVERS_SELECT=lvp*
+    // makes the loader discard virtio_icd.json), and pin the ICD even if a
+    // stale VK_DRIVER_FILES points at a host driver.
+    std::env::remove_var("VK_LOADER_DRIVERS_SELECT");
+    std::env::set_var("VK_ICD_FILENAMES", VIRTIO_ICD);
+    std::env::set_var("VK_DRIVER_FILES", VIRTIO_ICD);
     if std::env::var_os("VN_DEBUG").is_none() {
         std::env::set_var("VN_DEBUG", "vtest");
     }
