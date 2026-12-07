@@ -10,6 +10,22 @@ use alloc::vec::Vec;
 
 pub type GuestVaddr = u64;
 pub type HostVaddr = u64;
+
+/// `AT_HWCAP` advertised to AArch64 guests: FP, ASIMD, LSE atomics, FP16,
+/// CPUID, RDM, JSCVT, FCMA, LRCPC, DCPOP, ASIMDDP, SVE, ASIMDFHM, DIT,
+/// USCAT, ILRCPC, FLAGM, SB and PACA. Crypto extensions stay clear until
+/// the JIT decodes them, so libraries take their portable C paths instead
+/// of faulting on `sha1h`/`aese`. `PHOENIX_NO_SVE` also clears the SVE bit.
+pub const GUEST_HWCAP1: u64 = 0x0000_0001_2fd1_ff03;
+
+/// `AT_HWCAP2` advertised to AArch64 guests (qemu-aarch64 CPU identity).
+pub const GUEST_HWCAP2: u64 = 0x0000_bff4_7fc7_7fff;
+
+/// The same capabilities as `/proc/cpuinfo` feature tokens. Must only list
+/// what the decoder implements: libgcrypt parses this file and switches to
+/// ARMv8 crypto assembly behind our back when `sha1`/`aes` appear here.
+pub const GUEST_CPUINFO_FLAGS: &str =
+    "fp asimd atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop";
 /// 0..=30 = X0..X30, 31 = XZR, 32 = SP. Memory bases and ADD/SUB operands in
 /// which AArch64 encoding 31 means SP are mapped to 32 by the decoder.
 pub type RegIndex = u8;

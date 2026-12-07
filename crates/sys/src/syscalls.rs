@@ -224,7 +224,7 @@ fn synthetic_procfs(path: &str) -> Option<Vec<u8>> {
     let text = match path {
         "/proc/version" => "Linux version 0.0.0-phoenix-emu\n".to_string(),
         "/proc/cpuinfo" => {
-            let flags = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb";
+            let flags = ir::GUEST_CPUINFO_FLAGS;
             let mut out = String::new();
             for cpu in 0..16 {
                 out.push_str(&format!(
@@ -311,7 +311,7 @@ fn virtual_cpuinfo() -> Vec<u8> {
         )
     };
     let freq = if freq.is_empty() { "3750".to_string() } else { freq };
-    let flags = "fp asimd evtstrm aes pmull sha1 sha2 crc32 atomics fphp asimdhp cpuid asimdrdm jscvt fcma lrcpc dcpop sha3 sm3 sm4 asimddp sha512 sve asimdfhm dit uscat ilrcpc flagm ssbs sb";
+    let flags = ir::GUEST_CPUINFO_FLAGS;
     let mut out = String::new();
     for cpu in 0..count {
         let topology = String::new();

@@ -1167,12 +1167,12 @@ fn setup_stack(
         // SVE emitter. AppImages opt out via PHOENIX_NO_SVE so glibc's IFUNC
         // resolvers pick the NEON memcpy/memchr paths instead of `ld1b z0.b`.
         (16, if std::env::var_os("PHOENIX_NO_SVE").is_some() {
-            0x0000_0001_2fd1_ff03 & !(1 << 22)
+            ir::GUEST_HWCAP1 & !(1 << 22)
         } else {
-            0x0000_0001_2fd1_ff03
+            ir::GUEST_HWCAP1
         }), // AT_HWCAP: no crypto, qemu-compatible baseline
         (25, random_addr),
-        (26, 0x0000_bff4_7fc7_7fff), // AT_HWCAP2: full qemu-aarch64 identity
+        (26, ir::GUEST_HWCAP2), // AT_HWCAP2: full qemu-aarch64 identity
         (31, argv_addrs[0]), // AT_EXECFN: program name used by ld.so
         (0, 0),
     ];
