@@ -82,6 +82,7 @@ fn ensure_server() -> Option<PathBuf> {
     let mut cmd = Command::new(&server);
     cmd.arg("--venus")
         .arg("--no-fork")
+        .arg("--multi-clients")
         .arg("--socket-path")
         .arg(&path)
         .stdin(Stdio::null());
