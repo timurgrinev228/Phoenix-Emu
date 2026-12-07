@@ -350,15 +350,12 @@ fn rootfs_path(path: &[u8], _write: bool) -> Vec<u8> {
         return path.to_vec();
     }
     let candidate = root.join(guest.trim_start_matches('/'));
-    // Shared objects must never fall through to the host's x86-64 /lib:
-    // the guest loader probes many candidate names that do not exist in the
-    // rootfs, and finding a host ELF there aborts with "wrong ELF class".
-    // An aarch64 rootfs owns the whole library namespace.
-    let library = guest.starts_with("/lib/") || guest.starts_with("/usr/lib/")
-        || guest.ends_with(".so") || guest.contains(".so.");
-    if !write && !candidate.exists() && !library {
-        return path.to_vec();
-    }
+    // The overlay prefixes belong to the rootfs even when a file is missing:
+    // falling through to the host made `stat("/usr/share/locale/fa")` succeed
+    // against CachyOS while `open(..., O_CREAT)` wrote to the rootfs, so dpkg
+    // skipped creating the directory and then failed with ENOENT. Shared
+    // objects stay rootfs-owned as well, or the loader would pick up an
+    // x86-64 host ELF and abort with "wrong ELF class".
     let mut out = candidate.to_string_lossy().as_bytes().to_vec();
     out.push(0);
     out
@@ -604,6 +601,9 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::GETPID => Forward { host_nr: raw::SYS_GETPID, name: "getpid" },
         g::TGKILL => Translate { name: "tgkill" },
         g::SETSID => Forward { host_nr: raw::SYS_SETSID, name: "setsid" },
+        g::SETPGID => Forward { host_nr: raw::SYS_SETPGID, name: "setpgid" },
+        g::GETPGID => Forward { host_nr: raw::SYS_GETPGID, name: "getpgid" },
+        g::GETSID => Forward { host_nr: raw::SYS_GETSID, name: "getsid" },
         g::GETTID => Forward { host_nr: raw::SYS_GETTID, name: "gettid" },
         g::CLOCK_GETTIME => Forward { host_nr: raw::SYS_CLOCK_GETTIME, name: "clock_gettime" },
         g::GETRANDOM => Forward { host_nr: raw::SYS_GETRANDOM, name: "getrandom" },

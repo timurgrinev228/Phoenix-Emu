@@ -669,6 +669,12 @@ pub mod syscalls {
     pub const EVENTFD2: u64 = 19;
     pub const TGKILL: u64 = 131;
     pub const SETSID: u64 = 157;
+    /// AArch64 process-group syscalls. There is no `getpgrp`; glibc uses
+    /// `getpgid(0)`, and bash fails to initialise job control when it is
+    /// missing (libc6's preinst aborts with ENOSYS).
+    pub const SETPGID: u64 = 154;
+    pub const GETPGID: u64 = 155;
+    pub const GETSID: u64 = 156;
     pub const MREMAP: u64 = 216;
     pub const LSEEK: u64 = 62;
     pub const GETRUSAGE: u64 = 165;

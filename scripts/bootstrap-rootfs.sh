@@ -71,7 +71,13 @@ xz -dc "$work/Packages.xz" > "$work/Packages"
 
 # fish and fastfetch are the two guests the quick start runs. fish-common
 # carries the fish function library; the pcre2/yyjson sonames are shared.
-packages="fish fish-common libpcre2-8-0 libpcre2-32-0 libyyjson0 fastfetch"
+# The rest are the pieces apt and dpkg maintainer scripts expect but a bare
+# Ubuntu base may not carry after a partial re-unpack: a POSIX shell to run
+# preinst/postinst (`/bin/sh`), sed/grep for their version checks, tar for
+# dpkg-deb extraction, and the compressors apt uses for package indexes.
+packages="fish fish-common libpcre2-8-0 libpcre2-32-0 libyyjson0 fastfetch \
+    base-files bash dash coreutils sed grep tar gzip xz-utils diffutils \
+    debianutils"
 
 python3 - "$work/Packages" "$packages" > "$work/paths" <<'PY'
 import re
@@ -108,6 +114,13 @@ fi
 
 mkdir -p "$ROOTFS/home" "$ROOTFS/root" "$ROOTFS/tmp" "$ROOTFS/run"
 chmod 1777 "$ROOTFS/tmp"
+
+# dpkg maintainer scripts run through #!/bin/sh. Ubuntu base ships dash, but
+# a partial/mixed unpack can leave the symlink missing and every preinst then
+# dies with "ELF load failed: No such file or directory".
+if [ ! -e "$ROOTFS/bin/sh" ] && [ ! -e "$ROOTFS/usr/bin/sh" ]; then
+    ln -sf dash "$ROOTFS/usr/bin/sh"
+fi
 
 for exe in usr/bin/fish usr/bin/fastfetch; do
     if [ ! -x "$ROOTFS/$exe" ]; then
