@@ -325,10 +325,12 @@ fn virtual_cpuinfo() -> Vec<u8> {
 /// A real host disk is identified by its source device, never by where it
 /// happens to be mounted. Root is kept even when overlay/btrfs backs it;
 /// Bedrock strata duplicates and pseudo filesystems are dropped.
-/// Overlay mapping. Reads check the rootfs first and fall back to the host;
-/// writes always land in the rootfs. Host namespaces and user files stay on
-/// the host, so hardware passthrough and paneer's config keep working.
-fn rootfs_path(path: &[u8], write: bool) -> Vec<u8> {
+/// Overlay mapping. The rootfs owns `/bin`, `/usr`, `/lib`, `/etc`, `/var`,
+/// `/opt`, `/root` and `/srv`; a missing path there is reported as missing
+/// rather than borrowed from the host, or stat and open disagree while dpkg
+/// creates directories. Host namespaces and user files stay on the host, so
+/// hardware passthrough and paneer's config keep working.
+fn rootfs_path(path: &[u8], _write: bool) -> Vec<u8> {
     let guest = String::from_utf8_lossy(path).trim_end_matches('\0').to_string();
     let Some(root) = std::env::var_os("PHOENIX_ROOTFS") else { return path.to_vec() };
     let root = PathBuf::from(root);
