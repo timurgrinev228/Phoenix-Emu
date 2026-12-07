@@ -352,7 +352,7 @@ pub enum IrOp {
     /// NEON bitwise EOR/AND/ORR on 128-bit vectors.
     NeonBitwise { vd: u8, vn: u8, vm: u8, op: u8 },
     /// SHRN: shift right and narrow vector elements.
-    NeonShrn { vd: u8, vn: u8, shift: u8, immh: u8 },
+    NeonShrn { vd: u8, vn: u8, elem_bytes: u8, q: bool, shift: u8, round: bool },
     /// ADDHN/SUBHN: add/subtract vectors then narrow the results.
     NeonAddhn { vd: u8, vn: u8, vm: u8, immh: u8, sub: bool },
     /// Vector compare-equal: Vd = (Vn == Vm) ? 0xff.. : 0.

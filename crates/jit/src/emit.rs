@@ -3387,33 +3387,17 @@ impl Emitter {
                 a.movq(xmm0, xmm0)?;
                 a.movdqu(xmmword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
             }
-            IrOp::NeonShrn { vd, vn, shift, immh } => {
-                a.movdqu(xmm0, slot(*vn))?;
-                match *immh {
-                    1 => {
-                        a.psrlw(xmm0, *shift as u32)?;
-                        a.mov(rax, 0x00ff00ff00ff00ffu64)?;
-                        a.movq(xmm2, rax)?;
-                        a.punpcklqdq(xmm2, xmm2)?; // replicate mask into both halves
-                        a.pand(xmm0, xmm2)?;
-                        a.pxor(xmm1, xmm1)?;
-                        a.packuswb(xmm0, xmm1)?;
-                        a.movdqu(xmmword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
-                    }
-                    2 => {
-                        a.psrld(xmm0, *shift as u32)?;
-                        a.pxor(xmm1, xmm1)?;
-                        a.packusdw(xmm0, xmm1)?;
-                        a.movdqu(xmmword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
-                    }
-                    _ => {
-                        a.psrlq(xmm0, *shift as u32)?;
-                        a.shufps(xmm0, xmm0, 0x58u32)?;
-                        a.movq(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16) as i32), xmm0)?;
-                    }
-                }
-            }
-            IrOp::NeonBitwise { vd, vn, vm, op } => {
+            IrOp::NeonShrn { vd, vn, elem_bytes, q, shift, round } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?;
+                a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                let flags = *elem_bytes as u64 | ((*q as u64) << 8)
+                    | ((*shift as u64) << 16) | ((*round as u64) << 24);
+                a.mov(rdx, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_shrn))?;
+                self.call_safe(&mut a)?;
+            }            IrOp::NeonBitwise { vd, vn, vm, op } => {
                 a.movdqu(xmm0, slot(*vn))?;
                 a.movdqu(xmm1, slot(*vm))?;
                 match *op {

@@ -2417,17 +2417,30 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
 
-    // ---- SHRN Vd.<T>, Vn.<T2>, #shift -------------------------------------
-    if (word & 0xFF1F_C400) == 0x0F0C_8400 {
+    // ---- SHRN / RSHRN Vd.<T>, Vn.<T2>, #shift -----------------------------
+    // Bit 11 selects the rounding variant. The highest set bit of immh picks
+    // the destination width; immh:immb encodes the shift as 2*width - imm.
+    if (word & 0x8F00_8400) == 0x0F00_8400 {
         let immh = field(word, 19, 0xF);
-        let immb = field(word, 16, 0xF);
-        if matches!(immh, 1 | 2 | 4) {
-            return Some(IrOp::NeonShrn {
-                vd: (word & 0x1F) as u8,
-                vn: field(word, 5, 0x1F) as u8,
-                shift: ((16u32 << (immh - 1)) - immb) as u8,
-                immh: immh as u8,
-            });
+        let dest_bits = match immh {
+            0 => 0,
+            1 => 8u32,
+            2 | 3 => 16,
+            _ => 32,
+        };
+        if dest_bits != 0 {
+            let combined = ((word >> 16) & 0x7F) as u32;
+            let shift = 2 * dest_bits - combined;
+            if shift >= 1 && shift <= dest_bits {
+                return Some(IrOp::NeonShrn {
+                    vd: (word & 0x1F) as u8,
+                    vn: field(word, 5, 0x1F) as u8,
+                    elem_bytes: (dest_bits / 8) as u8,
+                    q: (word & 0x4000_0000) != 0,
+                    shift: shift as u8,
+                    round: (word & 0x0000_0800) != 0,
+                });
+            }
         }
     }
 
@@ -3259,6 +3272,9 @@ mod tests {
         assert!(matches!(d(0x4cdf25f4), IrOp::NeonLd1Multi { vt: 20, count: 4, elem_bytes: 16, post: true, .. }));
         assert!(matches!(d(0x4ddfc180), IrOp::NeonLd1R { vt: 0, elem_bytes: 1, post: true, .. }));
         assert!(matches!(d(0x0f809020), IrOp::NeonFmulElem { vd: 0, vn: 1, vm: 0, lane: 0, elem_bytes: 4 }));
+        assert!(matches!(d(0x0f1f8421), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: false }));
+        assert!(matches!(d(0x0f1f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: true }));
+        assert!(matches!(d(0x0f3f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 4, q: false, shift: 1, round: true }));
         assert!(matches!(d(0x4fa698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 3, elem_bytes: 4 }));
         assert!(matches!(d(0x4fc698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 1, elem_bytes: 8 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));

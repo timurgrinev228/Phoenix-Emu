@@ -148,6 +148,7 @@ pub struct HostHelpers {
     pub phoenix_int_to_fp: u64,
     pub phoenix_fcvtz_fixed_vec: u64,
     pub phoenix_scvtf_fixed_vec: u64,
+    pub phoenix_shrn: u64,
 }
 
 impl HostHelpers {
@@ -187,6 +188,7 @@ impl HostHelpers {
             phoenix_int_to_fp: addr!(phoenix_int_to_fp),
             phoenix_fcvtz_fixed_vec: addr!(phoenix_fcvtz_fixed_vec),
             phoenix_scvtf_fixed_vec: addr!(phoenix_scvtf_fixed_vec),
+            phoenix_shrn: addr!(phoenix_shrn),
         }
     }
 }
@@ -564,6 +566,38 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
 
 
 
+
+
+#[no_mangle]
+/// SHRN/RSHRN: arithmetic shift right and narrow each lane to half width.
+/// `flags` is dest_bytes | q << 8 | shift << 16 | round << 24.
+pub extern "C" fn phoenix_shrn(dst: *mut u8, src: *const u8, flags: u64) {
+    let dest = (flags & 0xFF) as usize;
+    let q = (flags >> 8) & 1 != 0;
+    let shift = ((flags >> 16) & 0xFF) as u32;
+    let round = (flags >> 24) & 1 != 0;
+    unsafe {
+        let sv = core::slice::from_raw_parts(src, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let src_bytes = dest * 2;
+        let n = if q { 16 / dest } else { 8 / dest };
+        let mask: u128 = if dest == 8 { 0xFF } else if dest == 2 { 0xFFFF } else { 0xFFFF_FFFF };
+        for i in 0..n {
+            let raw = &sv[i * src_bytes..i * src_bytes + src_bytes];
+            let v: i128 = if src_bytes == 2 {
+                i16::from_le_bytes(raw.try_into().unwrap()) as i128
+            } else if src_bytes == 4 {
+                i32::from_le_bytes(raw.try_into().unwrap()) as i128
+            } else {
+                i64::from_le_bytes(raw.try_into().unwrap()) as i128
+            };
+            let r = if round { (v + (1i128 << (shift - 1))) >> shift } else { v >> shift };
+            let r = (r as u128) & mask;
+            out[i * dest..i * dest + dest].copy_from_slice(&r.to_le_bytes()[..dest]);
+        }
+        for b in out.iter_mut().skip(n * dest) { *b = 0; }
+    }
+}
 
 #[no_mangle]
 /// FCVTZS/FCVTZU vector fixed-point. `flags` is
