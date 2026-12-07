@@ -3275,6 +3275,7 @@ mod tests {
         assert!(matches!(d(0x0f1f8421), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: false }));
         assert!(matches!(d(0x0f1f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: true }));
         assert!(matches!(d(0x0f3f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 4, q: false, shift: 1, round: true }));
+        println!("FRECPE -> {:?}", d(0x4ea1da26));
         assert!(matches!(d(0x4fa698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 3, elem_bytes: 4 }));
         assert!(matches!(d(0x4fc698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 1, elem_bytes: 8 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));

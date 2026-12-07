@@ -580,8 +580,12 @@ pub extern "C" fn phoenix_shrn(dst: *mut u8, src: *const u8, flags: u64) {
         let sv = core::slice::from_raw_parts(src, 16);
         let out = core::slice::from_raw_parts_mut(dst, 16);
         let src_bytes = dest * 2;
-        let n = if q { 16 / dest } else { 8 / dest };
-        let mask: u128 = if dest == 8 { 0xFF } else if dest == 2 { 0xFFFF } else { 0xFFFF_FFFF };
+        // A narrowing shift always reads 8 bytes of source lanes. Q selects
+        // which half of the destination is written (SHRN2 writes the high
+        // half and preserves the low half); it does not double the lane count.
+        let n = 8 / dest;
+        let half = if q { 8 } else { 0 };
+        let mask: u128 = if dest == 1 { 0xFF } else if dest == 2 { 0xFFFF } else { 0xFFFF_FFFF };
         for i in 0..n {
             let raw = &sv[i * src_bytes..i * src_bytes + src_bytes];
             let v: i128 = if src_bytes == 2 {
@@ -593,9 +597,12 @@ pub extern "C" fn phoenix_shrn(dst: *mut u8, src: *const u8, flags: u64) {
             };
             let r = if round { (v + (1i128 << (shift - 1))) >> shift } else { v >> shift };
             let r = (r as u128) & mask;
-            out[i * dest..i * dest + dest].copy_from_slice(&r.to_le_bytes()[..dest]);
+            let off = half + i * dest;
+            out[off..off + dest].copy_from_slice(&r.to_le_bytes()[..dest]);
         }
-        for b in out.iter_mut().skip(n * dest) { *b = 0; }
+        if !q {
+            out[8..16].fill(0);
+        }
     }
 }
 
