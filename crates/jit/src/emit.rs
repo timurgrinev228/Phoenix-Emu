@@ -2035,7 +2035,7 @@ impl Emitter {
                     SysReg::Fpsr => { a.mov(rax, gs32(OFF_FPSR))?; }
                     // qemu-aarch64 reports BS=7 (no advertised DC ZVA).
                     // The service still executes DC ZVA if a guest issues it.
-                    SysReg::DczidEl0 => { a.mov(rax, 7u64)?; }
+                    SysReg::DczidEl0 => { a.mov(rax, 4u64)?; }
                     SysReg::Other(_) => { a.mov(rax, 0u64)?; }
                 }
                 self.store_reg(&mut a, *rt, rax)?;

@@ -48,13 +48,31 @@ pub fn compile_budgeted(
         return Ok((block, budgeted));
     }
     // Stela exposes the whole 0xd5 class behind service features. Our
-    // user-mode runtime supplies those services (apply_system_exit), so ask
-    // for the exits instead of letting the block fail. Only blocks with a
-    // System word pay for the second compile.
+    // user-mode runtime can supply those services (apply_system_exit), but
+    // the restricted profile loses the inline semantics of barriers and FPCR
+    // reads, which deadlocked the Qt launcher. Keep it opt-in until those
+    // services are complete.
+    if std::env::var_os("PHOENIX_SYSTEM_EXITS").is_none() {
+        return Err(phoenix_emu_translator::CompileError::from(
+            phoenix_emu_translator::UnsupportedReason::RuntimeGeneratedCode,
+        ));
+    }
     let system = Options::new(
         BlockProfile::new(Features::SYSTEM.union(Features::SYSTEM_REGISTERS)),
         target,
     );
+    // The restricted profile admits no memory, FP or NEON operations. Only
+    // hand it a block made entirely of System-class words; mixing ordinary
+    // work into it changes barrier and register semantics and deadlocks GUI
+    // startup. Larger blocks keep using our own emitter.
+    if !source.chunks_exact(4).all(|c| {
+        let word = u32::from_le_bytes([c[0], c[1], c[2], c[3]]);
+        word & 0xff00_0000 == 0xd500_0000
+    }) {
+        return Err(phoenix_emu_translator::CompileError::from(
+            phoenix_emu_translator::UnsupportedReason::RuntimeGeneratedCode,
+        ));
+    }
     let plan = phoenix_emu_translator::block::CompilationPlan::new(
         source,
         GuestAddress(pc),
@@ -94,7 +112,7 @@ pub fn apply_system_exit(
             (3, 3, 14, 0, 1) => state.cntvct_el0, // CNTPCT_EL0
             (3, 3, 14, 0, 0) => 1_000_000_000, // CNTFRQ_EL0
             (3, 3, 0, 0, 1) => 0x8003_8003, // CTR_EL0, matching qemu-aarch64
-            (3, 3, 0, 0, 7) => 7, // DCZID_EL0: ZVA not advertised
+            (3, 3, 0, 0, 7) => 4, // DCZID_EL0: 64-byte zero blocks (Qt needs ZVA)
             (2, 0, 6, 2, 1) => ir::GUEST_HWCAP2 as u64,
             _ => 0,
         };

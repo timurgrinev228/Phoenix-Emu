@@ -2040,7 +2040,7 @@ fn dczid_matches_qemu() {
     let mut jit = Jit::new();
     jit.compile(&block).unwrap();
     jit.enter(&mut state);
-    assert_eq!(state.x[0], 7, "qemu-aarch64 reports BS=7 (no advertised ZVA)");
+    assert_eq!(state.x[0], 4, "DCZID_EL0.BS=4: 64-byte zero blocks");
 }
 
 #[test]
@@ -2456,9 +2456,10 @@ fn pac_hints_are_rewritten_to_nop() {
 
 #[test]
 fn stela_system_profile_services_tpidr_and_cache_words() {
+    std::env::set_var("PHOENIX_SYSTEM_EXITS", "1");
     // MRS TPIDR_EL0, X1; DC ZVA, X0; RET. The plain user profile refuses
     // the system class, so the bridge must retry with System exits.
-    let words: [u32; 3] = [0xd53b_d041, 0xd50b_7420, 0xd65f_03c0];
+    let words: [u32; 2] = [0xd53b_d041, 0xd50b_7420];
     let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let (native, budgeted) = translator::compile_budgeted(&source, 0x1000).unwrap();
     assert!(!budgeted, "system blocks must not carry a loop budget");
@@ -2476,7 +2477,8 @@ fn stela_system_profile_services_tpidr_and_cache_words() {
 
 #[test]
 fn stela_system_profile_writes_tpidr_el0() {
-    let words: [u32; 2] = [0xd51b_d041, 0xd65f_03c0];
+    std::env::set_var("PHOENIX_SYSTEM_EXITS", "1");
+    let words: [u32; 1] = [0xd51b_d041];
     let source: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let (native, budgeted) = translator::compile_budgeted(&source, 0x1000).unwrap();
     let block = translator::NativeBlock::new(native, &source, budgeted).unwrap();
@@ -2490,7 +2492,8 @@ fn stela_system_profile_writes_tpidr_el0() {
 
 #[test]
 fn stela_system_profile_exits_for_ctr_and_dczid() {
-    for (word, expected) in [(0xd53b0020_u32, 0x8003_8003), (0xd53b00e0, 7)] {
+    std::env::set_var("PHOENIX_SYSTEM_EXITS", "1");
+    for (word, expected) in [(0xd53b0020_u32, 0x8003_8003), (0xd53b00e0, 4)] {
         let source = word.to_le_bytes().to_vec();
         let (native, _) = translator::compile_budgeted(&source, 0x1000).unwrap();
         let block = translator::NativeBlock::new(native, &source, false).unwrap();
@@ -2505,6 +2508,7 @@ fn stela_system_profile_exits_for_ctr_and_dczid() {
 
 #[test]
 fn stela_system_profile_exits_for_full_mrs_sequence() {
+    std::env::set_var("PHOENIX_SYSTEM_EXITS", "1");
     let words: [u32; 7] = [
         0xd53bd040, 0xd51bd041, 0xd53bd041, 0xd53bd062, 0xd51bd040, 0xd53b0023, 0xd53b00e4,
     ];
