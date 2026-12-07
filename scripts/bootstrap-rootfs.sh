@@ -77,7 +77,7 @@ xz -dc "$work/Packages.xz" > "$work/Packages"
 # dpkg-deb extraction, and the compressors apt uses for package indexes.
 packages="fish fish-common libpcre2-8-0 libpcre2-32-0 libyyjson0 fastfetch \
     base-files bash dash coreutils sed grep tar gzip xz-utils diffutils \
-    debianutils"
+    debianutils ca-certificates"
 
 python3 - "$work/Packages" "$packages" > "$work/paths" <<'PY'
 import re
