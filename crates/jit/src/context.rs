@@ -649,7 +649,8 @@ pub extern "C" fn phoenix_recip_estimate(dst: *mut u8, src: *const u8, flags: u6
 pub extern "C" fn phoenix_uzp(dst: *mut u8, vn: *const u8, vm: *const u8, flags: u64) {
     let elem = (flags & 0xFF) as usize;
     let q = (flags >> 8) & 1 != 0;
-    let part = (flags >> 16) & 1;
+    // `part` is 1 for UZP1 (even lanes) or 2 for UZP2 (odd lanes).
+    let part = (flags >> 16) & 0x3;
     unsafe {
         let a = core::slice::from_raw_parts(vn, 16);
         let b = core::slice::from_raw_parts(vm, 16);
@@ -657,7 +658,7 @@ pub extern "C" fn phoenix_uzp(dst: *mut u8, vn: *const u8, vm: *const u8, flags:
         let operand_lanes = 16 / elem;
         let result_lanes = if q { 16 / elem } else { 8 / elem };
         for i in 0..result_lanes {
-            let src_lane = 2 * i + part as usize;
+            let src_lane = 2 * i + (part.saturating_sub(1)) as usize;
             let (buf, lane) = if src_lane < operand_lanes {
                 (a, src_lane)
             } else {

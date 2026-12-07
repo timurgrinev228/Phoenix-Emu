@@ -1617,6 +1617,53 @@ fn translator_fp_exit_marks_full_guest_pc_native_only() {
 }
 
 #[test]
+fn uzp1_takes_even_lanes_and_uzp2_takes_odd_lanes() {
+    // glibc 2.44 builds `_rtld_global_ro` pairs with
+    // `ldr dN; ldr dM; uzp1 vN.2d, vN.2d, vM.2d; str qN`, so a swapped lane
+    // index silently zeroes `_dl_pagesize` and breaks `__minimal_calloc`.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    jit.context.vregs[16..32].copy_from_slice(&[
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+    ]);
+    jit.context.vregs[32..48].copy_from_slice(&[
+        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+        0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44,
+    ]);
+    jit.compile(&block(vec![IrOp::NeonUzp { vd: 0, vn: 1, vm: 2, elem_bytes: 8, q: true, part: 1 }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(&jit.context.vregs[0..16], &[
+        0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x11,
+        0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+    ], "UZP1 must take lane 0 of each operand");
+
+    jit.compile(&block(vec![IrOp::NeonUzp { vd: 0, vn: 1, vm: 2, elem_bytes: 8, q: true, part: 2 }])).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(&jit.context.vregs[0..16], &[
+        0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22, 0x22,
+        0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44, 0x44,
+    ], "UZP2 must take lane 1 of each operand");
+}
+
+#[test]
+fn uzp1_bytes_interleave_even_bytes_of_both_operands() {
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    for i in 0..16 {
+        jit.context.vregs[16 + i] = i as u8;
+        jit.context.vregs[32 + i] = 0x80 | i as u8;
+    }
+    jit.compile(&block(vec![IrOp::NeonUzp { vd: 0, vn: 1, vm: 2, elem_bytes: 1, q: true, part: 1 }])).unwrap();
+    jit.enter(&mut state);
+    let expect: Vec<u8> = (0..8).map(|i| (2 * i) as u8)
+        .chain((0..8).map(|i| 0x80 | (2 * i) as u8)).collect();
+    assert_eq!(&jit.context.vregs[0..16], expect.as_slice());
+}
+
+#[test]
 fn ld1_lane_loads_the_indexed_vector_half() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     let data = 0x1122_3344_5566_7788u64;
