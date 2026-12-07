@@ -322,8 +322,8 @@ fn add_ext_narrow_sxth() {
 fn neon_log_imm8h_q_replicates_both_halves() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     unsafe { sys::set_gs_base(&state).unwrap() };
-    let ops = vec![IrOp::NeonLogImm8h {
-        vd: 4, vn: 4, imm8: 0xf0, shift: 0, q: true, bic: true,
+    let ops = vec![IrOp::NeonLogImm {
+        vd: 4, imm8: 0xf0, cmode: 9, q: true, bic: true,
     }];
     let mut jit = Jit::new();
     jit.compile(&block(ops)).unwrap();

@@ -514,7 +514,7 @@ pub enum IrOp {
     NeonCnt { vd: u8, vn: u8, elem_bytes: u32 },
     /// REV64/REV32/REV16 Vd.<T>, Vn.<T>. kind: 0=REV64, 1=REV32, 2=REV16.
     NeonRev { vd: u8, vn: u8, kind: u8, size: u8, q: bool },    NeonAddvB { vd: u8, vn: u8, elem_bytes: u32 },
-    NeonLogImm8h { vd: u8, vn: u8, imm8: u8, shift: u8, q: bool, bic: bool },
+    NeonLogImm { vd: u8, imm8: u8, cmode: u8, q: bool, bic: bool },
     NeonLoadPost { vt: u8, base: RegIndex, disp: i32, size: u32 },
     NeonAddpB { vd: u8, vn: u8, vm: u8, lanes: u8 },
     /// ADDP Dd, Vn.2D: horizontal add of the two 64-bit lanes.

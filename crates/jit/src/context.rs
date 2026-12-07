@@ -151,6 +151,7 @@ pub struct HostHelpers {
     pub phoenix_shrn: u64,
     pub phoenix_uzp: u64,
     pub phoenix_recip_estimate: u64,
+    pub phoenix_vec_log_imm: u64,
 }
 
 impl HostHelpers {
@@ -193,6 +194,7 @@ impl HostHelpers {
             phoenix_shrn: addr!(phoenix_shrn),
             phoenix_uzp: addr!(phoenix_uzp),
             phoenix_recip_estimate: addr!(phoenix_recip_estimate),
+            phoenix_vec_log_imm: addr!(phoenix_vec_log_imm),
         }
     }
 }
@@ -573,6 +575,44 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
 
 
 
+
+
+#[no_mangle]
+/// Vector ORR/BIC with a replicated immediate. `flags` is
+/// imm8 | cmode << 8 | q << 16 | bic << 24.
+pub extern "C" fn phoenix_vec_log_imm(dst: *mut u8, flags: u64) {
+    let imm8 = flags & 0xFF;
+    let cmode = ((flags >> 8) & 0xF) as u32;
+    let q = (flags >> 16) & 1 != 0;
+    let bic = (flags >> 24) & 1 != 0;
+    let (elem, shift) = match cmode {
+        1 | 2 => (4usize, 0u32),
+        3 | 4 => (4, 8),
+        5 | 6 => (4, 16),
+        7 => (4, 24),
+        9 | 10 => (2, 0),
+        11 => (2, 8),
+        13 | 14 => (8, 0),
+        15 => (8, 8),
+        _ => return,
+    };
+    unsafe {
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let lanes = if q { 16 / elem } else { 8 / elem };
+        let value = imm8.wrapping_shl(shift);
+        for i in 0..lanes {
+            let off = i * elem;
+            let mut cur = 0u64;
+            for b in 0..elem { cur |= (out[off + b] as u64) << (8 * b); }
+            let mask = if elem == 8 { value } else { value & ((1u64 << (8 * elem)) - 1) };
+            let next = if bic { cur & !mask } else { cur | mask };
+            for b in 0..elem { out[off + b] = ((next >> (8 * b)) & 0xFF) as u8; }
+        }
+        if !q {
+            out[8..16].fill(0);
+        }
+    }
+}
 
 #[no_mangle]
 /// FRECPE/FRSQRTE. `flags` is elem_bytes | q << 8 | rsqrt << 16.

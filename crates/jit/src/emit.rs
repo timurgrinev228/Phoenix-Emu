@@ -3537,30 +3537,14 @@ impl Emitter {
                 a.lea(rcx, qword_ptr(rdx + *disp as i32))?;
                 self.store_reg(&mut a, *base, rcx)?;
             }
-            IrOp::NeonLogImm8h { vd, vn, imm8, shift, q, bic } => {
-                let mut pattern = ((*imm8 as u64) << (*shift & 63)) * 0x0001_0001_0001_0001;
-                if *q {
-                    // A 128-bit logical-immediate op replicates the 64-bit
-                    // pattern into both halves. `movq xmm1, rdx` zeroed the
-                    // upper half, so BIC produced a zero mask for the second
-                    // 8-byte lane and strrchr looped through the whole stack.
-                    if *bic { pattern = !pattern; }
-                    a.movdqu(xmm0, slot(*vn))?;
-                    a.mov(rdx, pattern)?;
-                    a.mov(rcx, pattern)?;
-                    a.movq(xmm1, rdx)?;
-                    a.movq(xmm2, rcx)?;
-                    a.punpcklqdq(xmm1, xmm2)?;
-                } else {
-                    // 64-bit SIMD ops zero the upper half of the V register.
-                    pattern &= 0x0000_0000_ffff_ffff;
-                    if *bic { pattern = !pattern & 0x0000_0000_ffff_ffff; }
-                    a.movdqu(xmm0, slot(*vn))?;
-                    a.mov(rdx, pattern)?;
-                    a.movq(xmm1, rdx)?;
-                }
-                a.pand(xmm0, xmm1)?;
-                a.movdqu(slot(*vd), xmm0)?;
+            IrOp::NeonLogImm { vd, imm8, cmode, q, bic } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                let flags = *imm8 as u64 | ((*cmode as u64) << 8)
+                    | ((*q as u64) << 16) | ((*bic as u64) << 24);
+                a.mov(rsi, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_vec_log_imm))?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonAddvB { vd, vn, elem_bytes } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
