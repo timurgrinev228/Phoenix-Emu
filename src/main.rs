@@ -1706,6 +1706,40 @@ fn find_guest_elf(root: &Path) -> Option<PathBuf> {
     largest_elf_in(&root.join("usr/lib"), false)
 }
 
+
+/// Give the guest a Wayland display even when phoenix is started from a
+/// context that lacks the session environment (cron, ssh, a bare tty). The
+/// socket is discovered at runtime instead of being hard-coded.
+fn ensure_graphical_env() {
+    let runtime = match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(v) if !v.is_empty() => v,
+        _ => {
+            let uid = unsafe { libc_syscall3(102, 0, 0, 0) };
+            let dir = format!("/run/user/{uid}");
+            std::env::set_var("XDG_RUNTIME_DIR", &dir);
+            dir
+        }
+    };
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(&runtime) else { return };
+    let mut names: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with("wayland-") && !n.ends_with(".lock"))
+        .collect();
+    names.sort();
+    if let Some(name) = names.into_iter().next() {
+        std::env::set_var("WAYLAND_DISPLAY", name);
+        // Qt 6 prefers xcb when DISPLAY is also present; pin the native
+        // Wayland backend so the guest shares the host compositor surface.
+        if std::env::var_os("QT_QPA_PLATFORM").is_none() {
+            std::env::set_var("QT_QPA_PLATFORM", "wayland");
+        }
+    }
+}
+
 fn main() {
     init_trace_fd();
     sys::note_main_tid();
@@ -1737,6 +1771,7 @@ fn main() {
     if let Some(module) = &opts.lkm {
         std::process::exit(lkm::run(module.to_str().unwrap_or("")));
     }
+    ensure_graphical_env();
     match select_rootfs(&opts) {
         Ok(Some(rootfs)) => std::env::set_var("PHOENIX_ROOTFS", &rootfs),
         Ok(None) => {}
