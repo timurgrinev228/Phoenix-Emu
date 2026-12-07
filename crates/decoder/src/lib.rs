@@ -1285,27 +1285,33 @@ fn decode_neon(word: u32) -> Option<IrOp> {
     }
 
     // ---- FMUL by element (vector scalar) ----------------------------------
-    if (word & 0xFFE0_FC00) == 0x0F80_9000 || (word & 0xFFE0_FC00) == 0x4F80_9000
-        || (word & 0xFFE0_FC00) == 0x4FC0_9000
+    // The lane fields overlap the size field; match on the opcode bits only
+    // and read size/lane from the word afterwards. Covers .2s/.4s and .2d,
+    // plus the half-precision forms.
     {
-        let size = field(word, 22, 0x3);
-        let elem_bytes = 1u8 << size;
-        let h = (word >> 11) & 1;
-        let l = (word >> 21) & 1;
-        let m = (word >> 20) & 1;
-        let lane = match size {
-            3 => h,
-            2 => (h << 1) | l,
-            1 => (h << 2) | (l << 1) | m,
-            _ => 0,
-        } as u8;
-        return Some(IrOp::NeonFmulElem {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            vm: field(word, 16, 0xF) as u8,
-            lane,
-            elem_bytes,
-        });
+        // Ignore Q, the lane bits (11,20,21) and 16..19 (Vm); keep the
+        // element-size bits so H/S/D variants stay distinct.
+        let base = word & 0xBFC0_F400;
+        if matches!(base, 0x0F00_9000 | 0x0F80_9000 | 0x0FC0_9000) {
+            let size = field(word, 22, 0x3);
+            let elem_bytes = 1u8 << size;
+            let h = (word >> 11) & 1;
+            let l = (word >> 21) & 1;
+            let m = (word >> 20) & 1;
+            let lane = match size {
+                3 => h,
+                2 => (h << 1) | l,
+                1 => (h << 2) | (l << 1) | m,
+                _ => 0,
+            } as u8;
+            return Some(IrOp::NeonFmulElem {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                vm: field(word, 16, 0xF) as u8,
+                lane,
+                elem_bytes,
+            });
+        }
     }
 
     // ---- LD1R { Vt.<T> }, [Xn], #imm ---------------------------------------
@@ -3227,6 +3233,8 @@ mod tests {
         assert!(matches!(d(0x4cdf25f4), IrOp::NeonLd1Multi { vt: 20, count: 4, elem_bytes: 16, post: true, .. }));
         assert!(matches!(d(0x4ddfc180), IrOp::NeonLd1R { vt: 0, elem_bytes: 1, post: true, .. }));
         assert!(matches!(d(0x0f809020), IrOp::NeonFmulElem { vd: 0, vn: 1, vm: 0, lane: 0, elem_bytes: 4 }));
+        assert!(matches!(d(0x4fa698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 3, elem_bytes: 4 }));
+        assert!(matches!(d(0x4fc698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 1, elem_bytes: 8 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));
         assert!(matches!(d(0x1e60c01e), IrOp::Fabs { vd: 30, vn: 0, size: 8 }));
         assert!(matches!(d(0x1e6643dd), IrOp::Frint { vd: 29, vn: 30, size: 8, mode: 3 }));
