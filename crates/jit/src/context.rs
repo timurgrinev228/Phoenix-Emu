@@ -146,6 +146,8 @@ pub struct HostHelpers {
     pub phoenix_fmla_elem: u64,
     pub phoenix_recip_step: u64,
     pub phoenix_int_to_fp: u64,
+    pub phoenix_fcvtz_fixed_vec: u64,
+    pub phoenix_scvtf_fixed_vec: u64,
 }
 
 impl HostHelpers {
@@ -183,6 +185,8 @@ impl HostHelpers {
             phoenix_fmla_elem: addr!(phoenix_fmla_elem),
             phoenix_recip_step: addr!(phoenix_recip_step),
             phoenix_int_to_fp: addr!(phoenix_int_to_fp),
+            phoenix_fcvtz_fixed_vec: addr!(phoenix_fcvtz_fixed_vec),
+            phoenix_scvtf_fixed_vec: addr!(phoenix_scvtf_fixed_vec),
         }
     }
 }
@@ -559,6 +563,72 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
 }
 
 
+
+
+#[no_mangle]
+/// FCVTZS/FCVTZU vector fixed-point. `flags` is
+/// elem_bytes | q << 8 | unsigned << 16 | fbits << 32.
+pub extern "C" fn phoenix_fcvtz_fixed_vec(dst: *mut u8, src: *const u8, flags: u64) {
+    let elem = (flags & 0xFF) as usize;
+    let q = (flags >> 8) & 1 != 0;
+    let unsigned = (flags >> 16) & 1 != 0;
+    let fbits = (flags >> 32) as i32;
+    unsafe {
+        let sv = core::slice::from_raw_parts(src, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let scale = 2f64.powi(fbits);
+        if elem == 8 {
+            let n = if q { 2 } else { 1 };
+            for i in 0..n {
+                let x = f64::from_le_bytes(sv[i*8..i*8+8].try_into().unwrap());
+                let y = x * scale;
+                let r: u64 = if unsigned { y.trunc() as u64 } else { (y.trunc() as i64) as u64 };
+                out[i*8..i*8+8].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 1 { out[8..16].fill(0); }
+        } else {
+            let n = if q { 4 } else { 2 };
+            for i in 0..n {
+                let x = f32::from_le_bytes(sv[i*4..i*4+4].try_into().unwrap());
+                let y = (x as f64) * scale;
+                let r: u32 = if unsigned { y.trunc() as u32 } else { (y.trunc() as i64) as u32 };
+                out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 2 { out[8..16].fill(0); }
+        }
+    }
+}
+
+#[no_mangle]
+/// SCVTF/UCVTF vector fixed-point. Same flag layout as the integer conversion.
+pub extern "C" fn phoenix_scvtf_fixed_vec(dst: *mut u8, src: *const u8, flags: u64) {
+    let elem = (flags & 0xFF) as usize;
+    let q = (flags >> 8) & 1 != 0;
+    let unsigned = (flags >> 16) & 1 != 0;
+    let fbits = (flags >> 32) as i32;
+    unsafe {
+        let sv = core::slice::from_raw_parts(src, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let scale = 2f64.powi(-fbits);
+        if elem == 8 {
+            let n = if q { 2 } else { 1 };
+            for i in 0..n {
+                let bits = u64::from_le_bytes(sv[i*8..i*8+8].try_into().unwrap());
+                let r = if unsigned { (bits as f64) * scale } else { (bits as i64) as f64 * scale };
+                out[i*8..i*8+8].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 1 { out[8..16].fill(0); }
+        } else {
+            let n = if q { 4 } else { 2 };
+            for i in 0..n {
+                let bits = u32::from_le_bytes(sv[i*4..i*4+4].try_into().unwrap());
+                let r = if unsigned { (bits as f32) * (scale as f32) } else { (bits as i32) as f32 * (scale as f32) };
+                out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 2 { out[8..16].fill(0); }
+        }
+    }
+}
 
 #[no_mangle]
 /// SCVTF/UCVTF: convert integer vector lanes to same-width FP lanes.

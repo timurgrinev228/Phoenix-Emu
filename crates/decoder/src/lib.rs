@@ -2258,6 +2258,32 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- Vector fixed-point conversions ----------------------------------
+    // FCVTZS/FCVTZU and SCVTF/UCVTF with #fbits. The 7-bit immediate is
+    // immh:immb; the scale base is 64 for .s lanes and 128 for .d lanes.
+    {
+        let key = word & 0xBFE0_FC00;
+        let to_int = matches!(key,
+            0x0F20_FC00 | 0x2F20_FC00 | 0x0F60_FC00 | 0x2F60_FC00);
+        let to_fp = matches!(key,
+            0x0F20_E400 | 0x2F20_E400 | 0x0F60_E400 | 0x2F60_E400);
+        if to_int || to_fp {
+            let elem_bytes = if (word & 0x0040_0000) != 0 { 8 } else { 4 };
+            let combined = ((word >> 16) & 0x7F) as u8;
+            let base = if elem_bytes == 8 { 128 } else { 64 };
+            let fbits = base - combined;
+            let q = (word & 0x4000_0000) != 0;
+            let unsigned = (word & 0x2000_0000) != 0;
+            let vd = (word & 0x1F) as u8;
+            let vn = field(word, 5, 0x1F) as u8;
+            return Some(if to_int {
+                IrOp::NeonFcvtzFixed { vd, vn, elem_bytes, q, unsigned, fbits }
+            } else {
+                IrOp::NeonScvtfFixed { vd, vn, elem_bytes, q, unsigned, fbits }
+            });
+        }
+    }
+
     // ---- SCVTF / UCVTF (vector integer lanes -> FP lanes) -----------------
     // 0 Q U 01110 sz 1 0000 1 110 0 1 Rn Rd; sz=0 converts 32-bit lanes,
     // sz=1 converts 64-bit lanes. Half-precision forms are not supported.
@@ -3681,6 +3707,8 @@ mod tests {
         assert!(matches!(d(0x6e22dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 4, .. }));  // fmul 4s
         assert!(matches!(d(0x6e62dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 2, .. }));  // fmul 2d
         assert!(matches!(d(0x4e22cc20), IrOp::NeonFmla { vd: 0, vn: 1, vm: 2, lanes: 4, .. })); // fmla 4s
+        assert!(matches!(d(0x6f3ffc21), IrOp::NeonFcvtzFixed { vd: 1, vn: 1, elem_bytes: 4, q: true, unsigned: true, fbits: 1 }));
+        assert!(matches!(d(0x4f3fe421), IrOp::NeonScvtfFixed { vd: 1, vn: 1, elem_bytes: 4, q: true, unsigned: false, fbits: 1 }));
         assert!(matches!(d(0x6e21d863), IrOp::NeonIntToFp { vd: 3, vn: 3, elem_bytes: 4, q: true, unsigned: true }));
         assert!(matches!(d(0x4e61d863), IrOp::NeonIntToFp { vd: 3, vn: 3, elem_bytes: 8, q: true, unsigned: false }));
         assert!(matches!(d(0x4e26fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: false }));

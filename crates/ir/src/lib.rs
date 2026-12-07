@@ -490,6 +490,10 @@ pub enum IrOp {
     NeonSub { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8 },
+    /// FCVTZS/FCVTZU vector, fixed-point: FP lanes to integer lanes.
+    NeonFcvtzFixed { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool, fbits: u8 },
+    /// SCVTF/UCVTF vector, fixed-point: integer lanes to FP lanes.
+    NeonScvtfFixed { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool, fbits: u8 },
     /// SCVTF/UCVTF vector: integer lanes to same-width FP lanes.
     NeonIntToFp { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool },
     /// FRECPS/FRSQRTS: reciprocal/square-root reciprocal step per lane.

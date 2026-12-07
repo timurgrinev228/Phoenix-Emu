@@ -3268,6 +3268,12 @@ impl Emitter {
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
             }
+            IrOp::NeonFcvtzFixed { vd, vn, elem_bytes, q, unsigned, fbits } => {
+                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, *fbits, false)?;
+            }
+            IrOp::NeonScvtfFixed { vd, vn, elem_bytes, q, unsigned, fbits } => {
+                self.emit_vec_fixed_convert(&mut a, *vd, *vn, *elem_bytes, *q, *unsigned, *fbits, true)?;
+            }
             IrOp::NeonIntToFp { vd, vn, elem_bytes, q, unsigned } => {
                 a.mov(rdi, r14)?;
                 a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
@@ -4283,6 +4289,34 @@ impl Emitter {
         a.mov(qword_ptr(r14 + rax * 8 + CTX_SRAS as i32), rdx)?;
         a.add(rax, 1i32)?;
         a.mov(ctx(CTX_SRAS_SP), rax)?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_vec_fixed_convert(
+        &mut self,
+        a: &mut CodeAssembler,
+        vd: u8,
+        vn: u8,
+        elem_bytes: u8,
+        q: bool,
+        unsigned: bool,
+        fbits: u8,
+        to_fp: bool,
+    ) -> Result<(), JitError> {
+        a.mov(rdi, r14)?;
+        a.add(rdi, (CTX_VREGS + (vd as usize & 31) * 16) as i32)?;
+        a.mov(rsi, r14)?;
+        a.add(rsi, (CTX_VREGS + (vn as usize & 31) * 16) as i32)?;
+        let flags = elem_bytes as u64 | ((q as u64) << 8) | ((unsigned as u64) << 16)
+            | ((fbits as u64) << 32);
+        a.mov(rdx, flags as i64)?;
+        if to_fp {
+            self.load_helper(a, core::mem::offset_of!(HostHelpers, phoenix_scvtf_fixed_vec))?;
+        } else {
+            self.load_helper(a, core::mem::offset_of!(HostHelpers, phoenix_fcvtz_fixed_vec))?;
+        }
+        self.call_safe(a)?;
         Ok(())
     }
 
