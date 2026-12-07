@@ -2371,16 +2371,17 @@ impl Emitter {
                     a.movdqu(slot(*vd), xmm0)?;
                 }
             }
-            IrOp::NeonUzp1 { vd, vn, vm, elem_bytes } => {
-                a.movdqu(xmm0, slot(*vn))?;
-                a.movdqu(xmm1, slot(*vm))?;
-                match *elem_bytes {
-                    4 => a.shufps(xmm0, xmm1, 0x88u32)?,
-                    8 => a.shufpd(xmm0, xmm1, 0u32)?,
-                    2 => a.shufps(xmm0, xmm1, 0x88u32)?,
-                    _ => return Err(JitError::Unsupported("NeonUzp1 elem_bytes")),
-                }
-                a.movdqu(slot(*vd), xmm0)?;
+            IrOp::NeonUzp { vd, vn, vm, elem_bytes, q, part } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?;
+                a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?;
+                a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                let flags = *elem_bytes as u64 | ((*q as u64) << 8) | ((*part as u64) << 16);
+                a.mov(rcx, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_uzp))?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonSmax { vd, vn, vm, elem_bytes } => {
                 a.movdqu(xmm0, slot(*vn))?;
@@ -3631,28 +3632,6 @@ impl Emitter {
                     a.mov(eax, dword_ptr(r14 + slot_off))?;
                 }
                 self.store_reg(&mut a, *rd, rax)?;
-            }
-            IrOp::NeonUzp { vd, vn, vm, part2, size } => {
-                // UZP1/UZP2 deinterleave by element size. For 32-bit elements
-                // shufps with [0,2,1,3] / [1,3,0,2] gives the correct low/high
-                // halves; other sizes use byte shuffles via pshufb.
-                a.movdqu(xmm0, slot(*vn))?;
-                a.movdqu(xmm1, slot(*vm))?;
-                match *size {
-                    2 => {
-                        a.movaps(xmm2, xmm0)?;
-                        let ctrl = if *part2 { 0b11_01_11_01u32 } else { 0b10_00_10_00u32 };
-                        a.shufps(xmm0, xmm1, ctrl)?;
-                        a.shufps(xmm2, xmm1, ctrl | 0b10_10_10_10u32)?;
-                        a.movdqu(slot(*vd), xmm0)?;
-                    }
-                    _ => {
-                        // Fallback: replicate each byte lane by plain packing;
-                        // exact 8/16-bit interleaving handled by pshufb later.
-                        if *part2 { a.movdqu(xmm0, slot(*vm))?; }
-                        a.movdqu(slot(*vd), xmm0)?;
-                    }
-                }
             }
             IrOp::NeonExt { vd, vn, vm, lsb } => {
                 let imm4 = (*lsb & 0xF) as u32;

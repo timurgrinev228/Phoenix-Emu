@@ -470,7 +470,7 @@ pub enum IrOp {
     /// Vector floating point -> signed integer conversion (truncating).
     NeonFcvtzs { vd: u8, vn: u8, elem_bytes: u8 },
     /// UZP1: deinterleave even elements from two vectors.
-    NeonUzp1 { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    NeonUzp { vd: u8, vn: u8, vm: u8, elem_bytes: u8, q: bool, part: u8 },
     /// SMAX: lane-wise signed maximum of two vectors.
     NeonSmax { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// Vector lane-wise unsigned maximum/minimum.
@@ -504,7 +504,6 @@ pub enum IrOp {
     /// EXT Vd.16B, Vn.16B, Vm.16B, #imm4 — extract bytes from Vn:Vm.
     NeonExtImm { vd: u8, vn: u8, vm: u8, imm4: u8 },
     /// NEON UZP1/UZP2: deinterleave even/odd elements of two vectors.
-    NeonUzp { vd: u8, vn: u8, vm: u8, part2: bool, size: u32 },
     /// Bitwise NOT: ARM MNV alias of ORN with zero register.
     Mvn { rd: RegIndex, rn: RegIndex, wide: bool },
     /// FMOV Xd, Dn: move 64-bit FP register bits to a GPR.

@@ -149,6 +149,7 @@ pub struct HostHelpers {
     pub phoenix_fcvtz_fixed_vec: u64,
     pub phoenix_scvtf_fixed_vec: u64,
     pub phoenix_shrn: u64,
+    pub phoenix_uzp: u64,
 }
 
 impl HostHelpers {
@@ -189,6 +190,7 @@ impl HostHelpers {
             phoenix_fcvtz_fixed_vec: addr!(phoenix_fcvtz_fixed_vec),
             phoenix_scvtf_fixed_vec: addr!(phoenix_scvtf_fixed_vec),
             phoenix_shrn: addr!(phoenix_shrn),
+            phoenix_uzp: addr!(phoenix_uzp),
         }
     }
 }
@@ -567,6 +569,36 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
 
 
 
+
+
+#[no_mangle]
+/// UZP1/UZP2: take even/odd lanes from the concatenation of Vn and Vm.
+/// `flags` is elem_bytes | q << 8 | part << 16.
+pub extern "C" fn phoenix_uzp(dst: *mut u8, vn: *const u8, vm: *const u8, flags: u64) {
+    let elem = (flags & 0xFF) as usize;
+    let q = (flags >> 8) & 1 != 0;
+    let part = (flags >> 16) & 1;
+    unsafe {
+        let a = core::slice::from_raw_parts(vn, 16);
+        let b = core::slice::from_raw_parts(vm, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let operand_lanes = 16 / elem;
+        let result_lanes = if q { 16 / elem } else { 8 / elem };
+        for i in 0..result_lanes {
+            let src_lane = 2 * i + part as usize;
+            let (buf, lane) = if src_lane < operand_lanes {
+                (a, src_lane)
+            } else {
+                (b, src_lane - operand_lanes)
+            };
+            let off = lane * elem;
+            out[i * elem..i * elem + elem].copy_from_slice(&buf[off..off + elem]);
+        }
+        if !q {
+            out[8..16].fill(0);
+        }
+    }
+}
 
 #[no_mangle]
 /// SHRN/RSHRN: arithmetic shift right and narrow each lane to half width.

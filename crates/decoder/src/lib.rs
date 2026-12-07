@@ -2116,15 +2116,21 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             elem_bytes: if field(word, 22, 0x3) == 3 { 8 } else { 4 },
         });
     }
-    // ---- UZP1 (deinterleave even lanes) -----------------------------------
-    if (word & 0xFFE0_FC00) == 0x4E80_1800 || (word & 0xFFE0_FC00) == 0x0E80_1800 {
-        let size = field(word, 22, 0x3);
-        return Some(IrOp::NeonUzp1 {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            vm: field(word, 16, 0x1F) as u8,
-            elem_bytes: 1u8 << size,
-        });
+    // ---- UZP1 / UZP2 (deinterleave even/odd lanes) -------------------------
+    // Q, U and the element size are all read after the opcode match.
+    {
+        let key = word & 0xBF20_FC00;
+        if key == 0x0E00_1800 || key == 0x0E00_5800 {
+            let size = field(word, 22, 0x3);
+            return Some(IrOp::NeonUzp {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                vm: field(word, 16, 0x1F) as u8,
+                elem_bytes: 1u8 << size,
+                q: (word & 0x4000_0000) != 0,
+                part: if key == 0x0E00_5800 { 2 } else { 1 },
+            });
+        }
     }
     // ---- REV64/REV32/REV16 Vd.<T>, Vn.<T> --------------------------------
     if (word & 0x9F20_FC00) == 0x0E20_0800 {
@@ -2613,21 +2619,6 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
 
-    // ---- UZP1 / UZP2: deinterleave even/odd elements ------------------------
-    // 0 Q 001110 sz 0 Rm 00 0 Rn Rd  (sz selects element width: 0=B,1=H,2=W,3=D)
-    if (word & 0xFF20_0000) == 0x4E00_0000
-        && (word & 0x0010_0000) != 0
-        && (word & 0x2000_0000) == 0
-        && (word & 0x0000_0C00) == 0x0000_0800
-        && matches!((word >> 12) & 0xF, 0x1 | 0x5) {
-        return Some(IrOp::NeonUzp {
-            vd: (word & 0x1F) as u8,
-            vn: field(word, 5, 0x1F) as u8,
-            vm: field(word, 16, 0x1F) as u8,
-            part2: (word & 0x2000) != 0,
-            size: field(word, 22, 0x3),
-        });
-    }
 
     // ---- EXT Vd.16B, Vn.16B, Vm.16B, #imm4 ---------------------------------
     if (word & 0xFFE0_8400) == 0x6E00_0000 {
@@ -3276,6 +3267,9 @@ mod tests {
         assert!(matches!(d(0x0f1f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: true }));
         assert!(matches!(d(0x0f3f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 4, q: false, shift: 1, round: true }));
         println!("FRECPE -> {:?}", d(0x4ea1da26));
+        assert!(matches!(d(0x4e031821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 1 }));
+        assert!(matches!(d(0x4e431821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 2, q: true, part: 1 }));
+        assert!(matches!(d(0x4e035821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 2 }));
         assert!(matches!(d(0x4fa698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 3, elem_bytes: 4 }));
         assert!(matches!(d(0x4fc698a5), IrOp::NeonFmulElem { vd: 5, vn: 5, vm: 6, lane: 1, elem_bytes: 8 }));
         assert!(matches!(d(0x5e61d821), IrOp::FpScvtf { vd: 1, vn: 1, size: 8 }));
