@@ -28,12 +28,16 @@ use crate::memory;
 use crate::raw;
 use crate::state::{self, HostCallbacks, PcMapEntry};
 use ir::CpuState;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-static PENDING_SI_ADDR: AtomicU64 = AtomicU64::new(0);
-/// Full kernel siginfo for the deferred signal (si_pid/si_uid/si_status).
-static PENDING_SI_WORDS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
-static PENDING_SI_FULL: AtomicBool = AtomicBool::new(false);
+// Per host thread, like the pending signal flag in its CpuState: a JVM GC
+// worker's fault must never be delivered with another worker's si_addr or
+// siginfo. `const` initialization keeps these usable in a signal handler.
+thread_local! {
+    static PENDING_SI_ADDR: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    /// Full kernel siginfo for the deferred signal (si_pid/si_uid/si_status).
+    static PENDING_SI_WORDS: [core::cell::Cell<u64>; 16] = [const { core::cell::Cell::new(0) }; 16];
+    static PENDING_SI_FULL: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
 use core::mem::size_of;
 
 pub const SIGSEGV: i32 = 11;
@@ -301,22 +305,25 @@ unsafe fn synthesize_frame(
         return Err(-14);
     }
     state::remember_guest_ucontext(ucontext_addr);
+    state::set_signal_pc(guest_pc);
     Ok((siginfo_addr, ucontext_addr, new_sp))
 }
 
 
 fn store_pending_siginfo(info: *const KernelSigInfo) {
     if info.is_null() {
-        PENDING_SI_FULL.store(false, Ordering::Release);
+        PENDING_SI_FULL.with(|c| c.set(false));
         return;
     }
     let bytes = unsafe { core::slice::from_raw_parts(info as *const u8, 128) };
-    for (i, word) in PENDING_SI_WORDS.iter().enumerate() {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
-        word.store(u64::from_ne_bytes(buf), Ordering::Relaxed);
-    }
-    PENDING_SI_FULL.store(true, Ordering::Release);
+    PENDING_SI_WORDS.with(|words| {
+        for (i, word) in words.iter().enumerate() {
+            let mut buf = [0u8; 8];
+            buf.copy_from_slice(&bytes[i * 8..i * 8 + 8]);
+            word.set(u64::from_ne_bytes(buf));
+        }
+    });
+    PENDING_SI_FULL.with(|c| c.set(true));
 }
 
 /// Host signal handler. Must stay async-signal-safe.
@@ -377,6 +384,18 @@ pub extern "C" fn fault_handler(
             state::log_str(" x21 ");
             state::log_u64(c.x[21]);
         }
+        if !uc.is_null() {
+            let uc = unsafe { &*uc };
+            state::log_str(" host_rip ");
+            state::log_u64(uc.uc_mcontext.gregs[REG_RIP] as u64);
+            if let Some(cb) = state::callbacks() {
+                let mut mapped = PcMapEntry::default();
+                if unsafe { (cb.lookup_pc)(uc.uc_mcontext.gregs[REG_RIP] as u64, &mut mapped) } == 0 {
+                    state::log_str(" mapped_guest ");
+                    state::log_u64(mapped.guest_pc);
+                }
+            }
+        }
         state::log_str("\n");
         return;
     }
@@ -398,6 +417,8 @@ pub extern "C" fn fault_handler(
         state::log_u64(host_pc);
         state::log_str(" guest pc ");
         state::log_u64(mapped.guest_pc);
+        state::log_str(" host_off ");
+        state::log_u64(host_pc.wrapping_sub(mapped.block_start));
         state::log_str(" si_addr ");
         state::log_u64(host_info.si_addr);
         state::log_str(" guest_sp ");
@@ -410,23 +431,43 @@ pub extern "C" fn fault_handler(
         let ctx = state::current_context();
         if !ctx.is_null() {
             let c = unsafe { &*ctx.cast::<CpuState>() };
-            for r in 0usize..5 {
-                state::log_str(" gx");
+            for r in 0usize..31 {
+                state::log_str(" x");
                 state::log_u64(r as u64);
-                state::log_str(" ");
+                state::log_str("=");
                 state::log_u64(c.x[r]);
             }
-            state::log_str(" gx19 ");
-            state::log_u64(c.x[19]);
-            state::log_str(" gx20 ");
-            state::log_u64(c.x[20]);
-            state::log_str(" gx21 ");
-            state::log_u64(c.x[21]);
-            state::log_str(" sp ");
+            state::log_str(" sp=");
             state::log_u64(c.sp);
+            state::log_str(" tpidr=");
+            state::log_u64(c.tpidr_el0);
             state::log_str(" insn ");
             let pc = c.pc;
             state::log_u64(unsafe { core::ptr::read_volatile(pc as *const u32) } as u64);
+        }
+        if std::env::var_os("PHOENIX_PC_RING").is_some() {
+            let (ring, idx) = state::pc_ring();
+            state::log_str(" ring");
+            for k in 0..64 {
+                let entry = ring[(idx + k) % 64];
+                if entry != 0 {
+                    state::log_str(" ");
+                    state::log_u64(entry);
+                }
+            }
+            state::log_str("\n");
+        }
+        if std::env::var_os("PHOENIX_FAULT_CODE").is_some() && mapped.guest_pc >= 16 {
+            let mut words = [0u8; 64];
+            let base = mapped.guest_pc - 16;
+            if unsafe { (cb.read_guest)(base, words.as_mut_ptr(), words.len()) } == 0 {
+                state::log_str(" code");
+                for chunk in words.chunks_exact(4) {
+                    state::log_str(" ");
+                    state::log_u64(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64);
+                }
+                state::log_str("\n");
+            }
         }
         state::log_str("\n");
         if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
@@ -441,7 +482,7 @@ pub extern "C" fn fault_handler(
         let ctx = state::current_context();
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
-            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            PENDING_SI_ADDR.with(|c| c.set(host_info.si_addr));
             store_pending_siginfo(info);
             return;
         }
@@ -465,7 +506,7 @@ pub extern "C" fn fault_handler(
         // from an async signal while the host is inside a syscall leaves the
         // kernel's saved context inconsistent; the syscall simply returns
         // (possibly EINTR) and the loop delivers the guest handler.
-        PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+        PENDING_SI_ADDR.with(|c| c.set(host_info.si_addr));
         store_pending_siginfo(info);
         unsafe { (*ctx).pending_signal = signo as u32; }
         return;
@@ -530,7 +571,7 @@ pub extern "C" fn fault_handler(
         }
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
-            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            PENDING_SI_ADDR.with(|c| c.set(host_info.si_addr));
             store_pending_siginfo(info);
             host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
             return;
@@ -552,7 +593,7 @@ pub extern "C" fn fault_handler(
             (*ctx).pc = guest_pc;
             (*ctx).pending_signal = signo as u32;
         }
-        PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+        PENDING_SI_ADDR.with(|c| c.set(host_info.si_addr));
         store_pending_siginfo(info);
         host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
         return;
@@ -569,7 +610,7 @@ pub extern "C" fn fault_handler(
                 (*ctx).pc = guest_pc;
                 (*ctx).pending_signal = signo as u32;
             }
-            PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            PENDING_SI_ADDR.with(|c| c.set(host_info.si_addr));
             store_pending_siginfo(info);
             host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
             return;
@@ -621,7 +662,7 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
         // the dispatch loop retries.
         return false;
     }
-    let si_addr = PENDING_SI_ADDR.swap(0, Ordering::AcqRel);
+    let si_addr = PENDING_SI_ADDR.with(|c| c.replace(0));
     let (handler, flags) = state::guest_handler(signo as usize);
     if ctx.is_null() {
         return false;
@@ -661,11 +702,13 @@ pub unsafe fn deliver_pending_signal(ctx: *mut CpuState, signo: i32) -> bool {
             let _ = memory::write_guest(uc_addr, &uc as *const _ as *const u8, GUEST_UCONTEXT_SIZE);
         }
     }
-    if PENDING_SI_FULL.swap(false, Ordering::AcqRel) {
+    if PENDING_SI_FULL.with(|c| c.replace(false)) {
         let mut bytes = [0u8; 128];
-        for (i, word) in PENDING_SI_WORDS.iter().enumerate() {
-            bytes[i * 8..i * 8 + 8].copy_from_slice(&word.load(Ordering::Relaxed).to_ne_bytes());
-        }
+        PENDING_SI_WORDS.with(|words| {
+            for (i, word) in words.iter().enumerate() {
+                bytes[i * 8..i * 8 + 8].copy_from_slice(&word.get().to_ne_bytes());
+            }
+        });
         let _ = unsafe { memory::write_guest(siginfo_addr, bytes.as_ptr(), bytes.len()) };
     }
     // A real kernel blocks the signal and the handler's sa_mask for the

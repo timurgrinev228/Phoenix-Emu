@@ -626,6 +626,7 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         115 => Forward { host_nr: raw::SYS_CLOCK_NANOSLEEP, name: "clock_nanosleep" },
         124 => Forward { host_nr: raw::SYS_SCHED_YIELD, name: "sched_yield" },
         g::SET_TID_ADDRESS => Forward { host_nr: raw::SYS_SET_TID_ADDRESS, name: "set_tid_address" },
+        236 => Translate { name: "get_mempolicy" },
         // AArch64 has no arch_prctl syscall: 122 is sched_setaffinity. Never
         // forward it to the x86-only host arch_prctl (158).
         g::ARCH_PRCTL => Unsupported { name: "arch_prctl (x86-only; 122 = sched_setaffinity)" },
@@ -915,6 +916,7 @@ unsafe fn dispatch_inner(c: &mut CpuState, nr: u64, a: &[u64; 6]) -> i64 {
             "epoll_create1" => raw::syscall1(raw::SYS_EPOLL_CREATE1, a[0]),
             "epoll_ctl" => handle_epoll_ctl(a),
             "epoll_wait/pwait" => handle_epoll_wait(a),
+            "get_mempolicy" => handle_get_mempolicy(a),
             "rt_sigaction" => handle_rt_sigaction(a),
             "sigaltstack" => handle_sigaltstack(a),
             "rt_sigprocmask" => handle_rt_sigprocmask(a),
@@ -1875,6 +1877,19 @@ unsafe fn handle_sigaltstack(a: &[u64; 6]) -> i64 {
     0
 }
 
+/// `get_mempolicy`: a single-node guest has the default policy on node 0.
+/// HotSpot's ZGC uses MPOL_F_NODE|MPOL_F_ADDR to discover NUMA state and
+/// treats -ENOSYS as a fatal startup error.
+unsafe fn handle_get_mempolicy(a: &[u64; 6]) -> i64 {
+    if a[0] != 0 {
+        let mode = 0u32;
+        if memory::write_guest(a[0], &mode as *const u32 as *const u8, 4) != 0 {
+            return -(EFAULT as i64);
+        }
+    }
+    0
+}
+
 unsafe fn handle_rt_sigaction(a: &[u64; 6]) -> i64 {
     let signum = a[0] as i32;
     if signum <= 0 || signum >= 65 {
@@ -2295,7 +2310,7 @@ unsafe fn handle_clone(a: &[u64; 6]) -> i64 {
     if x[0] & CLONE_VM != 0 && x[0] & CLONE_VFORK == 0 {
         if let Some(spawn) = crate::state::clone_thread_fn() {
             // Layout after `clone_args_x86`: flags, stack, ptid, ctid, tls.
-            return unsafe { spawn(parent, x[1], x[0], x[2], x[3]) };
+            return unsafe { spawn(parent, x[1], x[0], x[2], x[3], tls) };
         }
     }
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
@@ -2410,6 +2425,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
                     args.flags,
                     args.parent_tid,
                     args.child_tid,
+                    tls,
                 )
             };
         }

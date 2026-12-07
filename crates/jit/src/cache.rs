@@ -1,17 +1,27 @@
-//! Executable code cache with strict W^X.
+//! Executable code cache.
 //!
-//! A region is allocated `PROT_READ | PROT_WRITE`, filled with emitted bytes,
-//! then switched to `PROT_READ | PROT_EXEC`. It is *never* RWX. Jump slots are
-//! patched by temporarily switching the mapping back to RW and immediately
-//! restoring RX; access is serialized by `Jit`'s `&mut self`.
+//! Generated code lives in one reserved arena that is mapped twice, from a
+//! shared memfd: a writable alias and an executable alias of the same pages.
+//! Emitting a block copies its bytes through the writable alias; patching a
+//! jump slot writes it there too. Executing uses the read-execute alias. No
+//! `mprotect` runs per block, which used to cost two syscalls (and a TLB
+//! shootdown) for every translated block and every chain patch.
+//!
+//! If the dual mapping is unavailable the cache falls back to a private
+//! anonymous mapping that is switched `PROT_READ | PROT_WRITE` ->
+//! `PROT_READ | PROT_EXEC` per block, and patched by flipping it back and
+//! forth; access is serialized by `Jit`'s `&mut self`.
 //!
 //! FlushInstructionCache: on Linux/x86-64 the instruction cache is coherent
 //! with stores (no explicit flush is required after writing code or patching a
-//! jump slot). On architectures that need it, call
+//! jump slot). Publishing a block happens under the JIT's lock, so another
+//! thread only executes bytes after the stores that wrote them are visible.
+//! On architectures that need an explicit flush, call
 //! `rustix::mm::cacheflush(ptr, len, CacheFlushFlags::INSTRUCTION)` here after
-//! each write/mprotect pair. This crate only targets x86-64 hosts.
+//! each write. This crate only targets x86-64 hosts.
 
-use rustix::mm::{mprotect, mmap_anonymous, MapFlags, MprotectFlags, ProtFlags};
+use rustix::fs::{ftruncate, memfd_create, MemfdFlags};
+use rustix::mm::{mmap, mmap_anonymous, mprotect, MapFlags, MprotectFlags, ProtFlags};
 use std::ffi::c_void;
 use std::ptr;
 
@@ -45,19 +55,88 @@ impl Drop for RxRestore {
 /// silently replace a compiled block (or a heap arena) and produce random
 /// faults. Code buffers now come from a reserved high arena the guest cannot
 /// reach with its own mmap hints.
-const ARENA_BASE: usize = 0x0000_6000_0000_0000;
+const ARENA_RW: usize = 0x0000_6000_0000_0000;
+/// The executable alias, far enough from [`ARENA_RW`] that the two 8 GiB
+/// mappings cannot overlap.
+const ARENA_RX: usize = 0x0000_6004_0000_0000;
 const ARENA_LEN: usize = 0x0000_0002_0000_0000; // 8 GiB reservation, pages on demand
 
 struct Arena {
+    /// Offset of the next free byte, from both aliases.
     next: usize,
     end: usize,
+    rw: usize,
+    rx: usize,
 }
 
-static ARENA: std::sync::Mutex<Option<Arena>> = std::sync::Mutex::new(None);
+enum ArenaState {
+    Uninit,
+    Ready(Arena),
+    Unavailable,
+}
 
-/// One page-aligned RW->RX subrange of the reserved code arena.
+static ARENA: std::sync::Mutex<ArenaState> = std::sync::Mutex::new(ArenaState::Uninit);
+
+fn init_arena() -> ArenaState {
+    let attempt = (|| {
+        let fd = memfd_create("phoenix-jit2", MemfdFlags::CLOEXEC).ok()?;
+        ftruncate(&fd, ARENA_LEN as u64).ok()?;
+        // SAFETY: fixed addresses are reserved for this arena, and the fd
+        // outlives neither mapping (MAP_SHARED keeps the file alive).
+        let rw = unsafe {
+            mmap(
+                ARENA_RW as *mut c_void,
+                ARENA_LEN,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::SHARED | MapFlags::FIXED_NOREPLACE,
+                &fd,
+                0,
+            )
+        }
+        .ok()? as usize;
+        let rx = unsafe {
+            mmap(
+                ARENA_RX as *mut c_void,
+                ARENA_LEN,
+                ProtFlags::READ | ProtFlags::EXEC,
+                MapFlags::SHARED | MapFlags::FIXED_NOREPLACE,
+                &fd,
+                0,
+            )
+        }
+        .ok()? as usize;
+        Some(Arena {
+            next: 0,
+            end: ARENA_LEN,
+            rw,
+            rx,
+        })
+    })();
+    match attempt {
+        Some(arena) => {
+            if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
+                eprintln!("[arena] rw={:#x} rx={:#x}", arena.rw, arena.rx);
+            }
+            ArenaState::Ready(arena)
+        }
+        None => {
+            if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
+                eprintln!("[arena] dual mapping unavailable: {:?}", std::io::Error::last_os_error());
+            }
+            ArenaState::Unavailable
+        }
+    }
+}
+
+/// One page-aligned subrange of the code arena.
+///
+/// `ptr` is always the executable address. With `owned == false`, `rw` is the
+/// writable alias of the same pages and no `mprotect` is ever needed. With
+/// `owned == true` (arena unavailable or exhausted) the buffer is a private
+/// anonymous mapping, `rw == ptr`, and sealing/patched flips its protection.
 pub struct CodeBuffer {
     ptr: *mut u8,
+    rw: *mut u8,
     len: usize,
     map_len: usize,
     owned: bool,
@@ -69,7 +148,7 @@ unsafe impl Send for CodeBuffer {}
 unsafe impl Sync for CodeBuffer {}
 
 impl CodeBuffer {
-    /// Allocate, copy `code`, seal RX.
+    /// Allocate, copy `code`, and make it executable.
     pub(crate) fn new(code: &[u8]) -> Result<Self, crate::JitError> {
         if code.is_empty() {
             return Err(crate::JitError::EmptyCode);
@@ -81,82 +160,53 @@ impl CodeBuffer {
             .and_then(|n| n.checked_div(page).and_then(|q| q.checked_mul(page)))
             .ok_or(crate::JitError::Mmap(None))?;
         let mut guard = ARENA.lock().map_err(|_| crate::JitError::Mmap(None))?;
-        if guard.is_none() {
-            // MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE via raw syscall
-            // (rustix::mm::mmap needs a BorrowedFd; anonymous maps pass -1).
-            let ret: isize;
-            unsafe {
-                core::arch::asm!(
-                    "syscall",
-                    inlateout("rax") 9isize => ret,
-                    in("rdi") ARENA_BASE,
-                    in("rsi") ARENA_LEN,
-                    in("rdx") 3usize, // PROT_READ | PROT_WRITE
-                    in("r10") 0x02 | 0x20 | 0x10_0000usize,
-                    in("r8") usize::MAX,
-                    in("r9") 0usize,
-                    lateout("rcx") _, lateout("r11") _,
-                );
-            }
-            let base = if ret < 0 {
-                // Fallback: let the kernel choose an address. Guest MAP_FIXED
-                // cannot target a mapping it did not pick, so this is still
-                // safer than the old NULL-mapped-per-block scheme.
-                match unsafe {
-                    mmap_anonymous(
-                        ptr::null_mut(),
-                        ARENA_LEN,
-                        ProtFlags::READ | ProtFlags::WRITE,
-                        MapFlags::PRIVATE,
-                    )
-                } {
-                    Ok(p) => p as usize,
-                    Err(e) => return Err(crate::JitError::Mmap(Some(e.raw_os_error()))),
-                }
-            } else {
-                ret as usize
-            };
-            *guard = Some(Arena {
-                next: base,
-                end: base + ARENA_LEN,
-            });
+        if matches!(*guard, ArenaState::Uninit) {
+            *guard = init_arena();
         }
-        let arena = guard.as_mut().unwrap();
-        let aligned = (arena.next + page - 1) & !(page - 1);
-        let raw = aligned as *mut c_void;
-        let after = aligned
-            .checked_add(map_len)
-            .ok_or(crate::JitError::Mmap(None))?;
-        if after > arena.end {
-            // Arena exhausted: fall back to a private mapping owned by this
-            // block rather than failing the whole guest run.
-            let raw = unsafe {
-                mmap_anonymous(
-                    ptr::null_mut(),
+        if let ArenaState::Ready(arena) = &mut *guard {
+            let after = arena.next.checked_add(map_len).ok_or(crate::JitError::Mmap(None))?;
+            if after <= arena.end {
+                let off = arena.next;
+                arena.next = after;
+                let ptr = (arena.rx + off) as *mut u8;
+                let rw = (arena.rw + off) as *mut u8;
+                // SAFETY: the range is reserved and exclusively handed out.
+                unsafe { ptr::copy_nonoverlapping(code.as_ptr(), rw, code.len()) };
+                return Ok(Self {
+                    ptr,
+                    rw,
+                    len: code.len(),
                     map_len,
-                    ProtFlags::READ | ProtFlags::WRITE,
-                    MapFlags::PRIVATE,
-                )
+                    owned: false,
+                });
             }
-            .map_err(|e| crate::JitError::Mmap(Some(e.raw_os_error())))?;
-            drop(guard);
-            let ptr = raw as *mut u8;
-            unsafe { ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
-            unsafe {
-                mprotect(raw, map_len, MprotectFlags::READ | MprotectFlags::EXEC)
-                    .map_err(|e| crate::JitError::Mprotect(Some(e.raw_os_error())))?;
-            }
-            return Ok(Self { ptr, len: code.len(), map_len, owned: true });
         }
-        arena.next = after;
+        // Arena unavailable or exhausted: a private mapping owned by this
+        // block rather than failing the whole guest run.
+        drop(guard);
+        let raw = unsafe {
+            mmap_anonymous(
+                ptr::null_mut(),
+                map_len,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE,
+            )
+        }
+        .map_err(|e| crate::JitError::Mmap(Some(e.raw_os_error())))?;
         let ptr = raw as *mut u8;
+        // SAFETY: fresh private mapping of map_len bytes.
         unsafe { ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
-        if let Err(e) = unsafe {
+        unsafe {
             mprotect(raw, map_len, MprotectFlags::READ | MprotectFlags::EXEC)
-        } {
-            return Err(crate::JitError::Mprotect(Some(e.raw_os_error())));
+                .map_err(|e| crate::JitError::Mprotect(Some(e.raw_os_error())))?;
         }
-        Ok(Self { ptr, len: code.len(), map_len, owned: false })
+        Ok(Self {
+            ptr,
+            rw: ptr,
+            len: code.len(),
+            map_len,
+            owned: true,
+        })
     }
 
     pub(crate) fn addr(&self) -> usize {
@@ -191,14 +241,28 @@ impl CodeBuffer {
         }
         let disp = delta as i32;
 
+        if !self.owned {
+            // Writable alias: the patch is a plain store, no protection flip.
+            // SAFETY: field_off..field_off+4 lies inside the mapping.
+            unsafe {
+                ptr::copy_nonoverlapping(disp.to_le_bytes().as_ptr(), self.rw.add(field_off), 4)
+            };
+            return Ok(());
+        }
+
         let raw = self.ptr as *mut c_void;
-        if let Err(e) = unsafe {
-            mprotect(raw, self.map_len, MprotectFlags::READ | MprotectFlags::WRITE)
-        } {
+        if let Err(e) =
+            unsafe { mprotect(raw, self.map_len, MprotectFlags::READ | MprotectFlags::WRITE) }
+        {
             // Still RX: nothing to roll back.
             return Err(crate::JitError::Mprotect(Some(e.raw_os_error())));
         }
-        let mut guard = RxRestore { raw, len: self.map_len, armed: true };
+        let mut guard = RxRestore {
+            raw,
+            len: self.map_len,
+            armed: true,
+        };
+        // SAFETY: the mapping is RW again for its whole length.
         unsafe { ptr::copy_nonoverlapping(disp.to_le_bytes().as_ptr(), self.ptr.add(field_off), 4) };
         if let Err(e) = unsafe {
             mprotect(raw, self.map_len, MprotectFlags::READ | MprotectFlags::EXEC)
@@ -225,7 +289,11 @@ impl Drop for CodeBuffer {
 /// Patch a rel32 field in a *not yet mapped* byte vector, using base 0.
 /// Local stubs are position-independent, so this can be done at compile time
 /// and the resulting bytes stored in the AOT cache.
-pub(crate) fn patch_rel32_local(code: &mut [u8], field_off: usize, target_off: usize) -> Result<(), crate::JitError> {
+pub(crate) fn patch_rel32_local(
+    code: &mut [u8],
+    field_off: usize,
+    target_off: usize,
+) -> Result<(), crate::JitError> {
     let end = field_off
         .checked_add(4)
         .ok_or(crate::JitError::BadPatchOffset(field_off))?;
@@ -252,5 +320,16 @@ mod tests {
         let a_end = a.addr() + a.map_len;
         let b_end = b.addr() + b.map_len;
         assert!(a_end <= b.addr() || b_end <= a.addr());
+    }
+
+    #[test]
+    fn patched_bytes_are_visible_through_the_executable_alias() {
+        // mov eax, 0; nop; nop
+        let buffer = CodeBuffer::new(&[0xb8, 0, 0, 0, 0, 0x90, 0x90]).unwrap();
+        let target = buffer.addr() + 0x100;
+        buffer.patch_rel32(1, target).unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts(buffer.ptr, 8) };
+        let disp = i32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        assert_eq!((buffer.addr() as i64 + 5 + i64::from(disp)) as usize, target);
     }
 }

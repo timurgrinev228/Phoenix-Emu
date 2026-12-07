@@ -405,7 +405,7 @@ impl Jit {
 
         if let Ok(spec) = std::env::var("PHOENIX_DUMP_NATIVE") {
             let lo = u64::from_str_radix(spec.trim_start_matches("0x"), 16).unwrap_or(0);
-            if block.pc_start >= lo && block.pc_start <= lo + 0x1000 {
+            if spec == "all" || (block.pc_start >= lo && block.pc_start <= lo + 0x1000) {
                 eprintln!("[native] pc={:#x} len={} spill={}", block.pc_start, code.len(), self.features.bits());
                 let dir = std::env::var_os("PHOENIX_DUMP_DIR")
                 .map(std::path::PathBuf::from)
