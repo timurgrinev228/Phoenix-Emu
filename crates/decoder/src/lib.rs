@@ -2308,6 +2308,23 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- FRECPE / FRSQRTE (vector reciprocal estimate) -------------------
+    {
+        let key = word & 0xFFE0_FC00;
+        if matches!(key,
+            0x0EA0_D800 | 0x4EA0_D800 | 0x0EE0_D800 | 0x4EE0_D800
+            | 0x2EA0_D800 | 0x6EA0_D800 | 0x2EE0_D800 | 0x6EE0_D800)
+        {
+            return Some(IrOp::NeonRecipEstimate {
+                vd: (word & 0x1F) as u8,
+                vn: field(word, 5, 0x1F) as u8,
+                elem_bytes: if (word & 0x0040_0000) != 0 { 8 } else { 4 },
+                q: (word & 0x4000_0000) != 0,
+                rsqrt: (word & 0x2000_0000) != 0,
+            });
+        }
+    }
+
     // ---- FRECPS / FRSQRTS (vector reciprocal step) -----------------------
     // 0 Q U 01110 sz 1 Rm 1 opcode Rn Rd; opcode 0x3F, bit 23 selects the
     // square-root variant. Half-precision forms (sz=01) are not supported.
@@ -3725,6 +3742,8 @@ mod tests {
         assert!(matches!(d(0x4f3fe421), IrOp::NeonScvtfFixed { vd: 1, vn: 1, elem_bytes: 4, q: true, unsigned: false, fbits: 1 }));
         assert!(matches!(d(0x6e21d863), IrOp::NeonIntToFp { vd: 3, vn: 3, elem_bytes: 4, q: true, unsigned: true }));
         assert!(matches!(d(0x4e61d863), IrOp::NeonIntToFp { vd: 3, vn: 3, elem_bytes: 8, q: true, unsigned: false }));
+        assert!(matches!(d(0x4ea1da26), IrOp::NeonRecipEstimate { vd: 6, vn: 17, elem_bytes: 4, q: true, rsqrt: false }));
+        assert!(matches!(d(0x6ea1d8d1), IrOp::NeonRecipEstimate { vd: 17, vn: 6, elem_bytes: 4, q: true, rsqrt: true }));
         assert!(matches!(d(0x4e26fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: false }));
         assert!(matches!(d(0x4e66fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 8, q: true, rsqrts: false }));
         assert!(matches!(d(0x4ea6fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: true }));

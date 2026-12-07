@@ -496,6 +496,8 @@ pub enum IrOp {
     NeonScvtfFixed { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool, fbits: u8 },
     /// SCVTF/UCVTF vector: integer lanes to same-width FP lanes.
     NeonIntToFp { vd: u8, vn: u8, elem_bytes: u8, q: bool, unsigned: bool },
+    /// FRECPE/FRSQRTE: reciprocal/square-root reciprocal estimate per lane.
+    NeonRecipEstimate { vd: u8, vn: u8, elem_bytes: u8, q: bool, rsqrt: bool },
     /// FRECPS/FRSQRTS: reciprocal/square-root reciprocal step per lane.
     NeonRecipStep { vd: u8, vn: u8, vm: u8, elem_bytes: u8, q: bool, rsqrts: bool },
     NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8, elem_bytes: u8, extend: bool },

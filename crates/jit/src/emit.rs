@@ -3285,6 +3285,16 @@ impl Emitter {
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_int_to_fp))?;
                 self.call_safe(&mut a)?;
             }
+            IrOp::NeonRecipEstimate { vd, vn, elem_bytes, q, rsqrt } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?;
+                a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                let flags = *elem_bytes as u64 | ((*q as u64) << 8) | ((*rsqrt as u64) << 16);
+                a.mov(rdx, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_recip_estimate))?;
+                self.call_safe(&mut a)?;
+            }
             IrOp::NeonRecipStep { vd, vn, vm, elem_bytes, q, rsqrts } => {
                 a.mov(rdi, r14)?;
                 a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;

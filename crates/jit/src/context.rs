@@ -150,6 +150,7 @@ pub struct HostHelpers {
     pub phoenix_scvtf_fixed_vec: u64,
     pub phoenix_shrn: u64,
     pub phoenix_uzp: u64,
+    pub phoenix_recip_estimate: u64,
 }
 
 impl HostHelpers {
@@ -191,6 +192,7 @@ impl HostHelpers {
             phoenix_scvtf_fixed_vec: addr!(phoenix_scvtf_fixed_vec),
             phoenix_shrn: addr!(phoenix_shrn),
             phoenix_uzp: addr!(phoenix_uzp),
+            phoenix_recip_estimate: addr!(phoenix_recip_estimate),
         }
     }
 }
@@ -570,6 +572,36 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
 
 
 
+
+
+#[no_mangle]
+/// FRECPE/FRSQRTE. `flags` is elem_bytes | q << 8 | rsqrt << 16.
+pub extern "C" fn phoenix_recip_estimate(dst: *mut u8, src: *const u8, flags: u64) {
+    let elem = (flags & 0xFF) as usize;
+    let q = (flags >> 8) & 1 != 0;
+    let rsqrt = (flags >> 16) & 1 != 0;
+    unsafe {
+        let sv = core::slice::from_raw_parts(src, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        if elem == 8 {
+            let n = if q { 2 } else { 1 };
+            for i in 0..n {
+                let x = f64::from_le_bytes(sv[i*8..i*8+8].try_into().unwrap());
+                let r = if rsqrt { 1.0 / x.sqrt() } else { 1.0 / x };
+                out[i*8..i*8+8].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 1 { out[8..16].fill(0); }
+        } else {
+            let n = if q { 4 } else { 2 };
+            for i in 0..n {
+                let x = f32::from_le_bytes(sv[i*4..i*4+4].try_into().unwrap());
+                let r = if rsqrt { 1.0 / x.sqrt() } else { 1.0 / x };
+                out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 2 { out[8..16].fill(0); }
+        }
+    }
+}
 
 #[no_mangle]
 /// UZP1/UZP2: take even/odd lanes from the concatenation of Vn and Vm.
