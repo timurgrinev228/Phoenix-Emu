@@ -3284,6 +3284,18 @@ impl Emitter {
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
             }
+            IrOp::NeonRecipStep { vd, vn, vm, elem_bytes, q, rsqrts } => {
+                a.mov(rdi, r14)?;
+                a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?;
+                a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?;
+                a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                let flags = *elem_bytes as u64 | ((*q as u64) << 8) | ((*rsqrts as u64) << 16);
+                a.mov(rcx, flags as i64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_recip_step))?;
+                self.call_safe(&mut a)?;
+            }
             IrOp::NeonUxtl { vd, vn, elem_bytes, high } => {
                 // UXTL zero-extends; PUNPCKL/H duplicates the bytes instead.
                 // libzstd's frame-header path widens a nonzero dword, so the

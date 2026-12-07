@@ -491,6 +491,8 @@ pub enum IrOp {
     NeonSub { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8 },
+    /// FRECPS/FRSQRTS: reciprocal/square-root reciprocal step per lane.
+    NeonRecipStep { vd: u8, vn: u8, vm: u8, elem_bytes: u8, q: bool, rsqrts: bool },
     NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8, elem_bytes: u8, extend: bool },
     /// NEON EXT: concatenate vn:vm bytes and extract 16 bytes starting at lsb.
     NeonExt { vd: u8, vn: u8, vm: u8, lsb: u32 },

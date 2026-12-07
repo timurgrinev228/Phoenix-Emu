@@ -2258,6 +2258,24 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         });
     }
 
+    // ---- FRECPS / FRSQRTS (vector reciprocal step) -----------------------
+    // 0 Q U 01110 sz 1 Rm 1 opcode Rn Rd; opcode 0x3F, bit 23 selects the
+    // square-root variant. Half-precision forms (sz=01) are not supported.
+    let recip_step = word & 0xFFA0_FC00;
+    if matches!(recip_step,
+        0x0E20_FC00 | 0x4E20_FC00 | 0x0E60_FC00 | 0x4E60_FC00
+        | 0x0EA0_FC00 | 0x4EA0_FC00 | 0x0EE0_FC00 | 0x4EE0_FC00)
+    {
+        return Some(IrOp::NeonRecipStep {
+            vd: (word & 0x1F) as u8,
+            vn: field(word, 5, 0x1F) as u8,
+            vm: field(word, 16, 0x1F) as u8,
+            elem_bytes: if (word & 0x0040_0000) != 0 { 8 } else { 4 },
+            q: (word & 0x4000_0000) != 0,
+            rsqrts: (word & 0x0080_0000) != 0,
+        });
+    }
+
     // ---- Three-source SIMD: FADD/FSUB/FMUL/FMLA and integer ADD/SUB/MUL ---
     // 0 Q U 01110 size 1 Rm 1 opcode Rn Rd
     // 64-bit three-source SIMD forms (Q=0) use 0x0E20_0000.
@@ -3643,6 +3661,9 @@ mod tests {
         assert!(matches!(d(0x6e22dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 4, .. }));  // fmul 4s
         assert!(matches!(d(0x6e62dc20), IrOp::NeonMul { vd: 0, vn: 1, vm: 2, lanes: 2, .. }));  // fmul 2d
         assert!(matches!(d(0x4e22cc20), IrOp::NeonFmla { vd: 0, vn: 1, vm: 2, lanes: 4, .. })); // fmla 4s
+        assert!(matches!(d(0x4e26fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: false }));
+        assert!(matches!(d(0x4e66fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 8, q: true, rsqrts: false }));
+        assert!(matches!(d(0x4ea6fe31), IrOp::NeonRecipStep { vd: 17, vn: 17, vm: 6, elem_bytes: 4, q: true, rsqrts: true }));
         assert!(matches!(d(0x4e62cc20), IrOp::NeonFmla { vd: 0, vn: 1, vm: 2, lanes: 2, .. })); // fmla 2d
         assert!(matches!(d(0x4ea28420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 4, .. }));  // add 4s
         assert!(matches!(d(0x4ee28420), IrOp::NeonAdd { vd: 0, vn: 1, vm: 2, lanes: 2, .. }));  // add 2d

@@ -144,6 +144,7 @@ pub struct HostHelpers {
     pub phoenix_scvtf_fixed: u64,
     pub phoenix_tbl: u64,
     pub phoenix_fmla_elem: u64,
+    pub phoenix_recip_step: u64,
 }
 
 impl HostHelpers {
@@ -179,6 +180,7 @@ impl HostHelpers {
             phoenix_scvtf_fixed: addr!(phoenix_scvtf_fixed),
             phoenix_tbl: addr!(phoenix_tbl),
             phoenix_fmla_elem: addr!(phoenix_fmla_elem),
+            phoenix_recip_step: addr!(phoenix_recip_step),
         }
     }
 }
@@ -550,6 +552,44 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
             8 => for i in 0..2 { let x=f64::from_le_bytes(av[i*8..i*8+8].try_into().unwrap()); let y=f64::from_le_bytes(bv[i*8..i*8+8].try_into().unwrap()); out[i*8..i*8+8].copy_from_slice(&(x/y).to_le_bytes()); },
             4 => for i in 0..4 { let x=f32::from_le_bytes(av[i*4..i*4+4].try_into().unwrap()); let y=f32::from_le_bytes(bv[i*4..i*4+4].try_into().unwrap()); out[i*4..i*4+4].copy_from_slice(&(x/y).to_le_bytes()); },
             _ => {}
+        }
+    }
+}
+
+
+#[no_mangle]
+/// FRECPS/FRSQRTS: compute 2 - a*b, or (3 - a*b)/2, per lane. Writes a zero
+/// upper half for Q=0 like a 64-bit vector write.
+pub extern "C" fn phoenix_recip_step(
+    dst: *mut u8, a: *const u8, b: *const u8, flags: u64,
+) {
+    let elem = flags & 0xFF;
+    let q = (flags >> 8) & 1;
+    let rsqrts = (flags >> 16) & 1;
+    unsafe {
+        let av = core::slice::from_raw_parts(a, 16);
+        let bv = core::slice::from_raw_parts(b, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        if elem == 8 {
+            let n = if q != 0 { 2 } else { 1 };
+            for i in 0..n {
+                let x = f64::from_le_bytes(av[i*8..i*8+8].try_into().unwrap());
+                let y = f64::from_le_bytes(bv[i*8..i*8+8].try_into().unwrap());
+                let prod = (-x).mul_add(y, if rsqrts != 0 { 3.0 } else { 2.0 });
+                let r = if rsqrts != 0 { prod * 0.5 } else { prod };
+                out[i*8..i*8+8].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 1 { out[8..16].fill(0); }
+        } else {
+            let n = if q != 0 { 4 } else { 2 };
+            for i in 0..n {
+                let x = f32::from_le_bytes(av[i*4..i*4+4].try_into().unwrap());
+                let y = f32::from_le_bytes(bv[i*4..i*4+4].try_into().unwrap());
+                let prod = (-x).mul_add(y, if rsqrts != 0 { 3.0 } else { 2.0 });
+                let r = if rsqrts != 0 { prod * 0.5 } else { prod };
+                out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
+            }
+            if n == 2 { out[8..16].fill(0); }
         }
     }
 }
