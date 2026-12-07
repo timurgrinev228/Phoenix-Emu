@@ -386,7 +386,7 @@ fn block_slots() -> &'static BlockSlots {
 }
 
 fn record_block(entry: u64, len: usize, guest_pc: u64) {
-    let slots = block_slots();
+    let mut slots = block_slots();
     let mut index = block_index().lock().unwrap_or_else(|e| e.into_inner());
     let len_now = BLOCK_LEN.load(Ordering::Relaxed);
     // Key on the host entry, not the guest PC: each guest thread has its own
@@ -419,7 +419,11 @@ fn record_block(entry: u64, len: usize, guest_pc: u64) {
             let i = len_now;
             BLOCK_LEN.store(i + 1, Ordering::Release);
             index.insert(entry, i);
-            return record_block(entry, len, guest_pc);
+            // Use the new array directly. Recursing here re-locked the
+            // non-reentrant BLOCK_INDEX mutex and wedged the thread once the
+            // launcher had compiled a quarter-million blocks.
+            slots = unsafe { &*raw };
+            i
         }
     };
     let slot = &slots.slots[slot_idx];
@@ -1704,6 +1708,20 @@ fn find_guest_elf(root: &Path) -> Option<PathBuf> {
 
 fn main() {
     init_trace_fd();
+    sys::note_main_tid();
+    // Diagnostics: let a same-user debugger attach to a wedged guest thread.
+    if std::env::var_os("PHOENIX_ALLOW_PTRACE").is_some() {
+        unsafe {
+            sys::raw::syscall5(
+                sys::raw::SYS_PRCTL,
+                0x5961_6d61, // PR_SET_PTRACER
+                u64::MAX,    // PR_SET_PTRACER_ANY
+                0,
+                0,
+                0,
+            );
+        }
+    }
     disable_guest_aslr();
     // Resolve native Wayland/graphics symbols once at startup via the thunk
     // table; guest programs can be bound to these addresses by the bridge.

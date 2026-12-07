@@ -2231,8 +2231,8 @@ impl Emitter {
                 a.mov(rax, gs(OFF_EXCL_VAL))?;
                 self.store_reg(&mut a, *destination, rax)?;
             }
-            IrOp::NeonAdd { vd, vn, vm, lanes } => {
-                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Add)?;
+            IrOp::NeonAdd { vd, vn, vm, lanes, elem_bytes, fp } => {
+                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, *elem_bytes, *fp, NeonInt::Add)?;
             }
             IrOp::NeonAddScalar64 { vd, vn, vm, sub } => {
                 a.movq(xmm0, slot(*vn))?;
@@ -2245,14 +2245,14 @@ impl Emitter {
                 // A scalar SIMD write clears the upper 64 bits of Vd.
                 a.mov(qword_ptr(r14 + (CTX_VREGS + (*vd as usize & 31) * 16 + 8) as i32), 0i32)?;
             }
-            IrOp::NeonSub { vd, vn, vm, lanes } => {
-                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Sub)?;
+            IrOp::NeonSub { vd, vn, vm, lanes, elem_bytes, fp } => {
+                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, *elem_bytes, *fp, NeonInt::Sub)?;
             }
-            IrOp::NeonMul { vd, vn, vm, lanes } => {
-                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, NeonInt::Mul)?;
+            IrOp::NeonMul { vd, vn, vm, lanes, elem_bytes, fp } => {
+                self.neon_int(&mut a, *vd, *vn, *vm, *lanes, *elem_bytes, *fp, NeonInt::Mul)?;
             }
-            IrOp::NeonFmla { vd, vn, vm, lanes } => {
-                self.neon_fmla(&mut a, *vd, *vn, *vm, *lanes)?;
+            IrOp::NeonFmla { vd, vn, vm, lanes, elem_bytes } => {
+                self.neon_fmla(&mut a, *vd, *vn, *vm, *lanes, *elem_bytes)?;
             }
             IrOp::NeonUmaxp { vd, vn, vm, lanes } => {
                 if *lanes == 16 {
@@ -2415,6 +2415,39 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonUmax { vd, vn, vm, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *elem_bytes {
+                    1 => a.pmaxub(xmm0, xmm1)?,
+                    2 => a.pmaxuw(xmm0, xmm1)?,
+                    4 => a.pmaxud(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonUmax elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonUmin { vd, vn, vm, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *elem_bytes {
+                    1 => a.pminub(xmm0, xmm1)?,
+                    2 => a.pminuw(xmm0, xmm1)?,
+                    4 => a.pminud(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonUmin elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
+            IrOp::NeonSmin { vd, vn, vm, elem_bytes } => {
+                a.movdqu(xmm0, slot(*vn))?;
+                a.movdqu(xmm1, slot(*vm))?;
+                match *elem_bytes {
+                    1 => a.pminsb(xmm0, xmm1)?,
+                    2 => a.pminsw(xmm0, xmm1)?,
+                    4 => a.pminsd(xmm0, xmm1)?,
+                    _ => return Err(JitError::Unsupported("NeonSmin elem_bytes")),
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonCmp { vd, vn, vm, lanes, kind, signed } => {
                 // SSE only has signed `pcmpgt*`. For unsigned compares flip
                 // each element's sign bit first. LT/LE are GT/GE with the
@@ -2486,6 +2519,17 @@ impl Emitter {
                 }
                 a.movdqu(slot(*vd), xmm0)?;
             }
+            IrOp::NeonMovImmWord { vd, value, q } => {
+                a.mov(eax, *value as i32)?;
+                a.movd(xmm0, eax)?;
+                if *q { a.pshufd(xmm0, xmm0, 0b01_00_01_00)?; }
+                else {
+                    a.mov(rax, 0x8000_0000_0000_0000u64)?;
+                    a.movq(xmm1, rax)?;
+                    a.por(xmm0, xmm1)?;
+                }
+                a.movdqu(slot(*vd), xmm0)?;
+            }
             IrOp::NeonFmovFpImm { vd, bits, size } => {
                 let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
                 a.mov(rax, *bits as i64)?;
@@ -2537,6 +2581,22 @@ impl Emitter {
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_vfdiv))?;
                 self.call_safe(&mut a)?;
             }
+            IrOp::FcvtScalar { vd, vn, from_bytes, to_bytes } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                match (*from_bytes, *to_bytes) {
+                    (4, 8) => {
+                        a.cvtss2sd(xmm0, dword_ptr(r14 + src))?;
+                        a.movq(qword_ptr(r14 + off), xmm0)?;
+                    }
+                    (8, 4) => {
+                        a.cvtsd2ss(xmm0, qword_ptr(r14 + src))?;
+                        a.movd(dword_ptr(r14 + off), xmm0)?;
+                        a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                    }
+                    _ => return Err(JitError::Unsupported("fcvt scalar width")),
+                }
+            }
             IrOp::Fcvtzu { rd, vn, size, wide } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
                 a.mov(rdi, qword_ptr(r14 + src))?;
@@ -2559,6 +2619,48 @@ impl Emitter {
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvt_int))?;
                 self.call_safe(&mut a)?;
                 self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::FcvtzFixed { rd, vn, src64, wide, unsigned, fbits } => {
+                a.mov(rdi, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                let mut flags = 0u64;
+                if *src64 { flags |= 1; }
+                if *wide { flags |= 2; }
+                if *unsigned { flags |= 4; }
+                a.mov(rsi, flags)?;
+                a.mov(rdx, *fbits as u64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fcvtz_fixed))?;
+                self.call_safe(&mut a)?;
+                self.store_reg(&mut a, *rd, rax)?;
+            }
+            IrOp::ScvtfFixed { vd, rn, src64, dst64, unsigned, fbits } => {
+                self.load_reg(&mut a, *rn, rdi)?;
+                let mut flags = 0u64;
+                if *src64 { flags |= 1; }
+                if *dst64 { flags |= 2; }
+                if *unsigned { flags |= 4; }
+                a.mov(rsi, flags)?;
+                a.mov(rdx, *fbits as u64)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_scvtf_fixed))?;
+                self.call_safe(&mut a)?;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *dst64 {
+                    a.mov(qword_ptr(r14 + off), rax)?;
+                } else {
+                    a.mov(dword_ptr(r14 + off), eax)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
+            }
+            IrOp::Fsqrt { vd, vn, size } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                if *size == 8 {
+                    a.sqrtsd(xmm0, qword_ptr(r14 + src))?;
+                    a.movq(qword_ptr(r14 + off), xmm0)?;
+                } else {
+                    a.sqrtss(xmm0, dword_ptr(r14 + src))?;
+                    a.movd(dword_ptr(r14 + off), xmm0)?;
+                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
+                }
             }
             IrOp::Fabs { vd, vn, size } => {
                 let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
@@ -2614,15 +2716,13 @@ impl Emitter {
                     a.movq(qword_ptr(r14 + off + 8), xmm0)?;
                 }
             }
-            IrOp::NeonUshl { vd, vn, vm, elem_bytes } => {
+            IrOp::NeonUshl { vd, vn, vm, elem_bytes, signed } => {
                 a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
                 a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
                 a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
-                a.mov(rcx, *elem_bytes as i64)?;
-                a.sub(rsp, 8i32)?;
+                a.mov(rcx, (*elem_bytes as u64) | ((*signed as u64) << 8))?;
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_vushl))?;
                 self.call_safe(&mut a)?;
-                a.add(rsp, 8i32)?;
             }
             IrOp::NeonMvn16 { vd, vn } => {
                 a.movdqu(xmm0, slot(*vn))?;
@@ -2666,12 +2766,34 @@ impl Emitter {
                 self.call_safe(&mut a)?;
                 self.reload_all(&mut a)?;
             }
-            IrOp::NeonLd1Lane { vt, base, index, elem_bytes } => {
+            IrOp::NeonFmlaElem { vd, vn, vm, lane, elem_bytes, sub } => {
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                let flags = (*elem_bytes as u64)
+                    | ((*sub as u64) << 8)
+                    | ((*lane as u64) << 16);
+                a.mov(rcx, flags)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fmla_elem))?;
+                self.call_safe(&mut a)?;
+            }
+            IrOp::NeonLd1Lane { vt, base, index, elem_bytes, post } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
+                if *post {
+                    a.lea(rcx, qword_ptr(rdx + *elem_bytes as i32))?;
+                    self.store_reg(&mut a, *base, rcx)?;
+                }
                 load_mem(&mut a, rax, rdx, 0, *elem_bytes as u32, false)?;
-                let off = CTX_VREGS + ((*vt as usize & 31) * 16) + (*index as usize) * 8;
-                a.mov(qword_ptr(r14 + off as i32), rax)?;
+                let off = CTX_VREGS
+                    + ((*vt as usize & 31) * 16)
+                    + (*index as usize) * (*elem_bytes as usize);
+                match *elem_bytes {
+                    8 => a.mov(qword_ptr(r14 + off as i32), rax)?,
+                    4 => a.mov(dword_ptr(r14 + off as i32), eax)?,
+                    2 => a.mov(word_ptr(r14 + off as i32), ax)?,
+                    _ => a.mov(byte_ptr(r14 + off as i32), al)?,
+                }
             }
             IrOp::NeonLd1R { vt, base, disp, elem_bytes, post } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
@@ -2694,6 +2816,15 @@ impl Emitter {
                 a.mov(rcx, *high as i64)?;
                 self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_xtn))?;
                 self.call_safe(&mut a)?;
+            }
+            IrOp::ScalarShlImm { vd, vn, amount } => {
+                let src = (CTX_VREGS + (*vn as usize & 31) * 16) as i32;
+                let dst = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
+                a.mov(rax, qword_ptr(r14 + src))?;
+                a.mov(ecx, *amount as i32)?;
+                a.shl(rax, cl)?;
+                a.mov(qword_ptr(r14 + dst), rax)?;
+                a.mov(qword_ptr(r14 + dst + 8), 0i32)?;
             }
             IrOp::NeonShlImm { vd, vn, elem_bytes, amount } => {
                 a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
@@ -2888,6 +3019,31 @@ impl Emitter {
                 a.or(ecx, esi)?;
                 a.mov(gs(OFF_NZCV), ecx)?;
                 self.flags_from_nzcv(&mut a, false)?;
+                self.carry_inverted = false;
+            }
+            IrOp::Fccmp { vn, vm, cond, size, nzcv } => {
+                self.restore_guest_flags(&mut a)?;
+                self.set_cond(&mut a, *cond, self.carry_inverted)?;
+                a.movzx(ecx, al)?;
+                if *size == 8 {
+                    a.mov(rdi, qword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.mov(rsi, qword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                } else {
+                    a.mov(edi, dword_ptr(r14 + (CTX_VREGS + (*vn as usize & 31) * 16) as i32))?;
+                    a.mov(esi, dword_ptr(r14 + (CTX_VREGS + (*vm as usize & 31) * 16) as i32))?;
+                }
+                // Flags = size | cond_true << 8 | nzcv << 16. ECX already holds
+                // the JIT-evaluated condition; never put helper arguments in
+                // R8-R11, they cache guest X3-X6.
+                a.mov(edx, ecx)?;
+                a.shl(edx, 8)?;
+                a.or(edx, *size as i32)?;
+                a.or(edx, (*nzcv as i32) << 16)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_fccmp))?;
+                self.call_safe(&mut a)?;
+                a.mov(gs32(OFF_NZCV), eax)?;
+                self.flags_from_nzcv(&mut a, false)?;
+                self.flags_live = false;
                 self.carry_inverted = false;
             }
             IrOp::Fcsel { vd, vn, vm, cond, size } => {
@@ -3124,50 +3280,6 @@ impl Emitter {
                         a.mov(eax, eax)?;
                         a.cvtsi2ss(xmm0, rax)?;
                     }
-                    a.movd(dword_ptr(r14 + off), xmm0)?;
-                    a.mov(qword_ptr(r14 + off + 8), 0i32)?;
-                }
-            }
-            IrOp::UcvtfFixed { vd, rn, wide, dbl, fbits, signed } => {
-                let v = self.load_reg(&mut a, *rn, rax)?;
-                a.mov(rax, v)?;
-                let off = (CTX_VREGS + (*vd as usize & 31) * 16) as i32;
-                if *dbl {
-                    if *wide {
-                        if *signed {
-                            a.cvtsi2sd(xmm0, rax)?;
-                        } else {
-                            // Split the unsigned 64-bit value into two
-                            // positive halves before converting.
-                            a.mov(rdx, rax)?;
-                            a.shr(rax, 32)?;
-                            a.and(edx, 0xffff_ffffu32)?;
-                            a.cvtsi2sd(xmm1, rax)?;
-                            a.cvtsi2sd(xmm0, rdx)?;
-                            a.mov(rax, 0x41f0_0000_0000_0000u64)?; // 2^32
-                            a.movq(xmm2, rax)?;
-                            a.mulsd(xmm1, xmm2)?;
-                            a.addsd(xmm0, xmm1)?;
-                        }
-                    } else if *signed {
-                        a.movsxd(rax, eax)?;
-                        a.cvtsi2sd(xmm0, rax)?;
-                    } else {
-                        a.mov(eax, eax)?;
-                        a.cvtsi2sd(xmm0, rax)?;
-                    }
-                    let scale = 2f64.powi(-(*fbits as i32)).to_bits();
-                    a.mov(rax, scale as i64)?;
-                    a.movq(xmm2, rax)?;
-                    a.mulsd(xmm0, xmm2)?;
-                    a.movq(qword_ptr(r14 + off), xmm0)?;
-                } else {
-                    if *signed { a.movsxd(rax, eax)?; } else { a.mov(eax, eax)?; }
-                    a.cvtsi2ss(xmm0, rax)?;
-                    let scale = 2f32.powi(-(*fbits as i32)).to_bits();
-                    a.mov(eax, scale as i32)?;
-                    a.movd(xmm2, eax)?;
-                    a.mulss(xmm0, xmm2)?;
                     a.movd(dword_ptr(r14 + off), xmm0)?;
                     a.mov(qword_ptr(r14 + off + 8), 0i32)?;
                 }
@@ -3561,19 +3673,16 @@ impl Emitter {
                 a.palignr(xmm0, xmm1, *imm4 as u32)?;
                 a.movdqu(slot(*vd), xmm0)?;
             }
-            IrOp::NeonTbl { vd, vn, vm, tables } => {
-                if *tables != 1 || !self.features.has(CpuFeatures::SSSE3) {
-                    self.neon_fallback(&mut a, 0x54)?;
-                } else {
-                    a.movdqu(xmm0, slot(*vn))?;
-                    a.movdqu(xmm1, slot(*vm))?;
-                    if self.features.has(CpuFeatures::AVX2) {
-                        a.vpshufb(xmm0, xmm0, xmm1)?; // VEX form
-                    } else {
-                        a.pshufb(xmm0, xmm1)?; // legacy SSSE3 form
-                    }
-                    a.movdqu(slot(*vd), xmm0)?;
-                }
+            IrOp::NeonTbl { vd, vn, vm, tables, elem_bytes, extend } => {
+                a.mov(rdi, r14)?; a.add(rdi, (CTX_VREGS + (*vd as usize & 31) * 16) as i32)?;
+                a.mov(rsi, r14)?; a.add(rsi, (CTX_VREGS + (*vn as usize & 31) * 16) as i32)?;
+                a.mov(rdx, r14)?; a.add(rdx, (CTX_VREGS + (*vm as usize & 31) * 16) as i32)?;
+                let flags = (*tables as u64)
+                    | ((*elem_bytes as u64) << 8)
+                    | ((*extend as u64) << 16);
+                a.mov(rcx, flags)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_tbl))?;
+                self.call_safe(&mut a)?;
             }
             IrOp::NeonStorePair { vt, vt2, base, disp, mode, elem_bytes } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
@@ -4178,6 +4287,8 @@ impl Emitter {
         vn: u8,
         vm: u8,
         lanes: u8,
+        elem_bytes: u8,
+        fp: bool,
         op: NeonInt,
     ) -> Result<(), JitError> {
         if lanes != 4 && lanes != 2 && lanes != 8 && lanes != 16 {
@@ -4186,7 +4297,53 @@ impl Emitter {
         }
         a.movdqu(xmm0, slot(vn))?;
         a.movdqu(xmm1, slot(vm))?;
+        if fp {
+            match (op, elem_bytes) {
+                (NeonInt::Add, 4) => { a.addps(xmm0, xmm1)?; }
+                (NeonInt::Add, 8) => { a.addpd(xmm0, xmm1)?; }
+                (NeonInt::Sub, 4) => { a.subps(xmm0, xmm1)?; }
+                (NeonInt::Sub, 8) => { a.subpd(xmm0, xmm1)?; }
+                (NeonInt::Mul, 4) => { a.mulps(xmm0, xmm1)?; }
+                (NeonInt::Mul, 8) => { a.mulpd(xmm0, xmm1)?; }
+                _ => {
+                    self.cur_op = IrOpName::Neon;
+                    return self.neon_fallback(a, 0x13);
+                }
+            }
+            a.movdqu(slot(vd), xmm0)?;
+            return Ok(());
+        }
         match op {
+            // 64-bit integer lanes have no SSE/SSE2 packed add; split the
+            // register into two GPR halves. Only ADD/SUB exist for 2D.
+            NeonInt::Add if elem_bytes == 8 => {
+                a.movq(rax, xmm0)?;
+                a.movq(rdx, xmm1)?;
+                a.add(rax, rdx)?;
+                a.movq(xmm2, rax)?;
+                a.psrldq(xmm0, 8)?;
+                a.psrldq(xmm1, 8)?;
+                a.movq(rax, xmm0)?;
+                a.movq(rdx, xmm1)?;
+                a.add(rax, rdx)?;
+                a.movq(xmm0, rax)?;
+                a.pslldq(xmm0, 8)?;
+                a.por(xmm0, xmm2)?;
+            }
+            NeonInt::Sub if elem_bytes == 8 => {
+                a.movq(rax, xmm0)?;
+                a.movq(rdx, xmm1)?;
+                a.sub(rax, rdx)?;
+                a.movq(xmm2, rax)?;
+                a.psrldq(xmm0, 8)?;
+                a.psrldq(xmm1, 8)?;
+                a.movq(rax, xmm0)?;
+                a.movq(rdx, xmm1)?;
+                a.sub(rax, rdx)?;
+                a.movq(xmm0, rax)?;
+                a.pslldq(xmm0, 8)?;
+                a.por(xmm0, xmm2)?;
+            }
             NeonInt::Add => match lanes {
                 16 => { a.paddb(xmm0, xmm1)?; }
                 8 => { a.paddw(xmm0, xmm1)?; }
@@ -4212,7 +4369,7 @@ impl Emitter {
         Ok(())
     }
 
-    fn neon_fmla(&mut self, a: &mut CodeAssembler, vd: u8, vn: u8, vm: u8, lanes: u8) -> Result<(), JitError> {
+    fn neon_fmla(&mut self, a: &mut CodeAssembler, vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8) -> Result<(), JitError> {
         if lanes != 4 && lanes != 2 {
             self.cur_op = IrOpName::Neon;
             return self.neon_fallback(a, 0x12);
@@ -4221,12 +4378,13 @@ impl Emitter {
         a.movdqu(xmm1, slot(vn))?;
         a.movdqu(xmm2, slot(vm))?;
         if self.features.has(CpuFeatures::FMA) {
-            // vfmadd132ps: dest = dest*src3 + src2 ; pick operands to compute
-            // acc = vn*vm + acc.
-            a.vfmadd231ps(xmm0, xmm1, xmm2)?;
+            // vfmadd231ps/pd: dest = dest*src3 + src2 ; pick operands so the
+            // result is acc = vn*vm + acc.
+            if elem_bytes == 8 { a.vfmadd231pd(xmm0, xmm1, xmm2)?; }
+            else { a.vfmadd231ps(xmm0, xmm1, xmm2)?; }
         } else {
-            a.mulps(xmm1, xmm2)?;
-            a.addps(xmm0, xmm1)?;
+            if elem_bytes == 8 { a.mulpd(xmm1, xmm2)?; a.addpd(xmm0, xmm1)?; }
+            else { a.mulps(xmm1, xmm2)?; a.addps(xmm0, xmm1)?; }
         }
         a.movdqu(slot(vd), xmm0)?;
         Ok(())

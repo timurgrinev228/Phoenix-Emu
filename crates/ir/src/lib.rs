@@ -345,7 +345,7 @@ pub enum IrOp {
     AtomicRmw { operation: u8, source: RegIndex, destination: RegIndex, base: RegIndex, size: u32 },
 
     // ---- NEON (subset; see jit) ----
-    NeonAdd { vd: u8, vn: u8, vm: u8, lanes: u8 },
+    NeonAdd { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
     /// Scalar three-same 64-bit integer add/sub (`add/sub Dd, Dn, Dm`).
     /// Unlike the vector forms this carries across the whole 64-bit lane.
     NeonAddScalar64 { vd: u8, vn: u8, vm: u8, sub: bool },
@@ -365,7 +365,6 @@ pub enum IrOp {
     /// UCVTF: convert an unsigned GPR to a scalar FP register.
     Ucvtf { vd: u8, rn: RegIndex, wide: bool, dbl: bool },
     /// UCVTF with fixed-point scale: value = unsigned(GPR) / 2^fbits.
-    UcvtfFixed { vd: u8, rn: RegIndex, wide: bool, dbl: bool, fbits: u32, signed: bool },
     /// FMOV between scalar FP/vector registers (64- or 32-bit).
     NeonMov { vd: u8, vn: u8, size: u8 },
     /// SCVTF: signed GPR to scalar FP.
@@ -388,6 +387,8 @@ pub enum IrOp {
     Fcsel { vd: u8, vn: u8, vm: u8, cond: Cond, size: u8 },
     /// FCMP: compare two scalar FP values and write PSTATE.NZCV.
     Fcmp { vn: u8, vm: u8, size: u8 },
+    /// FCCMP/FCCMPE: compare only when `cond` holds, otherwise install `nzcv`.
+    Fccmp { vn: u8, vm: u8, cond: Cond, size: u8, nzcv: u8 },
     FcmpZero { vn: u8, size: u8 },
     /// FDIV: scalar FP division (size 4 or 8).
     Fdiv { vd: u8, vn: u8, vm: u8, size: u8 },
@@ -396,10 +397,18 @@ pub enum IrOp {
     /// FRINTM/FINTRINTA etc: round scalar FP by mode (0=floor,1=ceil,2=trunc).
     Frint { vd: u8, vn: u8, size: u8, mode: u8 },
     Fabs { vd: u8, vn: u8, size: u8 },
+    /// FSQRT: scalar FP square root.
+    Fsqrt { vd: u8, vn: u8, size: u8 },
     /// FCVTZS: scalar FP to signed integer GPR.
     Fcvtzs { rd: RegIndex, vn: u8, size: u8, wide: bool, mode: u8 },
     /// FCVTZU: scalar FP to unsigned integer GPR.
     Fcvtzu { rd: RegIndex, vn: u8, size: u8, wide: bool },
+    /// FCVTZS/FCVTZU (fixed-point): scaled FP to integer.
+    FcvtzFixed { rd: RegIndex, vn: u8, src64: bool, wide: bool, unsigned: bool, fbits: u8 },
+    /// SCVTF/UCVTF (fixed-point): scaled integer to FP.
+    ScvtfFixed { vd: u8, rn: RegIndex, src64: bool, dst64: bool, unsigned: bool, fbits: u8 },
+    /// FCVT (scalar): convert between single and double precision in place.
+    FcvtScalar { vd: u8, vn: u8, from_bytes: u8, to_bytes: u8 },
     /// Vector FP divide (4S/2D).
     NeonFdiv { vd: u8, vn: u8, vm: u8, size: u8 },
     /// Vector FRINTM (round toward minus infinity).
@@ -416,7 +425,9 @@ pub enum IrOp {
     NeonMovImm16 { vd: u8, imm16: u16, q: bool },
     /// Vector logical shift-left immediate.
     NeonShlImm { vd: u8, vn: u8, elem_bytes: u8, amount: u32 },
-    NeonUshl { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    /// Scalar SHL Dd, Dn, #imm: shift the low 64 bits and zero the upper half.
+    ScalarShlImm { vd: u8, vn: u8, amount: u32 },
+    NeonUshl { vd: u8, vn: u8, vm: u8, elem_bytes: u8, signed: bool },
     NeonOrr { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// ADD/SUB (extended register): Rn op (extend(Rm) << amount).
     /// FABD: absolute difference of two scalar FP values.
@@ -437,9 +448,11 @@ pub enum IrOp {
     NeonLd1R { vt: u8, base: RegIndex, disp: i64, elem_bytes: u8, post: bool },
     /// LD1 single-structure lane load: read `elem_bytes` into the indexed
     /// half of Vt (e.g. `ld1 {v4.d}[1], [x16]` writes vregs[4] + 8).
-    NeonLd1Lane { vt: u8, base: RegIndex, index: u8, elem_bytes: u8 },
+    NeonLd1Lane { vt: u8, base: RegIndex, index: u8, elem_bytes: u8, post: bool },
     /// FMUL Vd.<T>, Vn.<T>, Vm.<T>[lane]: multiply by a replicated element.
     NeonFmulElem { vd: u8, vn: u8, vm: u8, lane: u8, elem_bytes: u8 },
+    /// FMLA/FMLS by element: Vd += or -= Vn * Vm[lane].
+    NeonFmlaElem { vd: u8, vn: u8, vm: u8, lane: u8, elem_bytes: u8, sub: bool },
     /// SCVTF from a scalar FP/vector register (source is in Vn, not a GPR).
     FpScvtf { vd: u8, vn: u8, size: u8 },
     /// UCVTF Dd,Dn: unsigned scalar integer in a vector register to double.
@@ -461,6 +474,11 @@ pub enum IrOp {
     NeonUzp1 { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// SMAX: lane-wise signed maximum of two vectors.
     NeonSmax { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    /// Vector lane-wise unsigned maximum/minimum.
+    NeonUmax { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    NeonUmin { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
+    /// Vector lane-wise signed minimum.
+    NeonSmin { vd: u8, vn: u8, vm: u8, elem_bytes: u8 },
     /// Vector integer compare. kind: 2=GT, 3=GE, 4=LT, 5=LE.
     /// `signed` selects CMGT/CMGE vs CMHI/CMHS.
     NeonCmp { vd: u8, vn: u8, vm: u8, lanes: u8, kind: u8, signed: bool },
@@ -470,10 +488,10 @@ pub enum IrOp {
     NeonUmaxp { vd: u8, vn: u8, vm: u8, lanes: u8 },
     /// NEON unsigned minimum across vector pairs (UMINP).
     NeonUminp { vd: u8, vn: u8, vm: u8, lanes: u8 },
-    NeonSub { vd: u8, vn: u8, vm: u8, lanes: u8 },
-    NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8 },
-    NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8 },
-    NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8 },
+    NeonSub { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
+    NeonMul { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8, fp: bool },
+    NeonFmla { vd: u8, vn: u8, vm: u8, lanes: u8, elem_bytes: u8 },
+    NeonTbl { vd: u8, vn: u8, vm: u8, tables: u8, elem_bytes: u8, extend: bool },
     /// NEON EXT: concatenate vn:vm bytes and extract 16 bytes starting at lsb.
     NeonExt { vd: u8, vn: u8, vm: u8, lsb: u32 },
     /// EXT Vd.16B, Vn.16B, Vm.16B, #imm4 — extract bytes from Vn:Vm.
@@ -533,6 +551,8 @@ pub enum IrOp {
     NeonZero { vd: u8 },
     /// MOVI Vd.16B, #imm8 (each byte replicated).
     NeonMovImm { vd: u8, imm8: u8, elem_bytes: u8, q: bool },
+    /// MOVI Vd.2S/4S, #imm32 (LSL #8/#16/#24 or MSL #8/#16 variants).
+    NeonMovImmWord { vd: u8, value: u32, q: bool },
     /// MVNI: like NeonMovImm, but the replicated lanes are inverted.
     NeonMvni { vd: u8, imm8: u8, elem_bytes: u8, q: bool },
 

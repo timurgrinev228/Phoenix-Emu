@@ -407,12 +407,27 @@ pub extern "C" fn fault_handler(
         state::log_u64(unsafe { raw::syscall0(raw::SYS_GETTID) as u64 });
         state::log_str(" ctx ");
         state::log_u64(state::current_context() as u64);
-        state::log_str(" gx0 ");
-        state::log_u64(unsafe { state::current_context().cast::<CpuState>().as_ref().map_or(0, |c| c.x[0]) });
-        state::log_str(" gx19 ");
-        state::log_u64(unsafe { state::current_context().cast::<CpuState>().as_ref().map_or(0, |c| c.x[19]) });
         let ctx = state::current_context();
-        state::log_u64(if ctx.is_null() { 0 } else { unsafe { (*ctx).sp } });
+        if !ctx.is_null() {
+            let c = unsafe { &*ctx.cast::<CpuState>() };
+            for r in 0usize..5 {
+                state::log_str(" gx");
+                state::log_u64(r as u64);
+                state::log_str(" ");
+                state::log_u64(c.x[r]);
+            }
+            state::log_str(" gx19 ");
+            state::log_u64(c.x[19]);
+            state::log_str(" gx20 ");
+            state::log_u64(c.x[20]);
+            state::log_str(" gx21 ");
+            state::log_u64(c.x[21]);
+            state::log_str(" sp ");
+            state::log_u64(c.sp);
+            state::log_str(" insn ");
+            let pc = c.pc;
+            state::log_u64(unsafe { core::ptr::read_volatile(pc as *const u32) } as u64);
+        }
         state::log_str("\n");
         if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
             fault_dump_maps();

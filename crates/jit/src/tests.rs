@@ -1624,7 +1624,7 @@ fn ld1_lane_loads_the_indexed_vector_half() {
     unsafe { sys::set_gs_base(&state).unwrap() };
     let block = IrBlock {
         pc_start: 0x1000,
-        ops: vec![IrOp::NeonLd1Lane { vt: 4, base: 16, index: 1, elem_bytes: 8 }],
+        ops: vec![IrOp::NeonLd1Lane { vt: 4, base: 16, index: 1, elem_bytes: 8, post: false }],
         pc_map: vec![(0, 0x1000)],
         ..Default::default()
     };

@@ -35,6 +35,12 @@ pub fn set_guest_brk_base(base: u64) {
 
 // Guest AArch64 syscall numbers not present in phoenix-emu-ir (asm-generic/unistd.h).
 pub const GUEST_EPOLL_CREATE1: u64 = 20;
+/// AArch64 `inotify_init1` (26), `inotify_add_watch` (27), `inotify_rm_watch` (28).
+pub const GUEST_INOTIFY_INIT1: u64 = 26;
+pub const GUEST_INOTIFY_ADD_WATCH: u64 = 27;
+pub const GUEST_INOTIFY_RM_WATCH: u64 = 28;
+/// AArch64 `memfd_create` (279); host x86-64 is 319.
+pub const GUEST_MEMFD_CREATE: u64 = 279;
 pub const GUEST_EPOLL_CTL: u64 = 21;
 pub const GUEST_EPOLL_PWAIT: u64 = 22;
 /// AArch64 `fstat` is `__NR3264_fstat` (80). `ir::syscalls::FSTAT`
@@ -612,6 +618,10 @@ pub fn map_syscall(nr: u64) -> Option<SyscallAction> {
         g::UNAME => Translate { name: "uname" },
         g::READLINKAT => Translate { name: "readlinkat" },
         g::EVENTFD2 => Forward { host_nr: raw::SYS_EVENTFD2, name: "eventfd2" },
+        GUEST_INOTIFY_INIT1 => Forward { host_nr: raw::SYS_INOTIFY_INIT1, name: "inotify_init1" },
+        GUEST_INOTIFY_ADD_WATCH => Forward { host_nr: raw::SYS_INOTIFY_ADD_WATCH, name: "inotify_add_watch" },
+        GUEST_INOTIFY_RM_WATCH => Forward { host_nr: raw::SYS_INOTIFY_RM_WATCH, name: "inotify_rm_watch" },
+        GUEST_MEMFD_CREATE => Forward { host_nr: raw::SYS_MEMFD_CREATE, name: "memfd_create" },
         // AArch64 79 is newfstatat; forwarding it to host 79 (getcwd) made
         // ld.so think the main executable did not exist.
         79 => Translate { name: "newfstatat" },
@@ -1238,6 +1248,11 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
     // loader asks for a bare SONAME, resolving it through that cache yields
     // host stubs ("file too short"). Prefer the guest's AArch64 sysroot.
     let name = cstr.to_string_lossy();
+    if (name.contains("font") || name.contains("/etc/fonts"))
+        && std::env::var_os("PHOENIX_DEBUG_FONT").is_some()
+    {
+        eprintln!("[font] openat {name}");
+    }
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some()
         && name.starts_with('/') && !name.contains(".so") && !name.contains("/tmp/.mount") {
         eprintln!("[hwtrace] openat {name}");
@@ -2006,11 +2021,50 @@ unsafe fn handle_exit(a: &[u64; 6]) -> i64 {
     unreachable!()
 }
 
+/// Main guest thread id, recorded by the runner after startup. `PHOENIX_FUTEX_TRACE`
+/// uses it to print only the waits that can deadlock the launcher and every
+/// wake aimed at the address that thread is sleeping on.
+static MAIN_TID: AtomicU64 = AtomicU64::new(0);
+static MAIN_WAIT_ADDR: AtomicU64 = AtomicU64::new(0);
+
+pub fn note_main_tid() {
+    let tid = unsafe { raw::syscall0(raw::SYS_GETTID) } as u64;
+    MAIN_TID.store(tid, Ordering::Release);
+}
+
+fn futex_trace_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PHOENIX_FUTEX_TRACE").is_some())
+}
+
 unsafe fn handle_futex(a: &[u64; 6]) -> i64 {
     let Some(op) = translate_futex_op(a[1] as u32) else {
         return -(ENOSYS as i64);
     };
-    raw::syscall6(
+    let trace = futex_trace_enabled();
+    let tid = if trace { raw::syscall0(raw::SYS_GETTID) as u64 } else { 0 };
+    let main_tid = MAIN_TID.load(Ordering::Acquire);
+    let is_main = main_tid != 0 && tid == main_tid;
+    let cmd = op & 0x7f;
+    if trace && is_main {
+        let val = unsafe { core::ptr::read_volatile(a[0] as *const u32) };
+        eprintln!(
+            "[futex] tid {tid} op {op} addr {:#x} val {:#x} arg {:#x} timeout {:#x}",
+            a[0], val, a[2], a[3]
+        );
+        if cmd == 0 || cmd == 9 {
+            MAIN_WAIT_ADDR.store(a[0], Ordering::Release);
+        }
+    } else if trace
+        && matches!(cmd, 1 | 10)
+        && a[0] == MAIN_WAIT_ADDR.load(Ordering::Acquire)
+    {
+        eprintln!(
+            "[futex] tid {tid} WAKE addr {:#x} count {:#x} -> main",
+            a[0], a[2]
+        );
+    }
+    let ret = raw::syscall6(
         raw::SYS_FUTEX,
         a[0],
         op as u64,
@@ -2018,7 +2072,11 @@ unsafe fn handle_futex(a: &[u64; 6]) -> i64 {
         a[3],
         a[4],
         a[5],
-    )
+    );
+    if trace && is_main && matches!(cmd, 0 | 6 | 9) {
+        eprintln!("[futex] tid {tid} op {op} addr {:#x} ret {ret}", a[0]);
+    }
+    ret
 }
 
 struct GuestBrk {

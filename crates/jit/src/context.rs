@@ -139,6 +139,11 @@ pub struct HostHelpers {
     pub phoenix_fminmax_f32: u64,
     pub phoenix_mops_copy: u64,
     pub phoenix_mops_set: u64,
+    pub phoenix_fccmp: u64,
+    pub phoenix_fcvtz_fixed: u64,
+    pub phoenix_scvtf_fixed: u64,
+    pub phoenix_tbl: u64,
+    pub phoenix_fmla_elem: u64,
 }
 
 impl HostHelpers {
@@ -169,6 +174,11 @@ impl HostHelpers {
             phoenix_fminmax_f32: addr!(phoenix_fminmax_f32),
             phoenix_mops_copy: addr!(phoenix_mops_copy),
             phoenix_mops_set: addr!(phoenix_mops_set),
+            phoenix_fccmp: addr!(phoenix_fccmp),
+            phoenix_fcvtz_fixed: addr!(phoenix_fcvtz_fixed),
+            phoenix_scvtf_fixed: addr!(phoenix_scvtf_fixed),
+            phoenix_tbl: addr!(phoenix_tbl),
+            phoenix_fmla_elem: addr!(phoenix_fmla_elem),
         }
     }
 }
@@ -487,6 +497,42 @@ pub extern "C" fn phoenix_fmul_elem(dst: *mut u8, a: *const u8, b: *const u8, el
     }
 }
 
+/// FMLA/FMLS by element: `dst = dst +/- vn * vm[lane]`.
+#[no_mangle]
+pub extern "C" fn phoenix_fmla_elem(dst: *mut u8, vn: *const u8, vm: *const u8, flags: u64) {
+    let elem = (flags & 0xFF) as usize;
+    let sub = (flags >> 8) & 1 != 0;
+    let lane = (flags >> 16) as usize;
+    unsafe {
+        let av = core::slice::from_raw_parts(vn, 16);
+        let bv = core::slice::from_raw_parts(vm, 16);
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let n = 16 / elem;
+        let se = (lane % n) * elem;
+        match elem {
+            4 => {
+                let s = f32::from_le_bytes(bv[se..se + 4].try_into().unwrap());
+                for i in 0..n {
+                    let d = f32::from_le_bytes(out[i * 4..i * 4 + 4].try_into().unwrap());
+                    let v = f32::from_le_bytes(av[i * 4..i * 4 + 4].try_into().unwrap());
+                    let r = if sub { d - v * s } else { d + v * s };
+                    out[i * 4..i * 4 + 4].copy_from_slice(&r.to_le_bytes());
+                }
+            }
+            8 => {
+                let s = f64::from_le_bytes(bv[se..se + 8].try_into().unwrap());
+                for i in 0..n {
+                    let d = f64::from_le_bytes(out[i * 8..i * 8 + 8].try_into().unwrap());
+                    let v = f64::from_le_bytes(av[i * 8..i * 8 + 8].try_into().unwrap());
+                    let r = if sub { d - v * s } else { d + v * s };
+                    out[i * 8..i * 8 + 8].copy_from_slice(&r.to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn phoenix_frint(x: f64, mode: u64) -> f64 {
     match mode {
@@ -509,6 +555,61 @@ pub extern "C" fn phoenix_vfdiv(dst: *mut u8, a: *const u8, b: *const u8, elem: 
 }
 
 #[no_mangle]
+/// TBL/TBX. `table` points at `count` consecutive 16-byte vector registers,
+/// `index` at the byte indices. TBX keeps destination bytes with an index past
+/// the table; TBL zeroes them.
+#[no_mangle]
+pub extern "C" fn phoenix_tbl(
+    dst: *mut u8, table: *const u8, index: *const u8, flags: u64,
+) {
+    let count = flags & 0xFF;
+    let bytes = (flags >> 8) & 0xFF;
+    let extend = (flags >> 16) & 1;
+    unsafe {
+        let out = core::slice::from_raw_parts_mut(dst, 16);
+        let tab = core::slice::from_raw_parts(table, count as usize * 16);
+        let idx = core::slice::from_raw_parts(index, bytes as usize);
+        for i in 0..bytes as usize {
+            let j = idx[i] as usize;
+            if j < tab.len() {
+                out[i] = tab[j];
+            } else if extend == 0 {
+                out[i] = 0;
+            }
+        }
+        for b in out.iter_mut().skip(bytes as usize) {
+            *b = 0;
+        }
+    }
+}
+
+/// FCCMP/FCCMPE. `cond` is 1 when the condition currently holds; when it does
+/// not, the encoded `nzcv` fallback is installed verbatim.
+#[no_mangle]
+pub extern "C" fn phoenix_fccmp(a: u64, b: u64, flags: u64) -> u64 {
+    let size = flags & 0xFF;
+    let cond = (flags >> 8) & 0xFF;
+    let nzcv = (flags >> 16) & 0xF;
+    if cond == 0 {
+        return nzcv & 0xF;
+    }
+    let (lt, eq, un) = if size == 8 {
+        let x = f64::from_bits(a);
+        let y = f64::from_bits(b);
+        (x < y, x == y, x.is_nan() || y.is_nan())
+    } else {
+        let x = f32::from_bits(a as u32);
+        let y = f32::from_bits(b as u32);
+        (x < y, x == y, x.is_nan() || y.is_nan())
+    };
+    let mut r = 0u64;
+    if lt { r |= 8; }        // N
+    if eq { r |= 4; }        // Z
+    if !lt { r |= 2; }       // C
+    if un { r |= 1; }        // V
+    r
+}
+
 pub extern "C" fn phoenix_vfrint(dst: *mut u8, src: *const u8, elem: u64) {
     unsafe {
         let b=core::slice::from_raw_parts(src,16); let out=core::slice::from_raw_parts_mut(dst,16);
@@ -593,6 +694,42 @@ pub extern "C" fn phoenix_fcvt_int(bits: u64, flags: u64) -> u64 {
     }
 }
 
+/// Fixed-point FCVTZS/FCVTZU: scale by `2^fbits`, round toward zero and
+/// saturate into the destination GPR width.
+#[no_mangle]
+pub extern "C" fn phoenix_fcvtz_fixed(bits: u64, flags: u64, fbits: u64) -> u64 {
+    let src64 = flags & 1 != 0;
+    let dst64 = flags & 2 != 0;
+    let unsigned = flags & 4 != 0;
+    let v = if src64 { f64::from_bits(bits) } else { f32::from_bits(bits as u32) as f64 };
+    let scaled = v * 2f64.powi(fbits as i32);
+    let r = scaled.trunc();
+    if unsigned {
+        if dst64 { r as u64 } else { r as u32 as u64 }
+    } else if dst64 {
+        r as i64 as u64
+    } else {
+        r as i32 as u32 as u64
+    }
+}
+
+/// Fixed-point SCVTF/UCVTF: divide by `2^fbits`, produce raw FP bits.
+#[no_mangle]
+pub extern "C" fn phoenix_scvtf_fixed(x: u64, flags: u64, fbits: u64) -> u64 {
+    let src64 = flags & 1 != 0;
+    let dst64 = flags & 2 != 0;
+    let unsigned = flags & 4 != 0;
+    let v = if unsigned {
+        if src64 { x as f64 } else { x as u32 as f64 }
+    } else if src64 {
+        x as i64 as f64
+    } else {
+        x as u32 as i32 as f64
+    };
+    let scaled = v / 2f64.powi(fbits as i32);
+    if dst64 { scaled.to_bits() } else { (scaled as f32).to_bits() as u64 }
+}
+
 #[no_mangle]
 pub extern "C" fn phoenix_ucvtf(x: u64, single: u64) -> f64 {
     if single != 0 { (x as u32) as f32 as f64 } else { x as f64 }
@@ -656,7 +793,24 @@ pub extern "C" fn phoenix_fcvtzs(x: f64, single: u64, mode: u64) -> i64 {
 }
 
 #[no_mangle]
-pub extern "C" fn phoenix_vushl(dst: *mut u8, src: *const u8, shift: *const u8, elem: u64) {
+pub extern "C" fn phoenix_vushl(dst: *mut u8, src: *const u8, shift: *const u8, flags: u64) {
+    fn one(v: u64, sh: i8, bits: u32, signed: bool) -> u64 {
+        if sh >= 0 {
+            let n = sh as u32;
+            if n >= bits { 0 } else { v << n }
+        } else {
+            let n = (-sh) as u32;
+            if n >= bits {
+                if signed && (v as i64) < 0 { u64::MAX >> (64 - bits) } else { 0 }
+            } else if signed {
+                ((v as i64) >> n) as u64
+            } else {
+                v >> n
+            }
+        }
+    }
+    let elem = (flags & 0xFF) as usize;
+    let signed = (flags >> 8) & 1 != 0;
     unsafe {
         let a = core::slice::from_raw_parts(src, 16);
         let b = core::slice::from_raw_parts(shift, 16);
@@ -664,27 +818,34 @@ pub extern "C" fn phoenix_vushl(dst: *mut u8, src: *const u8, shift: *const u8, 
         match elem {
             8 => for i in 0..2 {
                 let v = u64::from_le_bytes(a[i*8..i*8+8].try_into().unwrap());
-                let s = (b[i*8] & 63) as u32;
-                out[i*8..i*8+8].copy_from_slice(&(v << s).to_le_bytes());
+                let sh = b[i*8] as i8;
+                let r = one(v, sh, 64, signed);
+                out[i*8..i*8+8].copy_from_slice(&r.to_le_bytes());
             },
             4 => for i in 0..4 {
-                let v = u32::from_le_bytes(a[i*4..i*4+4].try_into().unwrap());
-                let s = (b[i*4] & 31) as u32;
-                out[i*4..i*4+4].copy_from_slice(&(v << s).to_le_bytes());
+                let raw = u32::from_le_bytes(a[i*4..i*4+4].try_into().unwrap());
+                let v = if signed { raw as i32 as i64 as u64 } else { raw as u64 };
+                let sh = b[i*4] as i8;
+                let r = one(v, sh, 32, signed) as u32;
+                out[i*4..i*4+4].copy_from_slice(&r.to_le_bytes());
             },
             2 => for i in 0..8 {
-                let v = u16::from_le_bytes(a[i*2..i*2+2].try_into().unwrap());
-                let s = (b[i*2] & 15) as u32;
-                out[i*2..i*2+2].copy_from_slice(&(v << s).to_le_bytes());
+                let raw = u16::from_le_bytes(a[i*2..i*2+2].try_into().unwrap());
+                let v = if signed { raw as i16 as i64 as u64 } else { raw as u64 };
+                let sh = b[i*2] as i8;
+                let r = one(v, sh, 16, signed) as u16;
+                out[i*2..i*2+2].copy_from_slice(&r.to_le_bytes());
             },
             _ => for i in 0..16 {
-                let s = (b[i] & 7) as u32;
-                out[i] = a[i] << s;
+                let raw = a[i];
+                let v = if signed { raw as i8 as i64 as u64 } else { raw as u64 };
+                let sh = b[i] as i8;
+                let r = one(v, sh, 8, signed) as u8;
+                out[i] = r;
             },
         }
     }
 }
-
 
 #[no_mangle]
 pub extern "C" fn phoenix_mops_copy(dst: u64, src: u64, count: u64) -> u64 {
