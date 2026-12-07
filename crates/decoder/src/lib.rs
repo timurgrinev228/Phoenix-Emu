@@ -2381,7 +2381,7 @@ fn decode_neon(word: u32) -> Option<IrOp> {
             (true, 0x07) if size == 0 => IrOp::NeonBitwise { vd, vn, vm, op: 2 },  // EOR
             (true, 0x07) if size == 1 => IrOp::NeonBitwise { vd, vn, vm, op: 3 },  // BSL
             (true, 0x07) if size == 2 => IrOp::NeonBitwise { vd, vn, vm, op: 4 },  // BIT
-            (false, 0x07) if size == 3 => IrOp::NeonBitwise { vd, vn, vm, op: 5 }, // BIF
+            (true, 0x07) if size == 3 => IrOp::NeonBitwise { vd, vn, vm, op: 5 }, // BIF
             // UMAXP is opcode 0x29, UMINP is 0x2b (both U=1). The old code
             // mapped 0x29 to UMINP and ignored byte/halfword forms.
             (true, 0x29) => IrOp::NeonUmaxp { vd, vn, vm, lanes: 16u8 >> size },
@@ -3267,6 +3267,7 @@ mod tests {
         assert!(matches!(d(0x0f1f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 2, q: false, shift: 1, round: true }));
         assert!(matches!(d(0x0f3f8c21), IrOp::NeonShrn { vd: 1, vn: 1, elem_bytes: 4, q: false, shift: 1, round: true }));
         println!("FRECPE -> {:?}", d(0x4ea1da26));
+        assert!(matches!(d(0x6ee71c40), IrOp::NeonBitwise { vd: 0, vn: 2, vm: 7, op: 5 }));
         assert!(matches!(d(0x4e031821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 1 }));
         assert!(matches!(d(0x4e431821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 2, q: true, part: 1 }));
         assert!(matches!(d(0x4e035821), IrOp::NeonUzp { vd: 1, vn: 1, vm: 3, elem_bytes: 1, q: true, part: 2 }));
