@@ -734,7 +734,14 @@ unsafe extern "C" fn clone_thread(
     }
     unsafe {
         *child_ptr = (*parent).clone();
-        (*child_ptr).x[0] = 0;
+        (*child_ptr).x[0] = 0; // clone returns 0 in the child
+        // The parent's frame can be stale when the clone runs inside a
+        // chained JIT block. The syscall shim published the resumed PC at
+        // the SVC; the child must start there, never at 0.
+        let resume_pc = sys::state::syscall_pc();
+        if resume_pc != 0 {
+            (*child_ptr).pc = resume_pc;
+        }
         if child_sp != 0 {
             (*child_ptr).sp = child_sp;
         }
@@ -819,6 +826,10 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
     let child = unsafe { &mut *child_ptr };
     *child = parent.clone();
     child.x[0] = 0; // clone returns 0 in the child
+    let resume_pc = sys::state::syscall_pc();
+    if resume_pc != 0 {
+        child.pc = resume_pc;
+    }
     // Fork/thread children do not inherit the parent's pending signal set.
     // Copying it made a pipeline child deliver the parent's SIGCHLD frame on
     // top of its own exec and land at a bogus PC.
@@ -984,6 +995,7 @@ pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
         ];
         trace!("syscall #{nr}({:#x}, {:#x}, {:#x}, {:#x}, {:#x}, {:#x})",
                args[0], args[1], args[2], args[3], args[4], args[5]);
+        sys::state::set_syscall_pc(state.pc);
         let result = dispatch(ctx, nr);
         trace!("syscall #{nr} -> {result}");
         // AArch64 mmap/mremap/mprotect/munmap can change or publish guest

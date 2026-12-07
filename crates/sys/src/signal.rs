@@ -442,6 +442,7 @@ pub extern "C" fn fault_handler(
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            store_pending_siginfo(info);
             return;
         }
     }
@@ -530,6 +531,7 @@ pub extern "C" fn fault_handler(
         if !ctx.is_null() {
             unsafe { (*ctx).pending_signal = signo as u32; }
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            store_pending_siginfo(info);
             host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
             return;
         }
@@ -551,6 +553,7 @@ pub extern "C" fn fault_handler(
             (*ctx).pending_signal = signo as u32;
         }
         PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+        store_pending_siginfo(info);
         host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
         return;
     }
@@ -567,6 +570,7 @@ pub extern "C" fn fault_handler(
                 (*ctx).pending_signal = signo as u32;
             }
             PENDING_SI_ADDR.store(host_info.si_addr, Ordering::Release);
+            store_pending_siginfo(info);
             host_uc.uc_mcontext.gregs[REG_RIP] = signal_resume_trampoline as *const () as u64;
             return;
         }

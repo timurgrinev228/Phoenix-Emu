@@ -297,6 +297,20 @@ pub fn last_syscall() -> u64 {
     LAST_SYSCALL.with(|c| c.get())
 }
 
+/// PC published by the JIT for the syscall currently being dispatched.
+/// It already points past the `svc`, so a clone child resumes here with x0=0.
+static SYSCALL_PC: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub fn set_syscall_pc(pc: u64) {
+    SYSCALL_PC.store(pc, Ordering::Release);
+}
+
+#[inline]
+pub fn syscall_pc() -> u64 {
+    SYSCALL_PC.load(Ordering::Acquire)
+}
+
 #[inline]
 pub fn last_syscall_result() -> i64 {
     LAST_SYSCALL_RET.with(|c| c.get())
