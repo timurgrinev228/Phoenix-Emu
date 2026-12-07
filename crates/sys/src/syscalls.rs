@@ -665,6 +665,15 @@ pub unsafe extern "C" fn dispatch(ctx: *mut CpuState, nr: u64) -> i64 {
     if nr == g::LSEEK && a[0] >= VIRTUAL_FD_BASE && a[0] < VIRTUAL_FD_BASE + 0x1000 {
         return virtual_lseek(a[0], a[1] as i64, a[2]);
     }
+    // Virtual files (ld.so.cache, /proc entries) have no host descriptor, so
+    // a raw forwarded mmap would fail with EBADF. Serve the mapping from an
+    // anonymous region filled with the same bytes; ld.so mmaps its cache
+    // file read-only and would otherwise lose every library lookup.
+    if nr == g::MMAP && a[4] >= VIRTUAL_FD_BASE && a[4] < VIRTUAL_FD_BASE + 0x1000 {
+        if let Some(r) = virtual_mmap(&a) {
+            return r;
+        }
+    }
     let c = &mut *ctx;
     if std::env::var_os("PHOENIX_TRACE_SYSCALLS").is_some() {
         let tid = unsafe { raw::syscall0(raw::SYS_GETTID) };
@@ -1502,6 +1511,38 @@ unsafe fn unsafe_close(fd: i32) -> i64 {
     }
     rustix::io::close(fd);
     0
+}
+
+
+/// Emulate `mmap` over a virtual file descriptor. Returns `None` when the
+/// request is not a plain read-only private mapping of that file.
+unsafe fn virtual_mmap(a: &[u64; 6]) -> Option<i64> {
+    const MAP_PRIVATE: u64 = 0x2;
+    const MAP_SHARED: u64 = 0x1;
+    const PROT_WRITE: u64 = 0x2;
+    let (addr, len, prot, flags, fd, off) = (a[0], a[1], a[2], a[3], a[4], a[5]);
+    if len == 0 || (flags & (MAP_PRIVATE | MAP_SHARED)) == 0 {
+        return None;
+    }
+    let data = {
+        let files = virtual_files().lock().unwrap_or_else(|e| e.into_inner());
+        files.get(&fd)?.data.clone()
+    };
+    let host_prot = if prot & PROT_WRITE != 0 { 3u64 } else { 1 };
+    let map = raw::syscall6(raw::SYS_MMAP, addr, len, 3, MAP_PRIVATE | 0x20, u64::MAX, 0);
+    if map < 0 {
+        return Some(map);
+    }
+    let dst = map as *mut u8;
+    let start = (off as usize).min(data.len());
+    let copy = (data.len() - start).min(len as usize);
+    if copy > 0 {
+        std::ptr::copy_nonoverlapping(data.as_ptr().add(start), dst, copy);
+    }
+    if host_prot != 3 {
+        raw::syscall3(raw::SYS_MPROTECT, map as u64, len, host_prot);
+    }
+    Some(map)
 }
 
 /// Translate a host x86-64 `struct stat` into the guest AArch64 layout.
