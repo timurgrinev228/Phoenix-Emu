@@ -1057,6 +1057,13 @@ fn compile_at(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), 
 fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Result<(), String> {
     let _guard = COMPILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let pc = untag_pc(pc);
+    // The signal-resume path compiles on any miss, including a miss whose
+    // block is already cached. Recompiling it on every delivered signal
+    // replaced thousands of translated blocks per second (Qt hover events
+    // drive signals), so the map never grew and the code stayed cold.
+    if jit.lookup(pc).is_some() || jit.has_translator(pc) {
+        return Ok(());
+    }
     let bytes = guest_bytes(image, pc, 256);
     if bytes.len() < 4 {
         return Err(format!("cannot fetch guest code at {pc:#x}"));

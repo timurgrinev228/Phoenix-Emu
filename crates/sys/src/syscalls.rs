@@ -342,7 +342,11 @@ fn rootfs_path(path: &[u8], _write: bool) -> Vec<u8> {
     {
         return path.to_vec();
     }
-    let overlay = guest.starts_with("/bin") || guest.starts_with("/usr")
+    // /sbin is a symlink to usr/sbin on Debian. Omitting it made
+    // readlink("/sbin") return the host's usr/bin, and base-files'
+    // preinstall then refused the package as an "unmerged usr" system.
+    let overlay = guest.starts_with("/bin") || guest.starts_with("/sbin")
+        || guest.starts_with("/usr")
         || guest.starts_with("/lib") || guest.starts_with("/etc")
         || guest.starts_with("/var") || guest.starts_with("/opt")
         || guest.starts_with("/root") || guest.starts_with("/srv");

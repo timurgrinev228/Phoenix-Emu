@@ -69,6 +69,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 static RANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ALL_COUNT: AtomicU64 = AtomicU64::new(0);
+static REMOVED_UNSUPPORTED: AtomicU64 = AtomicU64::new(0);
+static REMOVED_STALE: AtomicU64 = AtomicU64::new(0);
+static REMOVED_RANGE: AtomicU64 = AtomicU64::new(0);
+
+fn stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PHOENIX_STATS").is_some())
+}
 
 /// Detected host CPU features used by the emitter and by the AOT feature gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -516,12 +524,17 @@ impl Jit {
             use std::sync::atomic::{AtomicU64, Ordering};
             static COUNT: AtomicU64 = AtomicU64::new(0);
             let n = COUNT.fetch_add(1, Ordering::Relaxed);
-            if std::env::var_os("PHOENIX_STATS").is_some() && n % 50000 == 49999 {
+            if n % 50000 == 49999 && stats_enabled() {
+                use std::sync::atomic::Ordering;
                 eprintln!(
-                    "[stats] translator compiles = {} invalidate_range = {} invalidate_all = {}",
+                    "[stats] compiles={} cached={} range={} all={} rm_unsup={} rm_stale={} rm_range={}",
                     n + 1,
-                    RANGE_COUNT.load(std::sync::atomic::Ordering::Relaxed),
-                    ALL_COUNT.load(std::sync::atomic::Ordering::Relaxed)
+                    self.translator_blocks.len() + 1,
+                    RANGE_COUNT.load(Ordering::Relaxed),
+                    ALL_COUNT.load(Ordering::Relaxed),
+                    REMOVED_UNSUPPORTED.load(Ordering::Relaxed),
+                    REMOVED_STALE.load(Ordering::Relaxed),
+                    REMOVED_RANGE.load(Ordering::Relaxed)
                 );
             }
         }
@@ -532,6 +545,14 @@ impl Jit {
         // emitter.
         let original = source;
         let sanitized = pac_hints_to_nops(original);
+        if self.translator_blocks.contains_key(&pc) && stats_enabled() {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static DUP: AtomicU64 = AtomicU64::new(0);
+            let n = DUP.fetch_add(1, Ordering::Relaxed);
+            if n < 5 {
+                eprintln!("[stats] duplicate compile at {:#x}", pc);
+            }
+        }
         let (compiled, budgeted) = translator::compile_budgeted(&sanitized, pc)
             .map_err(|e| JitError::Translator(format!("{e:?}")))?;
         let len = compiled.native.x86_64_code.len();
@@ -564,11 +585,16 @@ impl Jit {
             self.invalidate_all();
             return;
         }
+        let before = self.translator_blocks.len();
         self.registry.by_pc.retain(|pc, _| !(*pc >= start && *pc < end));
         self.blocks.retain(|pc, _| !(*pc >= start && *pc < end));
         self.translator_blocks
             .retain(|pc, _| !(*pc >= start && *pc < end));
         self.native_only.retain(|pc| !(*pc >= start && *pc < end));
+        REMOVED_RANGE.fetch_add(
+            (before - self.translator_blocks.len()) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.chained.retain(|(from, _, tgt)| {
             !(*tgt >= start && *tgt < end) && !(*from >= start && *from < end)
         });
@@ -582,7 +608,7 @@ impl Jit {
     pub fn invalidate_all(&mut self) {
         {
             let n = ALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if std::env::var_os("PHOENIX_STATS").is_some() && n % 1000 == 999 {
+            if n % 1000 == 999 && stats_enabled() {
                 eprintln!("[stats] invalidate_all = {}", n + 1);
             }
         }
@@ -669,6 +695,7 @@ impl Jit {
             // dispatcher keeps seeing `has_translator`, skips native
             // compilation and re-enters the same unsupported block forever.
             self.translator_blocks.remove(&block_pc);
+            REMOVED_UNSUPPORTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             ExitReason::Miss(full_pc)
         } else {
             reason
@@ -726,6 +753,7 @@ impl Jit {
             };
             if !block.is_fresh() {
                 self.translator_blocks.remove(&at);
+                REMOVED_STALE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 translator::apply_state(state, &guest);
                 translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });
                 return ExitReason::Miss(at);
