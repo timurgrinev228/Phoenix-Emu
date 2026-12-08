@@ -265,6 +265,14 @@ impl NativeBlock {
                 .unwrap_or_else(std::env::temp_dir);
             let _ = std::fs::create_dir_all(&dir);
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("blk_{:x}.bin", first.0)), &native.native.x86_64_code);
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("src_{:x}.bin", first.0)), source);
+            let map: String = native
+                .native
+                .source_map
+                .iter()
+                .map(|(pc, off)| format!("{:x} {off}\n", pc.0))
+                .collect();
+            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("smap_{:x}.txt", first.0)), map);
         }
         Ok(Self { code, native, words, first_pc: first.0, first_word: first.1, budgeted })
     }

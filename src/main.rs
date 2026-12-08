@@ -492,6 +492,7 @@ unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
         }
         if host_pc >= start && host_pc < end {
             (*out).guest_pc = guest_pc;
+            (*out).block_start = start;
             (*out).host_insn_len = 0;
             return 0;
         }
@@ -624,6 +625,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                 terminate_guest_thread();
             }
         }
+        sys::state::push_pc(ctx.pc);
         match jit.enter(ctx) {
             ExitReason::Stop | ExitReason::Hlt(_) | ExitReason::Brk(_) => break,
             // The JIT publishes the post-SVC PC in CpuState.pc.
@@ -719,14 +721,20 @@ unsafe extern "C" fn clone_thread(
     flags: u64,
     parent_tid: u64,
     child_tid: u64,
+    tls: u64,
 ) -> i64 {
-    let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
-    let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
-    let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
-    let child_addr = frames[slot % frames.len()];
-    let jit_ctx_addr = jit_frames[slot % jit_frames.len()];
-    let child_ptr = child_addr as *mut CpuState;
-    let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+    // The preallocated slots are only for the raw-clone child hook, which
+    // runs after the fork and cannot allocate. Guest threads are spawned from
+    // the parent, where a fresh frame is safe and necessary: JVM ZGC creates
+    // far more than 16 workers, and reusing a slot overwrites a live thread's
+    // CpuState with a stale parent copy (pc=0, x0=tid).
+    let child_ptr = Box::into_raw(Box::new(CpuState::new(0, 0, 0)));
+    let jit_ctx_ptr = Box::into_raw(Box::new(JitContext::new(std::ptr::null_mut())));
+    let child_addr = child_ptr as u64;
+    let jit_ctx_addr = jit_ctx_ptr as u64;
+    // Read the parent frame while still on the parent thread: the child must
+    // never race with the running parent over its CpuState.
+    let parent_pc = unsafe { (*parent).pc };
     if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
         let rsp: u64;
         core::arch::asm!("mov {}, rsp", out(reg) rsp);
@@ -734,18 +742,20 @@ unsafe extern "C" fn clone_thread(
     }
     unsafe {
         *child_ptr = (*parent).clone();
-        (*child_ptr).x[0] = 0; // clone returns 0 in the child
         // The parent's frame can be stale when the clone runs inside a
         // chained JIT block. The syscall shim published the resumed PC at
         // the SVC; the child must start there, never at 0.
         let resume_pc = sys::state::syscall_pc();
         if resume_pc != 0 {
             (*child_ptr).pc = resume_pc;
+        } else if (*child_ptr).pc == 0 {
+            (*child_ptr).pc = parent_pc;
         }
+        (*child_ptr).x[0] = 0; // clone returns 0 in the child
         if child_sp != 0 {
             (*child_ptr).sp = child_sp;
         }
-        (*child_ptr).tpidr_el0 = sys::state::clone_child_tls();
+        (*child_ptr).tpidr_el0 = tls;
         let jit = &mut *current_jit();
         *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
         (*jit_ctx_ptr).sras_sp = 0;
@@ -776,6 +786,14 @@ unsafe extern "C" fn clone_thread(
     std::thread::spawn(move || unsafe {
         let child_ptr = child_addr as *mut CpuState;
         let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+        // The parent's JIT block writes its syscall result into the parent
+        // frame after clone returns. Pin the child's own return value and
+        // resume PC immediately before entering guest code.
+        let resume_pc = sys::state::syscall_pc();
+        if resume_pc != 0 {
+            (*child_ptr).pc = resume_pc;
+        }
+        (*child_ptr).x[0] = 0;
         let tid = sys::raw::syscall0(sys::raw::SYS_GETTID) as u64;
         child_sync.0.store(tid, Ordering::Release);
         let _ = set_gs_base(&*child_ptr);
@@ -805,7 +823,6 @@ unsafe extern "C" fn clone_thread(
         core::ptr::write_volatile(parent_tid as *mut u32, tid as u32);
     }
     sync.1.store(1, Ordering::Release);
-    let _ = slot;
     tid as i64
 }
 
@@ -1289,6 +1306,10 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         }
     }
     set_current_context(state_ptr);
+    // One slot per live guest thread, with headroom: a JVM's GC workers can
+    // run into the hundreds, and reusing a slot while its thread is alive
+    // overwrites that thread's CpuState. Allocate up front, where the
+    // allocator is safe; the raw-clone child hook cannot allocate.
     CHILD_FRAMES.get_or_init(|| {
         (0..16)
             .map(|_| Box::into_raw(Box::new(CpuState::new(0, 0, 0))) as u64)
@@ -1463,6 +1484,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             }
         }
         trace_block!("block {at:#x}: enter");
+        sys::state::push_pc(at);
         let reason = jit.enter(state);
         drain_pending_invalidations(jit);
         // Publish the exit PC *before* a deferred signal builds its frame.

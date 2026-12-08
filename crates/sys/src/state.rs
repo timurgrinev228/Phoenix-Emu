@@ -15,6 +15,9 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, Ordering};
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PcMapEntry {
+    /// Start of the native block containing the faulting host PC, so a trace
+    /// can name the exact instruction offset inside it.
+    pub block_start: u64,
     /// Guest program counter corresponding to the faulting host PC.
     pub guest_pc: u64,
     /// Length of the faulting host instruction (0 if unknown).
@@ -81,20 +84,21 @@ pub const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
 pub const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
 pub const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
 
-pub fn set_clone_thread_fn(
-    f: unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64) -> i64,
-) {
+/// `(parent, stack, flags, parent_tid, child_tid, tls)`: the guest TLS is an
+/// argument, not global state, because several guest threads can clone at
+/// the same moment (JVM GC workers) and would otherwise install each
+/// other's TLS pointer in their children.
+pub type CloneThreadFn =
+    unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64, u64) -> i64;
+
+pub fn set_clone_thread_fn(f: CloneThreadFn) {
     CLONE_THREAD_FN.store(f as usize as u64, Ordering::Release);
 }
 
 #[inline]
-pub fn clone_thread_fn() -> Option<unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64) -> i64> {
+pub fn clone_thread_fn() -> Option<CloneThreadFn> {
     let p = CLONE_THREAD_FN.load(Ordering::Acquire);
-    (p != 0).then(|| unsafe {
-        core::mem::transmute::<usize, unsafe extern "C" fn(*mut CpuState, u64, u64, u64, u64) -> i64>(
-            p as usize,
-        )
-    })
+    (p != 0).then(|| unsafe { core::mem::transmute::<usize, CloneThreadFn>(p as usize) })
 }
 
 thread_local! {
@@ -299,16 +303,48 @@ pub fn last_syscall() -> u64 {
 
 /// PC published by the JIT for the syscall currently being dispatched.
 /// It already points past the `svc`, so a clone child resumes here with x0=0.
-static SYSCALL_PC: AtomicU64 = AtomicU64::new(0);
+/// Per host thread: JVM GC threads clone concurrently and a global value
+/// let one worker install another worker's resume PC.
+thread_local! {
+    /// Ring of recently entered guest block PCs, for fault forensics.
+    static PC_RING: core::cell::Cell<([u64; 64], usize)> = const { core::cell::Cell::new(([0; 64], 0)) };
+    static SYSCALL_PC: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+    static SIGNAL_PC: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
 
 #[inline]
 pub fn set_syscall_pc(pc: u64) {
-    SYSCALL_PC.store(pc, Ordering::Release);
+    SYSCALL_PC.with(|c| c.set(pc));
 }
 
 #[inline]
 pub fn syscall_pc() -> u64 {
-    SYSCALL_PC.load(Ordering::Acquire)
+    SYSCALL_PC.with(|c| c.get())
+}
+
+/// Record one entered block in this thread's ring.
+#[inline]
+pub fn push_pc(pc: u64) {
+    PC_RING.with(|c| {
+        let (mut ring, idx) = c.get();
+        ring[idx % ring.len()] = pc;
+        c.set((ring, idx.wrapping_add(1)));
+    });
+}
+
+/// Most recent block PCs, oldest first.
+pub fn pc_ring() -> ([u64; 64], usize) {
+    PC_RING.with(|c| c.get())
+}
+
+#[inline]
+pub fn set_signal_pc(pc: u64) {
+    SIGNAL_PC.with(|c| c.set(pc));
+}
+
+#[inline]
+pub fn signal_pc() -> u64 {
+    SIGNAL_PC.with(|c| c.get())
 }
 
 #[inline]
@@ -467,17 +503,21 @@ pub fn last_host_ucontext() -> *const KernelUContext {
     LAST_HOST_UCONTEXT.load(Ordering::Acquire) as *const KernelUContext
 }
 
-// Last synthesized guest ucontext address, used as a fallback for sigreturn.
-static LAST_GUEST_UCONTEXT: AtomicU64 = AtomicU64::new(0);
+// Last synthesized guest ucontext address on this host thread, used as a
+// fallback for sigreturn. Per thread: concurrent signals in a JVM must not
+// make one thread return through another thread's frame.
+thread_local! {
+    static LAST_GUEST_UCONTEXT: Cell<u64> = const { Cell::new(0) };
+}
 
 #[inline]
 pub fn remember_guest_ucontext(addr: u64) {
-    LAST_GUEST_UCONTEXT.store(addr, Ordering::Release);
+    LAST_GUEST_UCONTEXT.with(|c| c.set(addr));
 }
 
 #[inline]
 pub fn last_guest_ucontext() -> u64 {
-    LAST_GUEST_UCONTEXT.load(Ordering::Acquire)
+    LAST_GUEST_UCONTEXT.with(|c| c.get())
 }
 
 // The address of the guest ucontext shadow used by the async signal path.
