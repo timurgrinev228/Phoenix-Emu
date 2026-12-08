@@ -77,6 +77,24 @@ static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 /// Preallocated guest frames for clone children: allocating in the child
 /// after a host clone is unsafe (malloc locks are inherited held).
 static CHILD_FRAMES: OnceLock<Vec<u64>> = OnceLock::new();
+/// Last spawned guest contexts `(ctx, resume pc, flags)` in a lock-free ring,
+/// so a thread that later resumes at a bad PC can be matched to its clone.
+static SPAWN_RING: [(AtomicU64, AtomicU64, AtomicU64); 256] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; 256];
+static SPAWN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+fn record_spawn(ctx: u64, pc: u64, flags: u64) {
+    let index = SPAWN_NEXT.fetch_add(1, Ordering::Relaxed) % SPAWN_RING.len();
+    let slot = &SPAWN_RING[index];
+    slot.0.store(ctx, Ordering::Relaxed);
+    slot.1.store(pc, Ordering::Relaxed);
+    slot.2.store(flags, Ordering::Relaxed);
+}
+
+fn spawn_record(ctx: u64) -> Option<(u64, u64)> {
+    SPAWN_RING.iter().find(|slot| slot.0.load(Ordering::Relaxed) == ctx)
+        .map(|slot| (slot.1.load(Ordering::Relaxed), slot.2.load(Ordering::Relaxed)))
+}
 static CHILD_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Preallocated per-thread JitContexts (VREGS/RAS/icache), see CHILD_FRAMES.
 static CHILD_JIT_CTX: OnceLock<Vec<u64>> = OnceLock::new();
@@ -639,8 +657,13 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                 // PC before compiling it.
                 if !guest_pc_in_range(pc) {
                     let tid = sys::raw::syscall0(sys::raw::SYS_GETTID);
+                    let ctxp = ctx_ptr as u64;
+                    let spawn = match spawn_record(ctxp) {
+                        Some((pc, flags)) => format!(" spawn_pc={pc:#x} spawn_flags={flags:#x}"),
+                        None => String::from(" spawn=unknown"),
+                    };
                     let mut msg = format!(
-                        "phoenix: signal resume: bad miss pc {pc:#x}; terminating thread tid={tid} last_syscall={} last_ret={} block_pc={:#x} lr={:#x} sp={:#x}\n",
+                        "phoenix: signal resume: bad miss pc {pc:#x}; terminating thread tid={tid} ctx={ctxp:#x} last_syscall={} last_ret={} block_pc={:#x} lr={:#x} sp={:#x}\n",
                         sys::state::last_syscall(),
                         sys::state::last_syscall_result(),
                         ctx.pc,
@@ -650,6 +673,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                     for (i, value) in ctx.x.iter().enumerate() {
                         msg.push_str(&format!(" x{i}={value:#x}"));
                     }
+                    msg.push_str(&spawn);
                     msg.push('\n');
                     signal_log(msg.as_ptr(), msg.len());
                     terminate_guest_thread();
@@ -766,6 +790,7 @@ unsafe extern "C" fn clone_thread(
         if child_sp != 0 {
             (*child_ptr).sp = child_sp;
         }
+        record_spawn(child_addr, (*child_ptr).pc, flags);
         (*child_ptr).tpidr_el0 = tls;
         let jit = &mut *current_jit();
         *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
