@@ -753,8 +753,16 @@ unsafe extern "C" fn clone_thread(
     let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
     let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
     let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
-    let child_addr = frames[slot % frames.len()];
-    let jit_ctx_addr = jit_frames[slot % jit_frames.len()];
+    // Never hand a child the frame its parent is running on: with a small
+    // pool the round-robin index can wrap onto the parent itself, and then
+    // the parent's syscall return and the child's startup write the same
+    // CpuState (pc=0, x0=tid).
+    let mut index = slot % frames.len();
+    if frames[index] == parent as u64 {
+        index = (index + 1) % frames.len();
+    }
+    let child_addr = frames[index];
+    let jit_ctx_addr = jit_frames[index % jit_frames.len()];
     let child_ptr = child_addr as *mut CpuState;
     let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
     // Read the parent frame while still on the parent thread: the child must
