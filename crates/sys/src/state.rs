@@ -322,6 +322,28 @@ pub fn syscall_pc() -> u64 {
     SYSCALL_PC.with(|c| c.get())
 }
 
+/// Best-effort serialization of multi-line diagnostics from concurrent
+/// threads. A signal handler must never block on a lock its interrupted
+/// thread could hold, so callers only try.
+static LOG_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+#[inline]
+pub fn log_try_lock() -> bool {
+    LOG_LOCK
+        .compare_exchange(
+            false,
+            true,
+            Ordering::Acquire,
+            Ordering::Relaxed,
+        )
+        .is_ok()
+}
+
+#[inline]
+pub fn log_unlock() {
+    LOG_LOCK.store(false, Ordering::Release);
+}
+
 /// Record one entered block in this thread's ring.
 #[inline]
 pub fn push_pc(pc: u64) {

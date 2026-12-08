@@ -413,6 +413,7 @@ pub extern "C" fn fault_handler(
     let mut mapped = PcMapEntry::default();
     let lookup = unsafe { (cb.lookup_pc)(host_pc, &mut mapped) };
     if lookup == 0 {
+        let serialized = state::log_try_lock();
         state::log_str("phoenix-emu-sys: JIT fault at host pc ");
         state::log_u64(host_pc);
         state::log_str(" guest pc ");
@@ -470,6 +471,9 @@ pub extern "C" fn fault_handler(
             }
         }
         state::log_str("\n");
+        if serialized {
+            state::log_unlock();
+        }
         if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
             fault_dump_maps();
         }

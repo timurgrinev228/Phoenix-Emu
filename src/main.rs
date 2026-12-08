@@ -675,7 +675,13 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                     }
                     msg.push_str(&spawn);
                     msg.push('\n');
+                    // One line per event: serialize against fault dumps from
+                    // other threads when the lock is free.
+                    let serialized = sys::state::log_try_lock();
                     signal_log(msg.as_ptr(), msg.len());
+                    if serialized {
+                        sys::state::log_unlock();
+                    }
                     terminate_guest_thread();
                 }
                 // A miss can follow a mapping-change flush or a newly created
