@@ -44,6 +44,9 @@ pub struct HostCallbacks {
     pub save_vregs: unsafe extern "C" fn(dst: *mut u8),
     /// Restore NEON registers from a signal frame.
     pub load_vregs: unsafe extern "C" fn(src: *const u8),
+    /// Copy the live translator frame (if a block is executing on this host
+    /// thread) into the embedder `CpuState` before a fault is examined.
+    pub sync_guest: unsafe extern "C" fn(ctx: *mut CpuState),
 }
 
 static CALLBACKS: AtomicPtr<HostCallbacks> = AtomicPtr::new(core::ptr::null_mut());
@@ -623,6 +626,14 @@ pub unsafe fn save_vregs(dst: *mut u8) {
 pub unsafe fn load_vregs(src: *const u8) {
     if let Some(cb) = callbacks() {
         (cb.load_vregs)(src);
+    }
+}
+
+/// Bring `ctx` up to date with the registers of the block that faulted.
+#[inline]
+pub unsafe fn sync_guest(ctx: *mut CpuState) {
+    if let Some(cb) = callbacks() {
+        (cb.sync_guest)(ctx);
     }
 }
 

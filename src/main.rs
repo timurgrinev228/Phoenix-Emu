@@ -79,21 +79,22 @@ static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 static CHILD_FRAMES: OnceLock<Vec<u64>> = OnceLock::new();
 /// Last spawned guest contexts `(ctx, resume pc, flags)` in a lock-free ring,
 /// so a thread that later resumes at a bad PC can be matched to its clone.
-static SPAWN_RING: [(AtomicU64, AtomicU64, AtomicU64); 256] =
-    [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; 256];
+static SPAWN_RING: [(AtomicU64, AtomicU64, AtomicU64, AtomicU64); 256] =
+    [const { (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)) }; 256];
 static SPAWN_NEXT: AtomicUsize = AtomicUsize::new(0);
 
-fn record_spawn(ctx: u64, pc: u64, flags: u64) {
+fn record_spawn(ctx: u64, pc: u64, flags: u64, tls: u64) {
     let index = SPAWN_NEXT.fetch_add(1, Ordering::Relaxed) % SPAWN_RING.len();
     let slot = &SPAWN_RING[index];
     slot.0.store(ctx, Ordering::Relaxed);
     slot.1.store(pc, Ordering::Relaxed);
     slot.2.store(flags, Ordering::Relaxed);
+    slot.3.store(tls, Ordering::Relaxed);
 }
 
-fn spawn_record(ctx: u64) -> Option<(u64, u64)> {
+fn spawn_record(ctx: u64) -> Option<(u64, u64, u64)> {
     SPAWN_RING.iter().find(|slot| slot.0.load(Ordering::Relaxed) == ctx)
-        .map(|slot| (slot.1.load(Ordering::Relaxed), slot.2.load(Ordering::Relaxed)))
+        .map(|slot| (slot.1.load(Ordering::Relaxed), slot.2.load(Ordering::Relaxed), slot.3.load(Ordering::Relaxed)))
 }
 static CHILD_NEXT: AtomicUsize = AtomicUsize::new(0);
 /// Preallocated per-thread JitContexts (VREGS/RAS/icache), see CHILD_FRAMES.
@@ -376,10 +377,26 @@ static IMAGE_PTR: AtomicPtr<LoadedImage> = AtomicPtr::new(ptr::null_mut());
 
 /// One published code range. All fields are atomic so a signal handler can
 /// read them without a data race while the writer replaces a slot.
+/// One entry of a block's instruction map: the x86 code offset where a guest
+/// instruction starts and the guest PC it was translated from. The signal
+/// handler needs the exact instruction, not the block start, or an implicit
+/// null check is reported at the wrong PC and HotSpot treats it as fatal.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FaultMapEntry {
+    off: u32,
+    _pad: u32,
+    pc: u64,
+}
+
 struct BlockSlot {
     start: AtomicU64,
     end: AtomicU64,
     guest_pc: AtomicU64,
+    /// Leaked `FaultMapEntry` array and its length; never freed because the
+    /// signal handler reads it without a lock.
+    map: AtomicU64,
+    map_len: AtomicU64,
     /// Per-slot seqlock: odd while the writer is updating this slot.
     seq: AtomicU64,
 }
@@ -390,6 +407,8 @@ impl BlockSlot {
             start: AtomicU64::new(0),
             end: AtomicU64::new(0),
             guest_pc: AtomicU64::new(0),
+            map: AtomicU64::new(0),
+            map_len: AtomicU64::new(0),
             seq: AtomicU64::new(0),
         }
     }
@@ -435,7 +454,7 @@ fn block_slots() -> &'static BlockSlots {
     }
 }
 
-fn record_block(entry: u64, len: usize, guest_pc: u64) {
+fn record_block(entry: u64, len: usize, guest_pc: u64, map: Vec<(u32, u64)>) {
     let mut slots = block_slots();
     let mut index = block_index().lock().unwrap_or_else(|e| e.into_inner());
     let len_now = BLOCK_LEN.load(Ordering::Relaxed);
@@ -462,6 +481,8 @@ fn record_block(entry: u64, len: usize, guest_pc: u64) {
                 dst.start.store(src.start.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.end.store(src.end.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.guest_pc.store(src.guest_pc.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.map.store(src.map.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.map_len.store(src.map_len.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.seq.store(s, Ordering::Relaxed);
             }
             let raw = Box::into_raw(Box::new(grown));
@@ -476,11 +497,25 @@ fn record_block(entry: u64, len: usize, guest_pc: u64) {
             i
         }
     };
+    // Snapshot the instruction map into an immutable array. It outlives the
+    // slot entry on purpose: a signal handler can be reading the old map
+    // while another thread replaces this slot.
+    let map = if map.is_empty() {
+        (0u64, 0u64)
+    } else {
+        let boxed: Box<[FaultMapEntry]> = map
+            .iter()
+            .map(|(off, pc)| FaultMapEntry { off: *off, _pad: 0, pc: *pc })
+            .collect();
+        (Box::into_raw(boxed) as *mut FaultMapEntry as u64, map.len() as u64)
+    };
     let slot = &slots.slots[slot_idx];
     slot.seq.store(1, Ordering::Relaxed); // odd
     slot.start.store(entry, Ordering::Relaxed);
     slot.end.store(entry + len as u64, Ordering::Relaxed);
     slot.guest_pc.store(guest_pc, Ordering::Relaxed);
+    slot.map.store(map.0, Ordering::Relaxed);
+    slot.map_len.store(map.1, Ordering::Relaxed);
     slot.seq.store(2, Ordering::Release); // even
 }
 
@@ -504,12 +539,31 @@ unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
         let start = slot.start.load(Ordering::Relaxed);
         let end = slot.end.load(Ordering::Relaxed);
         let guest_pc = slot.guest_pc.load(Ordering::Relaxed);
+        let map = slot.map.load(Ordering::Relaxed);
+        let map_len = slot.map_len.load(Ordering::Relaxed);
         std::sync::atomic::compiler_fence(Ordering::Acquire);
         if slot.seq.load(Ordering::Acquire) != before {
             continue;
         }
         if host_pc >= start && host_pc < end {
-            (*out).guest_pc = guest_pc;
+            let mut pc = guest_pc;
+            if map != 0 && map_len != 0 {
+                let entries = unsafe {
+                    core::slice::from_raw_parts(map as *const FaultMapEntry, map_len as usize)
+                };
+                let off = host_pc.wrapping_sub(start) as u32;
+                let index = match entries.binary_search_by_key(&off, |e| e.off) {
+                    Ok(i) => i,
+                    Err(0) => 0,
+                    Err(i) => i - 1,
+                };
+                if let Some(entry) = entries.get(index) {
+                    if entry.pc != 0 {
+                        pc = entry.pc;
+                    }
+                }
+            }
+            (*out).guest_pc = pc;
             (*out).block_start = start;
             (*out).host_insn_len = 0;
             return 0;
@@ -659,7 +713,7 @@ unsafe extern "C" fn resume_guest(ctx_ptr: *mut CpuState) -> ! {
                     let tid = sys::raw::syscall0(sys::raw::SYS_GETTID);
                     let ctxp = ctx_ptr as u64;
                     let spawn = match spawn_record(ctxp) {
-                        Some((pc, flags)) => format!(" spawn_pc={pc:#x} spawn_flags={flags:#x}"),
+                        Some((pc, flags, tls)) => format!(" spawn_pc={pc:#x} spawn_flags={flags:#x} spawn_tls={tls:#x} tpidr={:#x}", ctx.tpidr_el0),
                         None => String::from(" spawn=unknown"),
                     };
                     let mut msg = format!(
@@ -797,7 +851,7 @@ unsafe extern "C" fn clone_thread(
         if child_sp != 0 {
             (*child_ptr).sp = child_sp;
         }
-        record_spawn(child_addr, (*child_ptr).pc, flags);
+        record_spawn(child_addr, (*child_ptr).pc, flags, (*child_ptr).tpidr_el0);
         (*child_ptr).tpidr_el0 = tls;
         let jit = &mut *current_jit();
         *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
@@ -936,7 +990,7 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
 
     // clone3 carries the guest TLS pointer; expose it to the child's MRS.
     child.tpidr_el0 = sys::state::clone_child_tls();
-    record_spawn(child_ptr as u64, child.pc, 0xdead);
+    record_spawn(child_ptr as u64, child.pc, 0xdead, child.tpidr_el0);
 
     // The child inherits the host allocator with any lock the parent held at
     // clone time. Wait until the parent has published clone completion, then
@@ -1151,7 +1205,9 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
         match jit.compile_translator(&bytes, pc) {
             Ok(()) => {
                 if let Some((entry, len)) = jit.translator_block_info(pc) {
-                    record_block(entry as u64, len, pc);
+                    let map = jit.translator_block_map(pc).unwrap_or_default();
+                    let map = map.into_iter().map(|(pc, off)| (off, pc)).collect();
+                    record_block(entry as u64, len, pc, map);
                 }
                 trace!("translator fallback {pc:#x}: {len} host bytes", len = jit.translator_block_info(pc).map(|x| x.1).unwrap_or(0));
                 return Ok(());
@@ -1186,7 +1242,8 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     let compiled = jit.compile(&block).map_err(|e| format!("emit failed: {e:?}"))?;
     let key = compiled.key.iter().map(|b| format!("{b:02x}")).collect::<String>();
     trace!("emit   {pc:#x}: {} host bytes at {:#x}, key {key}", compiled.code.len(), compiled.entry_addr());
-    record_block(compiled.entry_addr() as u64, compiled.code.len(), pc);
+    let map = compiled.pc_map.iter().map(|(off, pc)| (*off, *pc)).collect();
+    record_block(compiled.entry_addr() as u64, compiled.code.len(), pc, map);
     Ok(())
 }
 
@@ -1310,6 +1367,29 @@ unsafe extern "C" fn save_vregs(dst: *mut u8) {
     }
 }
 
+/// Bring `CpuState` up to date with the translator frame of the block that
+/// faulted. `NativeBlock::enter` copies the guest state onto the Rust stack
+/// and writes it back only on exit, so the signal handler must recover it
+/// before synthesizing the guest signal frame.
+unsafe extern "C" fn sync_guest(ctx: *mut CpuState) {
+    if ctx.is_null() {
+        return;
+    }
+    let jit_ptr = current_jit();
+    if jit_ptr.is_null() {
+        return;
+    }
+    let jctx = (*jit_ptr).current_context_ptr();
+    if jctx.is_null() {
+        return;
+    }
+    let live = (*jctx).live_guest;
+    if live == 0 {
+        return;
+    }
+    jit::translator::sync_live(&mut *ctx, live, &mut (*jctx).vregs);
+}
+
 unsafe extern "C" fn load_vregs(src: *const u8) {
     let jit_ptr = current_jit();
     if jit_ptr.is_null() || src.is_null() {
@@ -1372,6 +1452,7 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
         log: Some(signal_log),
         save_vregs,
         load_vregs,
+        sync_guest,
     };
     if let Err(e) = install_handlers(callbacks) {
         eprintln!("phoenix: cannot install signal handlers: {e:?}");

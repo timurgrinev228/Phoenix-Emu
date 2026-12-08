@@ -251,6 +251,11 @@ pub struct JitContext {
     pub cnt_lut: [u8; 16],
     /// Pointer to the block registry owned by `Jit`.
     pub registry: *mut BlockRegistry,
+    /// Address of the translator's live `GuestState` while a block runs.
+    /// A host fault inside generated code leaves the embedder's `CpuState`
+    /// at the block entry; the signal handler syncs it back from here so the
+    /// guest sees the registers at the faulting instruction.
+    pub live_guest: u64,
 }
 
 // --- Offsets baked into emitted instructions. `repr(C)` keeps them stable. ---
@@ -346,6 +351,7 @@ impl JitContext {
             helpers: Box::into_raw(Box::new(HostHelpers::new())),
             cnt_lut: [0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4],
             registry,
+            live_guest: 0,
         }
     }
 

@@ -353,6 +353,13 @@ pub extern "C" fn fault_handler(
     info: *mut KernelSigInfo,
     uc: *mut KernelUContext,
 ) {
+    // The translator keeps the guest register frame in a local while a block
+    // runs. Recover it first: everything below must see the registers at the
+    // faulting instruction, not at the block entry.
+    let live = state::current_context();
+    if !live.is_null() {
+        unsafe { state::sync_guest(live) };
+    }
     if signo == SIGUSR1 {
         let ctx = state::current_context();
         state::log_str("phoenix-probe pid ");

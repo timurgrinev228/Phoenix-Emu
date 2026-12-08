@@ -185,6 +185,19 @@ impl CompiledBlock {
     }
 }
 
+/// Clears `JitContext::live_guest` when a block chain returns, by any path.
+/// `Drop` also covers early returns and Rust unwinding; a host signal is
+/// caught while the pointer is still published.
+struct LiveGuestGuard {
+    ctx: *mut context::JitContext,
+}
+
+impl Drop for LiveGuestGuard {
+    fn drop(&mut self) {
+        unsafe { (*self.ctx).live_guest = 0; }
+    }
+}
+
 fn decode_exit(info: ExitInfo) -> ExitReason {
     let reason = info.reason & 0xffff_ffff;
     let hi = info.reason >> 32;
@@ -636,6 +649,11 @@ impl Jit {
         self.translator_blocks.get(&pc).map(|b| (b.entry_addr(), b.code_len()))
     }
 
+    /// `(guest pc, x86 offset)` rows for a compiled translator block.
+    pub fn translator_block_map(&self, pc: GuestVaddr) -> Option<Vec<(u64, u32)>> {
+        self.translator_blocks.get(&pc).map(|b| b.instruction_map())
+    }
+
     /// Make a fresh JIT for a guest clone child: same host capabilities, but
     /// no inherited block/chain/indirect graphs. A copied graph can point at
     /// code buffers the parent later recompiles or unmaps.
@@ -648,6 +666,7 @@ impl Jit {
         child.translator_blocks.clear();
         child.native_only.clear();
         child.child_context = None;
+        child.context.live_guest = 0;
         child.context.clear_ras();
         child.context.clear_icache();
         // `JitContext` carries a pointer to the registry that generated code
@@ -743,6 +762,10 @@ impl Jit {
         let ctx = self.active_context();
         let mut guest = translator::to_translator_state(state);
         translator::load_vregs(unsafe { &(*ctx).vregs }, &mut guest);
+        // Publish the live frame for the embedder's signal handler. The
+        // guard clears it on every exit path, including early returns.
+        unsafe { (*ctx).live_guest = &mut guest as *mut _ as u64 };
+        let _live = LiveGuestGuard { ctx };
         let mut at = start;
         let mut budget = 256u32;
         loop {

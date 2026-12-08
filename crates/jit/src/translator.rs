@@ -204,6 +204,19 @@ pub fn store_vregs(from: &GuestState, to: &mut [u8; 512]) {
     }
 }
 
+/// Copy the live translator frame into the embedder's `CpuState` and the
+/// NEON file. Called from a signal handler, so it only reads the frame and
+/// performs plain stores; the pointer is published for the duration of the
+/// block that is currently executing on this host thread.
+pub unsafe fn sync_live(dst: &mut CpuState, live: u64, vregs: &mut [u8; 512]) {
+    if live == 0 {
+        return;
+    }
+    let guest = unsafe { &*(live as *const GuestState) };
+    apply_state(dst, guest);
+    store_vregs(guest, vregs);
+}
+
 /// A compiled translator block sealed into an RX page, ready to call.
 #[derive(Clone)]
 pub struct NativeBlock {
@@ -275,6 +288,19 @@ impl NativeBlock {
             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("smap_{:x}.txt", first.0)), map);
         }
         Ok(Self { code, native, words, first_pc: first.0, first_word: first.1, budgeted })
+    }
+
+    /// `(guest pc, x86 code offset)` for every instruction in the block, in
+    /// emission order. The failure handler uses it to name the instruction a
+    /// native fault happened in, which HotSpot matches against the faulting
+    /// load in implicit null checks.
+    pub fn instruction_map(&self) -> Vec<(u64, u32)> {
+        self.native
+            .native
+            .source_map
+            .iter()
+            .map(|(pc, off)| (pc.0, *off as u32))
+            .collect()
     }
 
     /// Whether the guest bytes this block was compiled from are still current.
