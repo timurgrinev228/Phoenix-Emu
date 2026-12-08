@@ -1,0 +1,146 @@
+#
+# A fatal error has been detected by the Java Runtime Environment:
+#
+#  SIGSEGV (0xb) at pc=0x00007f2691200600, pid=917888, tid=917892
+#
+# JRE version: OpenJDK Runtime Environment (21.0.13+9) (build 21.0.13+9-1-deb13u2-Debian)
+# Java VM: OpenJDK 64-Bit Server VM (21.0.13+9-1-deb13u2-Debian, mixed mode, sharing, tiered, compressed class ptrs, z gc, linux-aarch64)
+# Problematic frame:
+# V  [libjvm.so+0xbe0600]  Method::bcp_from(unsigned char*) const+0x0
+#
+# Core dump will be written. Default location: Determined by the following: "/usr/lib/systemd/systemd-coredump %P %u %g %s %t %c %h %d %F %I" (alternatively, falling back to /home/batya/projects/armtox86translator/core.917888)
+#
+# If you would like to submit a bug report, please visit:
+#   https://bugs.debian.org/openjdk-21
+#
+
+---------------  S U M M A R Y ------------
+
+Command Line: -XX:+UseZGC -XX:ActiveProcessorCount=1 
+
+Host: AArch64, 16 cores, 31G, Linux
+Time: Tue Dec  8 12:11:59 2026 UTC elapsed time: 5.079745 seconds (0d 0h 0m 5s)
+
+---------------  T H R E A D  ---------------
+
+Current thread (0x00007f268001a2e0):  JavaThread "main"             [_thread_in_vm, id=917892, stack(0x00007f2690038000,0x00007f2690236000) (2040K)]
+
+Stack: [0x00007f2690038000,0x00007f2690236000],  sp=0x00007f2690230a60,  free space=2018k
+Native frames: (J=compiled Java code, j=interpreted, Vv=VM code, C=native code)
+V  [libjvm.so+0xbe0600]  Method::bcp_from(unsigned char*) const+0x0
+V  [libjvm.so+0x8b0ea8]  java_lang_Throwable::fill_in_stack_trace(Handle, methodHandle const&, JavaThread*)+0x948
+V  [libjvm.so+0x8b11fc]  java_lang_Throwable::fill_in_stack_trace(Handle, methodHandle const&)+0x74
+V  [libjvm.so+0x976448]  JVM_FillInStackTrace+0x68
+C  [libjava.so+0x13618]  Java_java_lang_Throwable_fillInStackTrace+0x18
+j  java.lang.Throwable.fillInStackTrace(I)Ljava/lang/Throwable;+0 java.base@21.0.13
+j  java.lang.Throwable.fillInStackTrace()Ljava/lang/Throwable;+16 java.base@21.0.13
+j  java.lang.NullPointerException.fillInStackTrace()Ljava/lang/Throwable;+37 java.base@21.0.13
+j  java.lang.Throwable.<init>()V+24 java.base@21.0.13
+j  java.lang.Exception.<init>()V+1 java.base@21.0.13
+j  java.lang.RuntimeException.<init>()V+1 java.base@21.0.13
+j  java.lang.NullPointerException.<init>()V+1 java.base@21.0.13
+v  ~StubRoutines::call_stub 0x00007f266fd38144
+V  [libjvm.so+0x89e2c8]  JavaCalls::call_helper(JavaValue*, methodHandle const&, JavaCallArguments*, JavaThread*)+0x29c
+V  [libjvm.so+0x89e7d4]  JavaCalls::call_special(JavaValue*, Klass*, Symbol*, Symbol*, JavaCallArguments*, JavaThread*)+0xe8
+V  [libjvm.so+0x89e8f0]  JavaCalls::construct_new_instance(InstanceKlass*, Symbol*, JavaCallArguments*, JavaThread*)+0xe0
+V  [libjvm.so+0x70d7b0]  Exceptions::new_exception(JavaThread*, Symbol*, Symbol*, JavaCallArguments*, Handle, Handle, Handle)+0x168
+V  [libjvm.so+0x70dca0]  Exceptions::new_exception(JavaThread*, Symbol*, char const*, Exceptions::ExceptionMsgToUtf8Mode)+0x180
+V  [libjvm.so+0xd1d6ec]  SharedRuntime::throw_NullPointerException_at_call(JavaThread*)+0x3c
+v  ~RuntimeStub::NullPointerException at call throw_exception 0x00007f266fd676b4
+V  [libjvm.so+0xd1db24]  SharedRuntime::handle_wrong_method_ic_miss(JavaThread*)+0x94
+v  ~RuntimeStub::ic_miss_stub 0x00007f266fd73f10
+J 9 c1 java.util.ImmutableCollections$SetN.probe(Ljava/lang/Object;)I java.base@21.0.13 (56 bytes) @ 0x00007f2668802ba4 [0x00007f2668802a40+0x0000000000000164]
+j  java.util.ImmutableCollections$SetN.<init>([Ljava/lang/Object;)V+35 java.base@21.0.13
+J 23 c1 java.util.Set.of([Ljava/lang/Object;)Ljava/util/Set; java.base@21.0.13 (68 bytes) @ 0x00007f2668807bec [0x00007f2668807880+0x000000000000036c]
+j  jdk.internal.module.SystemModules$default.moduleReads()Ljava/util/Map;+322 java.base@21.0.13
+j  jdk.internal.module.ModuleBootstrap.boot2()Ljava/lang/ModuleLayer;+921 java.base@21.0.13
+j  jdk.internal.module.ModuleBootstrap.boot()Ljava/lang/ModuleLayer;+64 java.base@21.0.13
+j  java.lang.System.initPhase2(ZZ)I+0 java.base@21.0.13
+v  ~StubRoutines::call_stub 0x00007f266fd38144
+V  [libjvm.so+0x89e2c8]  JavaCalls::call_helper(JavaValue*, methodHandle const&, JavaCallArguments*, JavaThread*)+0x29c
+V  [libjvm.so+0x89e6b0]  JavaCalls::call_static(JavaValue*, Klass*, Symbol*, Symbol*, JavaCallArguments*, JavaThread*)+0xf0
+V  [libjvm.so+0xeb4c8c]  Threads::create_vm(JavaVMInitArgs*, bool*)+0x61c
+V  [libjvm.so+0x941c0c]  JNI_CreateJavaVM+0x84
+C  [libjli.so+0x3f20]  JavaMain+0x80
+C  [libjli.so+0x7710]  ThreadJavaMain+0x10
+C  [libc.so.6+0x861b8]
+Java frames: (J=compiled Java code, j=interpreted, Vv=VM code)
+j  java.lang.Throwable.fillInStackTrace(I)Ljava/lang/Throwable;+0 java.base@21.0.13
+j  java.lang.Throwable.fillInStackTrace()Ljava/lang/Throwable;+16 java.base@21.0.13
+j  java.lang.NullPointerException.fillInStackTrace()Ljava/lang/Throwable;+37 java.base@21.0.13
+j  java.lang.Throwable.<init>()V+24 java.base@21.0.13
+j  java.lang.Exception.<init>()V+1 java.base@21.0.13
+j  java.lang.RuntimeException.<init>()V+1 java.base@21.0.13
+j  java.lang.NullPointerException.<init>()V+1 java.base@21.0.13
+v  ~StubRoutines::call_stub 0x00007f266fd38144
+v  ~RuntimeStub::NullPointerException at call throw_exception 0x00007f266fd6768c
+V  [libjvm.so+0xd1db24]  SharedRuntime::handle_wrong_method_ic_miss(JavaThread*)+0x94
+v  ~RuntimeStub::ic_miss_stub 0x00007f266fd73f10
+
+[error occurred during error reporting (printing Java stack), id 0xb, SIGSEGV (0xb) at pc=0x00007f2691200180]
+
+siginfo: si_signo: 11 (SIGSEGV), si_code: 128 (SI_KERNEL), si_addr: 0x0000000000000000
+
+Registers:
+R0=0x00007f266fd73e10
+R1=0x0000000000000000
+R2=0x00007f266fd74000
+R3=0x0000000000000000
+R4=0x00007f266fd73e00
+R5=0x00007f2693109000
+R6=0x0000000000000007
+R7=0x000000070006c690
+R8=0x00007f2690230c90
+R9=0x00007f268001a72c
+R10=0x00007f268fce3600
+R11=0x0000000000000000
+R12=0x000000070045eb28
+R13=0x0000000000000000
+R14=0x0000000000000001
+R15=0x0000000002392a34
+R16=0x00007f2690bdd2c0
+R17=0x00007f2691bb3f40
+R18=0x0000000700c10e60
+R19=0x00007f2690230cd8
+R20=0x00007f2690230c10
+R21=0x00007f2690230c90
+R22=0x0000000000000001
+R23=0x0000000000000001
+R24=0x0000000000000000
+R25=0x0000000000000000
+R26=0x00007f269133db24
+R27=0x00007f2691ae1170
+R28=0x00007f2690230c90
+R29=0x00007f2690230a60
+R30=0x00007f2690b3b5e8
+
+
+Register to memory mapping:
+
+R0 =0x00007f266fd73e10 is at code_begin+-112 in 
+[CodeBlob (0x00007f266fd73e10)]
+Framesize: 64
+Runtime Stub (0x00007f266fd73e10): ic_miss_stub
+--------------------------------------------------------------------------------
+Decoding CodeBlob, name: ic_miss_stub, at  [0x00007f266fd73e80, 0x00007f266fd74000]  384 bytes
+[MachCode]
+  0x00007f266fd73e80: fd7b bfa9 | fd03 0091 | e007 b1a9 | e20f 01a9 | e417 02a9 | e61f 03a9 | e827 04a9 | ea2f 05a9 
+  0x00007f266fd73ea0: ec37 06a9 | ee3f 07a9 | f047 08a9 | f24f 09a9 | f457 0aa9 | f65f 0ba9 | f867 0ca9 | fa6f 0da9 
+  0x00007f266fd73ec0: fc77 0ea9 | e8eb 7bb2 | ff83 00d1 | fc2f 880c | f82f 880c | f42f 880c | f02f 880c | ec2f 880c 
+  0x00007f266fd73ee0: e82f 880c | e42f 880c | e02f 000c | 2801 0010 | 88d7 01f9 | e803 0091 | 88d3 01f9 | e003 1caa 
+  0x00007f266fd73f00: 0852 9bd2 | 6826 b2f2 | c8e4 cff2 | 0001 3fd6 | 9fd3 01f9 | 9fd7 01f9 | 8807 40f9 | c803 00b5 
+  0x00007f266fd73f20: 8c03 42f9 | 9f03 02f9 | ecb3 00f9 | e0a3 00f9 | e02f df0c | e42f df0c | e82f df0c | ec2f df0c 
+  0x00007f266fd73f40: f02f df0c | f42f df0c | f82f df0c | fc2f df0c | e20f 41a9 | e417 42a9 | e61f 43a9 | e827 44a9 
+  0x00007f266fd73f60: ea2f 45a9 | ec37 46a9 | ee3f 47a9 | f047 48a9 | e007 c9a8 | f457 41a9 | f65f 42a9 | f867 43a9 
+  0x00007f266fd73f80: fa6f 44a9 | fc77 45a9 | f24f c6a8 | fd7b c1a8 | 0001 1fd6 | e02f df0c | e42f df0c | e82f df0c 
+  0x00007f266fd73fa0: ec2f df0c | f02f df0c | f42f df0c | f82f df0c | fc2f df0c | e20f 41a9 | e417 42a9 | e61f 43a9 
+  0x00007f266fd73fc0: e827 44a9 | ea2f 45a9 | ec37 46a9 | ee3f 47a9 | f047 48a9 | e007 c9a8 | f457 41a9 | f65f 42a9 
+  0x00007f266fd73fe0: f867 43a9 | fa6f 44a9 | fc77 45a9 | f24f c6a8 | fd7b c1a8 | 9fff 01f9 | 8007 40f9 | 2110 ff17 
+[/MachCode]
+--------------------------------------------------------------------------------
+R1 =0x0 is null
+R2 =0x00007f266fd74000 points into unknown readable memory: 0x0000000000000000 | 00 00 00 00 00 00 00 00
+R3 =0x0 is null
+R4 =0x00007f266fd73e00 points into unknown readable memory: 0x0000000000000006 | 06 00 00 00 00 00 00 00
+R5 =0x00007f2693109000 points into unknown readable memory: 0x0706050403020100 | 00 01 02 03 04 05 06 07
+R6 =

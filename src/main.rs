@@ -753,24 +753,17 @@ unsafe extern "C" fn clone_thread(
     child_tid: u64,
     tls: u64,
 ) -> i64 {
-    // Child frames come from the preallocated pool: allocating in a clone
-    // child can deadlock on a malloc lock inherited held, so the hook after a
-    // host clone must not allocate. Threads reuse slots round-robin.
-    let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
-    let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
-    let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
-    // Never hand a child the frame its parent is running on: with a small
-    // pool the round-robin index can wrap onto the parent itself, and then
-    // the parent's syscall return and the child's startup write the same
-    // CpuState (pc=0, x0=tid).
-    let mut index = slot % frames.len();
-    if frames[index] == parent as u64 {
-        index = (index + 1) % frames.len();
-    }
-    let child_addr = frames[index];
-    let jit_ctx_addr = jit_frames[index % jit_frames.len()];
-    let child_ptr = child_addr as *mut CpuState;
-    let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
+    // The child's CpuState must stay private for the whole life of the
+    // thread. A fixed pool cannot provide that: a JVM starts far more
+    // threads than any small pool holds, and reusing a live thread's frame
+    // overwrites its registers while it runs (pc=0, x0=<tid> at the first
+    // indirect branch). Allocate here, on the parent thread, where malloc is
+    // safe. Frames are intentionally never freed; they are small and the
+    // number of guest threads is bounded.
+    let child_ptr = Box::into_raw(Box::new(unsafe { (*parent).clone() }));
+    let child_addr = child_ptr as u64;
+    let jit_ctx_ptr = Box::into_raw(Box::new(JitContext::new(std::ptr::null_mut())));
+    let jit_ctx_addr = jit_ctx_ptr as u64;
     // Read the parent frame while still on the parent thread: the child must
     // never race with the running parent over its CpuState.
     let parent_pc = unsafe { (*parent).pc };
@@ -780,7 +773,6 @@ unsafe extern "C" fn clone_thread(
         eprintln!("[clonetrace] thread spawn child_sp={child_sp:#x} parent_sp={:#x} host_rsp={rsp:#x}", unsafe { (*parent).sp });
     }
     unsafe {
-        *child_ptr = (*parent).clone();
         // The parent's frame can be stale when the clone runs inside a
         // chained JIT block. The syscall shim published the resumed PC at
         // the SVC; the child must start there, never at 0.
@@ -838,13 +830,9 @@ unsafe extern "C" fn clone_thread(
         let child_ptr = child_addr as *mut CpuState;
         let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
         // The parent's JIT block writes its syscall result into the parent
-        // frame after clone returns. Pin the child's own return value and
-        // resume PC immediately before entering guest code.
-        let resume_pc = sys::state::syscall_pc();
-        if resume_pc != 0 {
-            (*child_ptr).pc = resume_pc;
-        }
-        (*child_ptr).x[0] = 0;
+        // frame after clone returns; the child's private frame was fully
+        // published before the host thread started, so it must not read any
+        // parent thread-local state here.
         let tid = sys::raw::syscall0(sys::raw::SYS_GETTID) as u64;
         child_sync.0.store(tid, Ordering::Release);
         let _ = set_gs_base(&*child_ptr);
