@@ -747,15 +747,16 @@ unsafe extern "C" fn clone_thread(
     child_tid: u64,
     tls: u64,
 ) -> i64 {
-    // The preallocated slots are only for the raw-clone child hook, which
-    // runs after the fork and cannot allocate. Guest threads are spawned from
-    // the parent, where a fresh frame is safe and necessary: JVM ZGC creates
-    // far more than 16 workers, and reusing a slot overwrites a live thread's
-    // CpuState with a stale parent copy (pc=0, x0=tid).
-    let child_ptr = Box::into_raw(Box::new(CpuState::new(0, 0, 0)));
-    let jit_ctx_ptr = Box::into_raw(Box::new(JitContext::new(std::ptr::null_mut())));
-    let child_addr = child_ptr as u64;
-    let jit_ctx_addr = jit_ctx_ptr as u64;
+    // Child frames come from the preallocated pool: allocating in a clone
+    // child can deadlock on a malloc lock inherited held, so the hook after a
+    // host clone must not allocate. Threads reuse slots round-robin.
+    let frames = CHILD_FRAMES.get().expect("child frames allocated before clone");
+    let jit_frames = CHILD_JIT_CTX.get().expect("child JIT contexts allocated");
+    let slot = CHILD_NEXT.fetch_add(1, Ordering::Relaxed);
+    let child_addr = frames[slot % frames.len()];
+    let jit_ctx_addr = jit_frames[slot % jit_frames.len()];
+    let child_ptr = child_addr as *mut CpuState;
+    let jit_ctx_ptr = jit_ctx_addr as *mut JitContext;
     // Read the parent frame while still on the parent thread: the child must
     // never race with the running parent over its CpuState.
     let parent_pc = unsafe { (*parent).pc };
