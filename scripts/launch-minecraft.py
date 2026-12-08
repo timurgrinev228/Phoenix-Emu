@@ -91,9 +91,8 @@ def main():
         game_template = data.get("minecraftArguments") or game_template
         jvm_args += data.get("+jvmArgs") or []
         if data.get("mainJar"):
-            name = data["mainJar"]["name"]
-            # "...:client" is the launcher's marker, not a classifier.
-            main_jar = maven_path(":".join(name.split(":")[:3]))
+            # The ":client" classifier is part of the jar name.
+            main_jar = maven_path(data["mainJar"]["name"])
         for lib in data.get("libraries", []):
             name = lib.get("name", "")
             if not allowed(lib):
@@ -142,7 +141,16 @@ def main():
         "-Xmx2G",
         "-Djava.library.path=" + NATIVES,
         "-Dminecraft.launcher.brand=elyprismlauncher",
-    ] + jvm_args + ["-cp", ":".join(classpath), main_class] + game_args.split()
+    ]
+    # Fabric's game provider takes the game jar from these properties; without
+    # them it refuses to start even when the jar is on the class path.
+    if main_jar and os.path.exists(main_jar_path):
+        cmd += [
+            "-Dfabric.gameJarPath=" + main_jar_path,
+            "-Dfabric.gameJarPath.client=" + main_jar_path,
+            "-Dfabric-loader:inputGameJar=" + main_jar_path,
+        ]
+    cmd += jvm_args + ["-cp", ":".join(classpath), main_class] + game_args.split()
 
     phoenix = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target/release/phoenix")
     argv = [phoenix, "--quiet", "--rootfs", ROOTFS]
