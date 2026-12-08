@@ -365,6 +365,72 @@ fn rootfs_path(path: &[u8], _write: bool) -> Vec<u8> {
     out
 }
 
+/// Resolve `path` the way a chroot would, following symlinks *inside* the
+/// rootfs. The kernel resolves absolute symlink targets against the host root,
+/// so a Debian symlink like `conf/security/java.security ->
+/// /etc/java-25-openjdk/security/java.security` points at a host path that does
+/// not exist. Every non-final component is resolved here; the final one keeps
+/// the kernel's own semantics (no O_NOFOLLOW violation, and a trailing
+/// symlink for O_CREAT is left to the kernel).
+///
+/// `follow_final` resolves the last component too, for an `open` that follows
+/// it (the ENOENT retry). Without it, `O_NOFOLLOW` and `O_CREAT` keep the
+/// kernel's semantics.
+///
+/// Returns the overlay-mapped host path, or `None` when the path needs no
+/// rewriting (not absolute, or outside the rootfs prefixes).
+fn resolve_rootfs_symlinks(path: &[u8], follow_final: bool) -> Option<Vec<u8>> {
+    let Some(root) = std::env::var_os("PHOENIX_ROOTFS") else { return None };
+    let root = PathBuf::from(root);
+    let guest = String::from_utf8_lossy(path).trim_end_matches('\0').to_string();
+    if !guest.starts_with('/') {
+        return None;
+    }
+    let mut pending: std::collections::VecDeque<String> = guest
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut resolved: Vec<String> = Vec::new();
+    let mut hops = 0;
+    while let Some(part) = pending.pop_front() {
+        match part.as_str() {
+            "." => continue,
+            ".." => {
+                resolved.pop();
+                continue;
+            }
+            _ => {}
+        }
+        resolved.push(part);
+        if pending.is_empty() && !follow_final {
+            break;
+        }
+        let current = format!("/{}", resolved.join("/"));
+        let host = root.join(current.trim_start_matches('/'));
+        let Ok(target) = std::fs::read_link(&host) else { continue };
+        hops += 1;
+        if hops > 40 {
+            return None;
+        }
+        let target = target.to_string_lossy().into_owned();
+        if target.starts_with('/') {
+            resolved.clear();
+        }
+        let mut next: std::collections::VecDeque<String> = target
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect();
+        while let Some(tail) = pending.pop_front() {
+            next.push_back(tail);
+        }
+        pending = next;
+    }
+    let final_guest = format!("/{}", resolved.join("/"));
+    Some(rootfs_path(final_guest.as_bytes(), false))
+}
+
 fn is_host_disk_mount(source: &str, target: &str) -> bool {
     if target.contains("/bedrock/strata/") {
         return false;
@@ -1381,25 +1447,26 @@ unsafe fn handle_openat(a: &[u64; 6]) -> i64 {
         rustix::fs::CWD
     } else {
         // SAFETY: the guest supplied an fd; validity is the guest's concern.
-        let fd = BorrowedFd::borrow_raw(a[0] as i32);
         // BorrowedFd has the lifetime of this call only; openat uses it now.
-        return match rustix::fs::openat(
-            fd,
-            mapped_cstr,
-            guest_open_flags(a[2]),
-            rustix::fs::Mode::from_bits_retain(a[3] as u32),
-        ) {
-            Ok(owned) => owned.into_raw_fd() as i64,
-            Err(e) => -(e.raw_os_error() as i64),
-        };
+        unsafe { BorrowedFd::borrow_raw(a[0] as i32) }
     };
-    match rustix::fs::openat(
-        dirfd,
-        mapped_cstr,
-        guest_open_flags(a[2]),
-        rustix::fs::Mode::from_bits_retain(a[3] as u32),
-    ) {
+    let flags = guest_open_flags(a[2]);
+    let mode = rustix::fs::Mode::from_bits_retain(a[3] as u32);
+    match rustix::fs::openat(dirfd, mapped_cstr, flags, mode) {
         Ok(owned) => owned.into_raw_fd() as i64,
+        Err(e) if e == rustix::io::Errno::NOENT => {
+            // A rootfs symlink may have pointed at a host-absolute path; retry
+            // with the chroot-style resolution before reporting ENOENT.
+            let follow_final = a[2] & 0x80 == 0; // not O_NOFOLLOW (x86-64 host bit)
+            let Some(resolved) = resolve_rootfs_symlinks(&path, follow_final) else {
+                return -(e.raw_os_error() as i64);
+            };
+            let resolved_cstr = CStr::from_bytes_until_nul(&resolved).unwrap_or(cstr);
+            match rustix::fs::openat(dirfd, resolved_cstr, flags, mode) {
+                Ok(owned) => owned.into_raw_fd() as i64,
+                Err(e) => -(e.raw_os_error() as i64),
+            }
+        }
         Err(e) => -(e.raw_os_error() as i64),
     }
 }

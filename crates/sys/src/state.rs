@@ -311,6 +311,21 @@ pub fn syscall_pc() -> u64 {
     SYSCALL_PC.load(Ordering::Acquire)
 }
 
+thread_local! {
+    /// Guest PC of the instruction a synthesized signal frame resumes at.
+    static SIGNAL_PC: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+#[inline]
+pub fn set_signal_pc(pc: u64) {
+    SIGNAL_PC.with(|c| c.set(pc));
+}
+
+#[inline]
+pub fn signal_pc() -> u64 {
+    SIGNAL_PC.with(|c| c.get())
+}
+
 #[inline]
 pub fn last_syscall_result() -> i64 {
     LAST_SYSCALL_RET.with(|c| c.get())
