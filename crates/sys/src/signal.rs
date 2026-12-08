@@ -786,6 +786,15 @@ pub unsafe fn handle_rt_sigreturn(ctx: *mut CpuState) -> i64 {
     c.x = uc.uc_mcontext.regs;
     c.sp = uc.uc_mcontext.sp;
     c.pc = uc.uc_mcontext.pc;
+    if c.pc < 0x1000 {
+        // A field offset or zero here means the guest frame was overwritten.
+        // Resume at the PC saved when the frame was synthesized rather than
+        // jumping into the null page.
+        let saved = state::signal_pc();
+        if saved != 0 {
+            c.pc = saved;
+        }
+    }
     c.nzcv = ((uc.uc_mcontext.pstate >> 28) & 0xf) as u32;
 
     let fpsimd_ptr = uc.uc_mcontext.reserved.as_ptr() as *const GuestFpsimdContext;

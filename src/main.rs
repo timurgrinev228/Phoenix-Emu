@@ -746,6 +746,17 @@ unsafe extern "C" fn clone_thread(
         // chained JIT block. The syscall shim published the resumed PC at
         // the SVC; the child must start there, never at 0.
         let resume_pc = sys::state::syscall_pc();
+        if std::env::var_os("PHOENIX_DEBUG_BAD_PC").is_some() {
+            eprintln!(
+                "[spawn] flags={flags:#x} tls={:#x} sp={child_sp:#x} parent_pc={:#x} syscall_pc={resume_pc:#x} x0={:#x} x8={:#x} w_before={:#x} w_at={:#x}",
+                sys::state::clone_child_tls(),
+                unsafe { (*parent).pc },
+                unsafe { (*parent).x[0] },
+                unsafe { (*parent).x[8] },
+                unsafe { core::ptr::read_unaligned((resume_pc.wrapping_sub(4)) as *const u32) },
+                unsafe { core::ptr::read_unaligned(resume_pc as *const u32) },
+            );
+        }
         if resume_pc != 0 {
             (*child_ptr).pc = resume_pc;
         } else if (*child_ptr).pc == 0 {
