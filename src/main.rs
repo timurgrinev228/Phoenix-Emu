@@ -934,6 +934,7 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
 
     // clone3 carries the guest TLS pointer; expose it to the child's MRS.
     child.tpidr_el0 = sys::state::clone_child_tls();
+    record_spawn(child_ptr as u64, child.pc, 0xdead);
 
     // The child inherits the host allocator with any lock the parent held at
     // clone time. Wait until the parent has published clone completion, then
