@@ -811,6 +811,13 @@ impl Jit {
             }
             native.extend(callers);
         }
+        // A generated block reaches call/return targets through the inline
+        // cache in `JitContext`, which stores a raw entry address, not a
+        // block reference. Dropping the blocks frees those code buffers, so
+        // a later cache hit would tail-call reused arena memory. Force the
+        // next indirect branch through `dispatch`, which re-resolves against
+        // the current registry.
+        self.context.clear_icache();
         self.registry.by_pc.retain(|pc, _| !native.contains(pc));
         self.blocks.retain(|pc, _| !native.contains(pc));
         self.translator_blocks.retain(|pc, _| !translator.contains(pc));

@@ -2598,3 +2598,23 @@ fn a_self_locked_flush_log_forces_a_rebuild_instead_of_deadlock() {
 
     assert!(!jit.has_translator(pc), "self-locked log left a stale block cached");
 }
+
+#[test]
+fn range_invalidation_clears_the_indirect_cache() {
+    // The generated indirect-dispatch cache stores a raw entry address. If a
+    // flush drops that block without clearing the cache, the next indirect
+    // branch tail-calls freed/reused arena memory instead of re-resolving.
+    let mut source = Box::new([0u8; 8]);
+    let pc = source.as_mut_ptr() as u64;
+    source[..4].copy_from_slice(&0xd503_201f_u32.to_le_bytes()); // nop
+    source[4..].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+    let mut jit = Jit::new();
+    jit.compile_translator(&source[..], pc).unwrap();
+    jit.context.icache_pc[0] = pc;
+    jit.context.icache_addr[0] = 0xdead_beef;
+
+    jit.invalidate_range(pc, pc + 4);
+
+    assert_ne!(jit.context.icache_pc[0], pc, "stale indirect target survived");
+    assert_eq!(jit.context.icache_addr[0], 0, "stale entry address survived");
+}
