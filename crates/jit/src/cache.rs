@@ -83,6 +83,35 @@ enum ArenaState {
 
 static ARENA: std::sync::Mutex<ArenaState> = std::sync::Mutex::new(ArenaState::Uninit);
 
+/// Live bytes held by fallback (owned) mappings, i.e. after the arena ran out.
+static OWNED_LIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Arena allocations and releases, for leak triage with PHOENIX_STATS.
+static ARENA_ALLOCS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ARENA_FREES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static ARENA_FREE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `(bump offset, free bytes, free runs, live owned bytes, allocs, frees,
+/// released bytes)` for PHOENIX_STATS diagnostics.
+pub(crate) fn arena_stats() -> (usize, usize, usize, u64, u64, u64, u64) {
+    let owned = OWNED_LIVE.load(std::sync::atomic::Ordering::Relaxed);
+    let (allocs, frees, released) = (
+        ARENA_ALLOCS.load(std::sync::atomic::Ordering::Relaxed),
+        ARENA_FREES.load(std::sync::atomic::Ordering::Relaxed),
+        ARENA_FREE_BYTES.load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let Ok(guard) = ARENA.lock() else {
+        return (0, 0, 0, owned, allocs, frees, released);
+    };
+    match &*guard {
+        ArenaState::Ready(arena) => {
+            let free: usize = arena.free.iter().map(|(&len, v)| len * v.len()).sum();
+            let runs: usize = arena.free.values().map(|v| v.len()).sum();
+            (arena.next, free, runs, owned, allocs, frees, released)
+        }
+        _ => (0, 0, 0, owned, allocs, frees, released),
+    }
+}
+
 fn init_arena() -> ArenaState {
     let attempt = (|| {
         let fd = memfd_create("phoenix-jit2", MemfdFlags::CLOEXEC).ok()?;
@@ -135,7 +164,7 @@ fn init_arena() -> ArenaState {
     }
 }
 
-/// One page-aligned subrange of the code arena.
+/// One aligned subrange of the code arena.
 ///
 /// `ptr` is always the executable address. With `owned == false`, `rw` is the
 /// writable alias of the same pages and no `mprotect` is ever needed. With
@@ -145,6 +174,11 @@ pub struct CodeBuffer {
     ptr: *mut u8,
     rw: *mut u8,
     len: usize,
+    /// Arena run length (16-byte aligned) or, for `owned` buffers, the page
+    /// rounded mapping length. The whole arena is RW through one alias and RX
+    /// through the other, so small blocks share pages instead of each burning
+    /// a 4 KiB page: the launcher compiles hundreds of thousands of blocks
+    /// and page granularity reached multiple gigabytes of resident memory.
     map_len: usize,
     owned: bool,
 }
@@ -160,11 +194,14 @@ impl CodeBuffer {
         if code.is_empty() {
             return Err(crate::JitError::EmptyCode);
         }
-        let page = 4096usize;
+        // Blocks are usually a few hundred bytes. The arena is RW/RX through
+        // two aliases of the same pages, so sub-allocating 16-byte runs is
+        // safe and avoids one page of resident code per translated block.
+        const ALIGN: usize = 16;
         let map_len = code
             .len()
-            .checked_add(page - 1)
-            .and_then(|n| n.checked_div(page).and_then(|q| q.checked_mul(page)))
+            .checked_add(ALIGN - 1)
+            .map(|n| n & !(ALIGN - 1))
             .ok_or(crate::JitError::Mmap(None))?;
         let mut guard = ARENA.lock().map_err(|_| crate::JitError::Mmap(None))?;
         if matches!(*guard, ArenaState::Uninit) {
@@ -172,7 +209,7 @@ impl CodeBuffer {
         }
         if let ArenaState::Ready(arena) = &mut *guard {
             // Reuse a released run of at least this size; split the remainder
-            // so page granularity stays exact.
+            // at 16-byte granularity.
             let reuse = arena
                 .free
                 .range_mut(map_len..)
@@ -182,6 +219,7 @@ impl CodeBuffer {
                 if arena.free.get(&len).is_some_and(|v| v.is_empty()) {
                     arena.free.remove(&len);
                 }
+                ARENA_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let extra = len - map_len;
                 if extra != 0 {
                     arena.free.entry(extra).or_default().push(off + map_len);
@@ -198,10 +236,12 @@ impl CodeBuffer {
                     owned: false,
                 });
             }
-            let after = arena.next.checked_add(map_len).ok_or(crate::JitError::Mmap(None))?;
+            let start = (arena.next + ALIGN - 1) & !(ALIGN - 1);
+            let after = start.checked_add(map_len).ok_or(crate::JitError::Mmap(None))?;
             if after <= arena.end {
-                let off = arena.next;
+                let off = start;
                 arena.next = after;
+                ARENA_ALLOCS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let ptr = (arena.rx + off) as *mut u8;
                 let rw = (arena.rw + off) as *mut u8;
                 // SAFETY: the range is reserved and exclusively handed out.
@@ -238,6 +278,7 @@ impl CodeBuffer {
         }
         .map_err(|e| crate::JitError::Mmap(Some(e.raw_os_error())))?;
         let ptr = raw as *mut u8;
+        OWNED_LIVE.fetch_add(map_len as u64, std::sync::atomic::Ordering::Relaxed);
         if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
             eprintln!("[owned] {ptr:p} len={map_len}");
         }
@@ -326,6 +367,7 @@ impl CodeBuffer {
 impl Drop for CodeBuffer {
     fn drop(&mut self) {
         if self.owned {
+            OWNED_LIVE.fetch_sub(self.map_len as u64, std::sync::atomic::Ordering::Relaxed);
             if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
                 eprintln!("[owned-drop] {:p} len={}", self.ptr, self.map_len);
             }
@@ -345,6 +387,8 @@ impl Drop for CodeBuffer {
         if let ArenaState::Ready(arena) = &mut *guard {
             let off = self.ptr as usize - arena.rx;
             if off < arena.end {
+                ARENA_FREES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                ARENA_FREE_BYTES.fetch_add(self.map_len as u64, std::sync::atomic::Ordering::Relaxed);
                 arena.free.entry(self.map_len).or_default().push(off);
             }
         }
@@ -376,11 +420,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_buffers_are_page_aligned_and_disjoint() {
+    fn code_buffers_are_aligned_and_disjoint() {
         let a = CodeBuffer::new(&[0x90; 16]).unwrap();
         let b = CodeBuffer::new(&[0x90; 4096]).unwrap();
-        assert_eq!(a.addr() % 4096, 0);
-        assert_eq!(b.addr() % 4096, 0);
+        assert_eq!(a.addr() % 16, 0);
+        assert_eq!(b.addr() % 16, 0);
         assert!(a.addr() != b.addr());
         let a_end = a.addr() + a.map_len;
         let b_end = b.addr() + b.map_len;

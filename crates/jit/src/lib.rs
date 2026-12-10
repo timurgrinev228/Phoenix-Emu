@@ -672,15 +672,25 @@ impl Jit {
             let n = COUNT.fetch_add(1, Ordering::Relaxed);
             if n % 50000 == 49999 && stats_enabled() {
                 use std::sync::atomic::Ordering;
+                let (next, free, runs, owned, allocs, frees, released) = crate::cache::arena_stats();
                 eprintln!(
-                    "[stats] compiles={} cached={} range={} all={} rm_unsup={} rm_stale={} rm_range={}",
+                    "[stats] compiles={} cached={} range={} all={} rm_unsup={} rm_stale={} rm_range={} blocks={} tramp={} arena_next={:#x} arena_free={} runs={} owned={} allocs={} frees={} released={}",
                     n + 1,
                     self.translator_blocks.len() + 1,
                     RANGE_COUNT.load(Ordering::Relaxed),
                     ALL_COUNT.load(Ordering::Relaxed),
                     REMOVED_UNSUPPORTED.load(Ordering::Relaxed),
                     REMOVED_STALE.load(Ordering::Relaxed),
-                    REMOVED_RANGE.load(Ordering::Relaxed)
+                    REMOVED_RANGE.load(Ordering::Relaxed),
+                    self.blocks.len(),
+                    self.trampolines.len(),
+                    next,
+                    free,
+                    runs,
+                    owned,
+                    allocs,
+                    frees,
+                    released
                 );
             }
         }
