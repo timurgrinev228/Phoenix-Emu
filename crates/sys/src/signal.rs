@@ -872,6 +872,12 @@ pub unsafe fn handle_rt_sigreturn(ctx: *mut CpuState) -> i64 {
     if fpsimd.head.magic == FPSIMD_MAGIC && fpsimd.head.size as usize >= size_of::<GuestFpsimdContext>() {
         c.fpsr = fpsimd.fpsr;
         c.fpcr = fpsimd.fpcr;
+        // The handler is ordinary translated code and clobbers the vector
+        // file. A real kernel restores every V register from fpsimd_context
+        // when the handler returns; without this the interrupted code resumed
+        // with the handler's leftovers, which corrupted vectorized Java code
+        // at the next safepoint poll or null check.
+        state::load_vregs(fpsimd.vregs.as_ptr() as *const u8);
     }
     c.pending_signal = 0;
     // Undo the handler mask installed with the frame.
