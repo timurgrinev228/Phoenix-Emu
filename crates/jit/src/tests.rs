@@ -2573,3 +2573,28 @@ fn code_flush_is_reconciled_before_entering_a_cached_block() {
         "flush was not applied before entry (exit {reason:?})"
     );
 }
+
+#[test]
+fn a_self_locked_flush_log_forces_a_rebuild_instead_of_deadlock() {
+    // A guest signal can resume execution on the thread that is recording a
+    // flush. Its reconcile cannot wait for the mutex it already owns, and the
+    // range being written is not visible yet, so the cache must be dropped.
+    let mut source = Box::new([0u8; 8]);
+    let pc = source.as_mut_ptr() as u64;
+    source[..4].copy_from_slice(&0xd503_201f_u32.to_le_bytes()); // nop
+    source[4..].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+    let mut jit = Jit::new();
+    jit.compile_translator(&source[..], pc).unwrap();
+    note_code_flush(pc, pc + 4);
+
+    let guard = match FLUSH_LOG.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    FLUSH_HOLDER.store(current_tid(), std::sync::atomic::Ordering::Release);
+    jit.sync_code_epoch();
+    FLUSH_HOLDER.store(0, std::sync::atomic::Ordering::Release);
+    drop(guard);
+
+    assert!(!jit.has_translator(pc), "self-locked log left a stale block cached");
+}

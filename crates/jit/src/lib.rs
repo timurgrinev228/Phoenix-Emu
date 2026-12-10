@@ -240,6 +240,26 @@ static FULL_FLUSH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// helper on the same thread; that thread can never acquire its own mutex,
 /// so its flush is the only case that truly has to escalate to a full flush.
 static FLUSH_HOLDER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+thread_local! {
+    /// Set while this thread is inside `sync_code_epoch`. A guest signal can
+    /// resume execution while the reconcile holds the log; the handler's own
+    /// reconcile cannot take that same mutex and must not run cached blocks.
+    static IN_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SyncScope;
+
+impl SyncScope {
+    fn enter() -> Option<SyncScope> {
+        IN_SYNC.with(|flag| (!flag.replace(true)).then_some(SyncScope))
+    }
+}
+
+impl Drop for SyncScope {
+    fn drop(&mut self) {
+        IN_SYNC.with(|flag| flag.set(false));
+    }
+}
 
 fn current_tid() -> i64 {
     let tid: i64;
@@ -813,14 +833,36 @@ impl Jit {
         if self.code_epoch_seen == latest && self.full_epoch_seen >= full {
             return;
         }
+        let Some(_sync) = SyncScope::enter() else {
+            // A guest signal resumed this thread while the outer reconcile
+            // held the log. The ranges it is collecting are not visible yet,
+            // and this thread cannot take its own mutex, so the only safe
+            // state is an empty block cache.
+            self.invalidate_all();
+            return;
+        };
         let (floor, entries, target, full_now) = {
-            let log = match FLUSH_LOG.try_lock() {
-                Ok(log) => log,
-                // Signals can resume guest code while this thread holds the
-                // log; retry at the next block boundary instead of blocking
-                // on a lock that this same thread may own.
-                Err(std::sync::TryLockError::WouldBlock) => return,
-                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            let mut spins = 0u32;
+            let log = loop {
+                match FLUSH_LOG.try_lock() {
+                    Ok(log) => break log,
+                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                    Err(std::sync::TryLockError::WouldBlock) => {
+                        // A signal re-entered the flush helper on this same
+                        // thread. Its pending range is invisible, so rebuild.
+                        // A foreign holder only keeps the lock for a few
+                        // stores; wait for it instead of skipping the ranges
+                        // that are about to be published.
+                        if FLUSH_HOLDER.load(std::sync::atomic::Ordering::Acquire) == current_tid()
+                            || spins >= 200_000
+                        {
+                            self.invalidate_all();
+                            return;
+                        }
+                        spins += 1;
+                        std::hint::spin_loop();
+                    }
+                }
             };
             // Re-read the full-flush cursor after winning the lock. A writer
             // that could not take the lock increments FLUSH_SEQ and then
