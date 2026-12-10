@@ -448,6 +448,12 @@ pub struct Jit {
     cache_enabled: bool,
     /// Last `flush_epoch` this thread's block cache was reconciled against.
     code_epoch_seen: u64,
+    /// Last `FULL_FLUSH_SEQ` this thread rebuilt its whole cache for. Kept
+    /// separately because a full flush's range is not in the log: the thread
+    /// that loses the race for the log lock advances `FLUSH_SEQ` without
+    /// appending an entry. A cursor that reached that sequence while the log
+    /// was still locked must not treat the full flush as already applied.
+    full_epoch_seen: u64,
 }
 
 impl Clone for Jit {
@@ -464,6 +470,7 @@ impl Clone for Jit {
             features: self.features,
             cache_enabled: self.cache_enabled,
             code_epoch_seen: self.code_epoch_seen,
+            full_epoch_seen: self.full_epoch_seen,
         }
     }
 }
@@ -492,6 +499,7 @@ impl Jit {
             // miss and writing them on every exit costs I/O for nothing.
             cache_enabled: false,
             code_epoch_seen: code_flush_seq(),
+            full_epoch_seen: FULL_FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire),
         }
     }
 
@@ -802,10 +810,10 @@ impl Jit {
     pub fn sync_code_epoch(&mut self) {
         let latest = code_flush_seq();
         let full = FULL_FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire);
-        if self.code_epoch_seen == latest && self.code_epoch_seen >= full {
+        if self.code_epoch_seen == latest && self.full_epoch_seen >= full {
             return;
         }
-        let (floor, entries, target) = {
+        let (floor, entries, target, full_now) = {
             let log = match FLUSH_LOG.try_lock() {
                 Ok(log) => log,
                 // Signals can resume guest code while this thread holds the
@@ -814,7 +822,13 @@ impl Jit {
                 Err(std::sync::TryLockError::WouldBlock) => return,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             };
-            let target = code_flush_seq().max(FULL_FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire));
+            // Re-read the full-flush cursor after winning the lock. A writer
+            // that could not take the lock increments FLUSH_SEQ and then
+            // stores FULL_FLUSH_SEQ without appending a range; a reader that
+            // sampled `full` only before locking could advance its cursor
+            // past that sequence and never rebuild for it.
+            let full_now = FULL_FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire);
+            let target = code_flush_seq().max(full_now);
             (
                 log.floor,
                 log.ranges
@@ -823,9 +837,10 @@ impl Jit {
                     .copied()
                     .collect::<Vec<_>>(),
                 target,
+                full_now,
             )
         };
-        if self.code_epoch_seen < floor || self.code_epoch_seen < full {
+        if self.code_epoch_seen < floor || self.full_epoch_seen < full_now {
             // Old ranges were dropped, or a flush could not be recorded
             // while the log was locked; rebuilding from current guest bytes
             // is the only safe option.
@@ -836,6 +851,7 @@ impl Jit {
             }
         }
         self.code_epoch_seen = target;
+        self.full_epoch_seen = full_now;
     }
 
     /// Reconcile this thread's block cache with code flushes performed by any
@@ -965,6 +981,12 @@ impl Jit {
     }
 
     fn enter_inner(&mut self, state: &mut CpuState) -> ExitReason {
+        // A flush may have been posted by another guest thread after the
+        // dispatcher's last reconciliation but before this entry (or between
+        // two blocks of a translator chain). Reconcile first: running a block
+        // compiled from pre-patch bytes executes stale immediates, which is
+        // how a GC-moved monitor oop reached the unlock slow path.
+        self.sync_code_epoch();
         let pc = state.pc;
         if std::env::var_os("PHOENIX_NO_TRANSLATOR_CHAIN").is_none()
             && !self.is_native_only(pc)
@@ -1000,6 +1022,11 @@ impl Jit {
         let mut at = start;
         let mut budget = 256u32;
         loop {
+            // Direct fallthroughs stay inside this loop for up to 256 blocks
+            // and never return to the dispatcher's drain. A code flush posted
+            // during that window must still invalidate the next block before
+            // it runs. When nothing changed this is two atomic loads.
+            self.sync_code_epoch();
             let Some(block) = self.translator_blocks.get(&at).cloned() else {
                 translator::apply_state(state, &guest);
                 translator::store_vregs(&guest, unsafe { &mut (*ctx).vregs });

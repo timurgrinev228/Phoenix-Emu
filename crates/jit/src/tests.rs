@@ -991,7 +991,11 @@ fn madd_mulhigh_ubfm_match_reference() {
         let mut j=Jit::new();
         j.compile(&block(vec![IrOp::Madd { rd:3, rn:0, rm:1, ra:2, sf:false, sub:false }])).unwrap();
         j.enter(&mut state);
-        assert_eq!(state.x[3], ((a as u32)*(b as u32)+(c as u32)) as u64, "madd a={a} b={b} c={c}");
+        assert_eq!(
+            state.x[3],
+            (a as u32).wrapping_mul(b as u32).wrapping_add(c as u32) as u64,
+            "madd a={a} b={b} c={c}"
+        );
         let mut state=CpuState::new(0x1000,0x8000,0);
         unsafe { sys::set_gs_base(&state).unwrap() };
         state.x[0]=a; state.x[1]=b;
@@ -2545,3 +2549,27 @@ fn stela_system_profile_exits_for_full_mrs_sequence() {
     assert_eq!(next, 0x4004cc);
 }
 
+
+#[test]
+fn code_flush_is_reconciled_before_entering_a_cached_block() {
+    // A guest thread can post an IC IVAU after the dispatcher's last drain
+    // and before the next block entry. The stale translation must be dropped
+    // before it is looked up, not after it has already executed.
+    let mut source = Box::new([0u8; 8]);
+    let pc = source.as_mut_ptr() as u64;
+    source[..4].copy_from_slice(&0xd503_201f_u32.to_le_bytes()); // nop
+    source[4..].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+    let mut jit = Jit::new();
+    jit.compile_translator(&source[..], pc).unwrap();
+    assert!(jit.has_translator(pc), "test block did not compile");
+
+    note_code_flush(pc, pc + 4);
+
+    let mut state = CpuState::new(pc, 0x8000, 0);
+    state.x[30] = 0;
+    let reason = jit.enter(&mut state);
+    assert!(
+        !jit.has_translator(pc),
+        "flush was not applied before entry (exit {reason:?})"
+    );
+}
