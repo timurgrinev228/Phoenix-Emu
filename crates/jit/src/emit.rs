@@ -32,6 +32,7 @@ const OFF_NZCV: usize = core::mem::offset_of!(CpuState, nzcv);
 const OFF_EFLAGS: usize = core::mem::offset_of!(CpuState, host_eflags);
 const OFF_EXCL_ADDR: usize = core::mem::offset_of!(CpuState, excl_addr);
 const OFF_EXCL_VAL: usize = core::mem::offset_of!(CpuState, excl_val);
+const OFF_PENDING_SIGNAL: usize = core::mem::offset_of!(CpuState, pending_signal);
 const OFF_TPIDR: usize = core::mem::offset_of!(CpuState, tpidr_el0);
 const OFF_CNTVCT: usize = core::mem::offset_of!(CpuState, cntvct_el0);
 const OFF_FPSR: usize = core::mem::offset_of!(CpuState, fpsr);
@@ -2084,6 +2085,15 @@ impl Emitter {
             IrOp::Hlt { imm } => {
                 self.spill_all(&mut a)?;
                 self.exit_with(&mut a, exit::HLT | ((*imm as u64) << 32), *imm as u64)?;
+            }
+            IrOp::Signal { signo } => {
+                // Exit at the trapping instruction with the signal pending:
+                // the dispatcher synthesizes the guest frame from CpuState and
+                // runs the guest handler, which owns the resume PC.
+                self.spill_all(&mut a)?;
+                a.mov(eax, *signo as u32)?;
+                a.mov(gs32(OFF_PENDING_SIGNAL), eax)?;
+                self.exit_with(&mut a, exit::BLOCK_END, self.cur_pc)?;
             }
             IrOp::Ldxr { rt, base, acquire, size } => {
                 self.spill_all(&mut a)?;

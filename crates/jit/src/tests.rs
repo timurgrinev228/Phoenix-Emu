@@ -1553,6 +1553,26 @@ fn floating_compare_zero_keeps_hot_x3_through_the_block() {
 }
 
 #[test]
+fn signal_op_publishes_sigill_at_the_trap_pc() {
+    // HotSpot's deopt-on-return marker is a dcps1, which the guest must see
+    // as SIGILL at the instruction itself: the handler rewrites the PC to the
+    // nmethod's deopt entry, so the exit may not advance past the trap.
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let b = IrBlock {
+        pc_start: 0x1000,
+        ops: vec![IrOp::Signal { signo: 4 }],
+        pc_map: vec![(0, 0x1000)],
+        ..Default::default()
+    };
+    let mut jit = Jit::new();
+    jit.compile(&b).unwrap();
+    let reason = jit.enter(&mut state);
+    assert_eq!(state.pending_signal, 4);
+    assert_eq!(reason, ExitReason::BlockEnd(0x1000));
+}
+
+#[test]
 fn cmp_writes_zf_for_32bit_sub() {
     let mut state = CpuState::new(0x1000, 0x8000, 0);
     state.x[8] = 0x78;

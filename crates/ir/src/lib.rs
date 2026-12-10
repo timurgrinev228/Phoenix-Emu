@@ -597,6 +597,12 @@ pub enum IrOp {
     Setm { dst: RegIndex, value: RegIndex, count: RegIndex },
     /// SVE `whilelo Pd.<T>, xN, xM`: shadow predicate setup.
     Whilelo { pd: u8, rn: RegIndex, rm: RegIndex, elem_bytes: u8 },
+    /// An instruction whose only architectural effect is a synchronous
+    /// exception. `signo` is the Linux signal number delivered at this PC.
+    /// HotSpot patches post-call NOPs into `dcps1` (DCPS1 is undefined at
+    /// EL0, hence SIGILL) and expects its handler to see the trap PC so it
+    /// can redirect the frame to the nmethod's deoptimization entry.
+    Signal { signo: u8 },
     Raw(u32),
 }
 

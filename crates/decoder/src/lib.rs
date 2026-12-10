@@ -398,6 +398,16 @@ fn decode_system(word: u32) -> Option<IrOp> {
     if (word & 0xFFE0_001F) == 0xD440_0000 {
         return Some(IrOp::Hlt { imm: field(word, 5, 0xFFFF) as u16 });
     }
+    // DCPS1/DCPS2/DCPS3 are undefined at EL0, so they raise SIGILL. HotSpot
+    // rewrites post-call NOPs into DCPS1 #0x6f00 (NativeDeoptInstruction) and
+    // its SIGILL handler redirects the frame to the nmethod's deopt entry
+    // when it finds that word at the trap PC. The same class carries the
+    // not-entrant (#0xdead) and stop (#0xdeae) markers. All must be delivered
+    // to the guest as SIGILL at the trapping instruction, never consumed.
+    let exception = word & 0xFFE0_001F;
+    if exception == 0xD4A0_0001 || exception == 0xD4A0_0002 || exception == 0xD4A0_0003 {
+        return Some(IrOp::Signal { signo: 4 });
+    }
 
     // MRS / MSR (system register move).  Bit 21 selects direction.
     if (word & 0xFFF0_0000) == 0xD530_0000 {
@@ -3020,6 +3030,7 @@ pub fn decode_block(bytes: &[u8], pc: u64, max_insns: usize) -> IrBlock {
                 | IrOp::Svc { .. }
                 | IrOp::Brk { .. }
                 | IrOp::Hlt { .. }
+                | IrOp::Signal { .. }
         );
 
         // The native offset is not known yet; store the IR index as a
@@ -3783,6 +3794,14 @@ mod tests {
         assert!(matches!(d(0xd5033fdf), IrOp::Barrier { kind: BarrierKind::Isb }));
         assert!(matches!(d(0xd4200000), IrOp::Brk { imm: 0 }));
         assert!(matches!(d(0xd4400000), IrOp::Hlt { imm: 0 }));
+        // DCPS1 is undefined at EL0. HotSpot marks a deopt-on-return with
+        // dcps1 #0x6f00, a not-entrant entry with #0xdead and stop with
+        // #0xdeae; all three must reach the guest as SIGILL at this PC.
+        assert!(matches!(d(0xd4ade001), IrOp::Signal { signo: 4 }));
+        assert!(matches!(d(0xd4bbd5a1), IrOp::Signal { signo: 4 }));
+        assert!(matches!(d(0xd4bbd5c1), IrOp::Signal { signo: 4 }));
+        assert!(matches!(d(0xd4a00002), IrOp::Signal { signo: 4 }));
+        assert!(matches!(d(0xd4a00003), IrOp::Signal { signo: 4 }));
     }
 
     #[test]
