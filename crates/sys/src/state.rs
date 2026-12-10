@@ -22,7 +22,8 @@ pub struct PcMapEntry {
     pub guest_pc: u64,
     /// Length of the faulting host instruction (0 if unknown).
     pub host_insn_len: u32,
-    pub _pad: u32,
+    /// Backend that owns the block: 1 = Stela translator, 2 = native emitter.
+    pub kind: u32,
 }
 
 /// Host callbacks supplied by `main`. All of them must be async-signal-safe
@@ -44,9 +45,11 @@ pub struct HostCallbacks {
     pub save_vregs: unsafe extern "C" fn(dst: *mut u8),
     /// Restore NEON registers from a signal frame.
     pub load_vregs: unsafe extern "C" fn(src: *const u8),
-    /// Copy the live translator frame (if a block is executing on this host
-    /// thread) into the embedder `CpuState` before a fault is examined.
-    pub sync_guest: unsafe extern "C" fn(ctx: *mut CpuState),
+    /// Copy the live register frame of the block that faulted into the
+    /// embedder `CpuState` before a fault is examined. `uc` is the host
+    /// ucontext; the native emitter keeps X0-X6/SP in host registers and the
+    /// translator keeps its frame in a Rust local, so one of them is needed.
+    pub sync_guest: unsafe extern "C" fn(ctx: *mut CpuState, uc: *mut crate::layout::KernelUContext),
 }
 
 static CALLBACKS: AtomicPtr<HostCallbacks> = AtomicPtr::new(core::ptr::null_mut());
@@ -184,6 +187,21 @@ pub fn set_clone_child_stack(sp: u64) {
 #[inline]
 pub fn clone_child_stack() -> u64 {
     CLONE_CHILD_STACK.load(Ordering::Relaxed)
+}
+
+/// True when the pending raw clone is a `CLONE_VFORK` child. Such a child
+/// must not wait for the parent to publish `clone_done`: the parent stays
+/// suspended inside the clone syscall until this child execs or exits, so a
+/// spin on the parent's progress deadlocks the pair.
+static CLONE_CHILD_VFORK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_clone_child_vfork(vfork: bool) {
+    CLONE_CHILD_VFORK.store(vfork, Ordering::Release);
+}
+
+#[inline]
+pub fn clone_child_vfork() -> bool {
+    CLONE_CHILD_VFORK.load(Ordering::Acquire)
 }
 
 pub fn set_clone_child_hook(hook: unsafe extern "C" fn() -> i32) {
@@ -602,6 +620,22 @@ pub fn log_str(msg: &str) {
     log_bytes(msg.as_bytes());
 }
 
+/// Async-signal-safe ` x<index>=<hex>` register log.
+pub fn log_reg(index: usize, value: u64) {
+    log_str(" x");
+    let mut buf = [0u8; 3];
+    if index >= 10 {
+        buf[0] = b'0' + (index / 10) as u8;
+        buf[1] = b'0' + (index % 10) as u8;
+        log_bytes(&buf[..2]);
+    } else {
+        buf[0] = b'0' + index as u8;
+        log_bytes(&buf[..1]);
+    }
+    log_str("=");
+    log_u64(value);
+}
+
 /// Async-signal-safe hexadecimal log of a single 64-bit value.
 #[inline]
 pub fn log_u64(value: u64) {
@@ -631,9 +665,9 @@ pub unsafe fn load_vregs(src: *const u8) {
 
 /// Bring `ctx` up to date with the registers of the block that faulted.
 #[inline]
-pub unsafe fn sync_guest(ctx: *mut CpuState) {
+pub unsafe fn sync_guest(ctx: *mut CpuState, uc: *mut crate::layout::KernelUContext) {
     if let Some(cb) = callbacks() {
-        (cb.sync_guest)(ctx);
+        (cb.sync_guest)(ctx, uc);
     }
 }
 

@@ -167,6 +167,7 @@ pub struct HostHelpers {
     pub phoenix_zip: u64,
     pub phoenix_recip_estimate: u64,
     pub phoenix_vec_log_imm: u64,
+    pub phoenix_ic_ivau: u64,
 }
 
 impl HostHelpers {
@@ -211,6 +212,7 @@ impl HostHelpers {
             phoenix_zip: addr!(phoenix_zip),
             phoenix_recip_estimate: addr!(phoenix_recip_estimate),
             phoenix_vec_log_imm: addr!(phoenix_vec_log_imm),
+            phoenix_ic_ivau: addr!(phoenix_ic_ivau),
         }
     }
 }
@@ -1199,6 +1201,11 @@ pub extern "C" fn phoenix_mops_copy(dst: u64, src: u64, count: u64) -> u64 {
 
 
 #[no_mangle]
+/// IC IVAU helper: publish the guest code range to the block registry.
+pub extern "C" fn phoenix_ic_ivau(address: u64) {
+    crate::note_code_flush(address.saturating_sub(256), address.saturating_add(64));
+}
+
 pub extern "C" fn phoenix_mops_set(dst: u64, value: u64, count: u64) -> u64 {
     unsafe {
         core::ptr::write_bytes(dst as *mut u8, value as u8, count as usize);

@@ -119,6 +119,8 @@ pub struct KernelMContext {
 }
 const _: () = assert!(size_of::<KernelMContext>() == 256);
 pub const REG_R8: usize = 0;
+pub const REG_RBP: usize = 10;
+pub const REG_RBX: usize = 11;
 pub const REG_RSP: usize = 15;
 pub const REG_RIP: usize = 16;
 pub const REG_EFL: usize = 17;

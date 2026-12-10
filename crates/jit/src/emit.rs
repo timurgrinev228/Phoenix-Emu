@@ -1508,6 +1508,13 @@ impl Emitter {
             IrOp::Nop => {
                 a.nop()?;
             }
+            IrOp::IcIvau { rn } => {
+                // The helper records the range; the dispatcher drops the
+                // translated blocks before it runs guest code again.
+                self.load_reg(&mut a, *rn, rdi)?;
+                self.load_helper(&mut a, core::mem::offset_of!(HostHelpers, phoenix_ic_ivau))?;
+                self.call_safe(&mut a)?;
+            }
             IrOp::DcZva { rn } => {
                 // DCZID_EL0.BS = 4, i.e. a 64-byte block. Align down and
                 // write four zeroed vectors; DC ZVA never faults on alignment.

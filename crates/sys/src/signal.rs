@@ -348,18 +348,13 @@ fn fault_dump_maps() {
     unsafe { raw::syscall1(raw::SYS_CLOSE, fd as u64) };
 }
 
+
+
 pub extern "C" fn fault_handler(
     signo: i32,
     info: *mut KernelSigInfo,
     uc: *mut KernelUContext,
 ) {
-    // The translator keeps the guest register frame in a local while a block
-    // runs. Recover it first: everything below must see the registers at the
-    // faulting instruction, not at the block entry.
-    let live = state::current_context();
-    if !live.is_null() {
-        unsafe { state::sync_guest(live) };
-    }
     if signo == SIGUSR1 {
         let ctx = state::current_context();
         state::log_str("phoenix-probe pid ");
@@ -419,6 +414,14 @@ pub extern "C" fn fault_handler(
 
     let mut mapped = PcMapEntry::default();
     let lookup = unsafe { (cb.lookup_pc)(host_pc, &mut mapped) };
+    // A fault inside generated code leaves the block's live registers out of
+    // `CpuState` (translator: Rust local; native emitter: host registers).
+    // Recover them before anything reads the guest frame. Faults in helper
+    // code (`lookup != 0`) have no block frame to recover.
+    let live = state::current_context();
+    if lookup == 0 && !live.is_null() {
+        unsafe { state::sync_guest(live, uc) };
+    }
     if lookup == 0 {
         let serialized = state::log_try_lock();
         state::log_str("phoenix-emu-sys: JIT fault at host pc ");
@@ -429,6 +432,10 @@ pub extern "C" fn fault_handler(
         state::log_u64(host_pc.wrapping_sub(mapped.block_start));
         state::log_str(" si_addr ");
         state::log_u64(host_info.si_addr);
+        state::log_str(" signo ");
+        state::log_u64(signo as u64);
+        state::log_str(" kind ");
+        state::log_u64(mapped.kind as u64);
         state::log_str(" guest_sp ");
         state::log_str(" pid ");
         state::log_u64(unsafe { raw::syscall0(raw::SYS_GETPID) as u64 });
@@ -440,10 +447,7 @@ pub extern "C" fn fault_handler(
         if !ctx.is_null() {
             let c = unsafe { &*ctx.cast::<CpuState>() };
             for r in 0usize..31 {
-                state::log_str(" x");
-                state::log_u64(r as u64);
-                state::log_str("=");
-                state::log_u64(c.x[r]);
+                state::log_reg(r, c.x[r]);
             }
             state::log_str(" sp=");
             state::log_u64(c.sp);
@@ -465,10 +469,49 @@ pub extern "C" fn fault_handler(
             }
             state::log_str("\n");
         }
+        if std::env::var_os("PHOENIX_FAULT_MEM").is_some()
+            && lookup == 0
+            && host_info.si_addr >= 0x10000
+        {
+            let ctx = state::current_context();
+            if !ctx.is_null() {
+                let c = unsafe { &*ctx.cast::<CpuState>() };
+                for (name, addr) in [
+                    ("x19", c.x[19]),
+                    ("x20", c.x[20]),
+                    ("x21", c.x[21]),
+                    ("x22", c.x[22]),
+                    ("x24", c.x[24]),
+                    ("x0", c.x[0]),
+                    ("x1", c.x[1]),
+                    ("x2", c.x[2]),
+                    ("x16", c.x[16]),
+                    ("x11", c.x[11]),
+                    ("x12", c.x[12]),
+                    ("sp", c.sp),
+                ] {
+                    if addr < 0x1000 {
+                        continue;
+                    }
+                    let mut bytes = [0u8; 128];
+                    if unsafe { (cb.read_guest)(addr, bytes.as_mut_ptr(), bytes.len()) } == 0 {
+                        state::log_str(" mem_");
+                        state::log_str(name);
+                        for chunk in bytes.chunks_exact(8) {
+                            state::log_str(" ");
+                            state::log_u64(u64::from_le_bytes(chunk.try_into().unwrap()));
+                        }
+                        state::log_str("\n");
+                    }
+                }
+            }
+        }
         if std::env::var_os("PHOENIX_FAULT_CODE").is_some() && mapped.guest_pc >= 16 {
-            let mut words = [0u8; 64];
             let base = mapped.guest_pc - 16;
+            let mut words = [0u8; 64];
             if unsafe { (cb.read_guest)(base, words.as_mut_ptr(), words.len()) } == 0 {
+                state::log_str(" codebase");
+                state::log_u64(base);
                 state::log_str(" code");
                 for chunk in words.chunks_exact(4) {
                     state::log_str(" ");
@@ -480,6 +523,22 @@ pub extern "C" fn fault_handler(
         state::log_str("\n");
         if serialized {
             state::log_unlock();
+        }
+        if signo == SIGILL {
+            state::log_str(" host_code");
+            let base = host_pc.wrapping_sub(16);
+            for k in 0..16 {
+                let b = unsafe { core::ptr::read_volatile((base + k * 8) as *const u64) };
+                state::log_str(" ");
+                state::log_u64(b);
+            }
+            state::log_str("\n block");
+            for k in 0..48 {
+                let b = unsafe { core::ptr::read_volatile((mapped.block_start + k * 8) as *const u64) };
+                state::log_str(" ");
+                state::log_u64(b);
+            }
+            state::log_str("\n");
         }
         if std::env::var_os("PHOENIX_FAULT_MAPS").is_some() {
             fault_dump_maps();

@@ -282,6 +282,8 @@ pub enum IrOp {
     Nop,
     /// DC ZVA, Xt: zero the 64-byte block containing the address in Xt.
     DcZva { rn: RegIndex },
+    /// IC IVAU, Xt: drop translated blocks for the guest code being published.
+    IcIvau { rn: RegIndex },
     Csel { rd: RegIndex, rn: RegIndex, rm: RegIndex, cond: Cond },
     Cset { rd: RegIndex, cond: Cond },
     /// CSETM: -1 (all ones) when the condition holds, 0 otherwise.

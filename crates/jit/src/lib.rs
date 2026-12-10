@@ -177,6 +177,18 @@ pub struct CompiledBlock {
 impl CompiledBlock {
     pub fn entry_addr(&self) -> usize { self.buffer.addr() }
 
+    /// Guest byte range this block covers, `[lo, hi)`. `pc_map` is stored in
+    /// emission order, so take the extremes instead of the endpoints.
+    fn guest_span(&self) -> (u64, u64) {
+        let mut lo = self.pc_start;
+        let mut hi = self.pc_start.saturating_add(4);
+        for (_, pc) in &self.pc_map {
+            lo = lo.min(*pc);
+            hi = hi.max(pc.saturating_add(4));
+        }
+        (lo, hi)
+    }
+
     /// Enter directly. The block must come from a live `Jit` (the context
     /// pointer is owned by it); prefer `Jit::enter` when possible.
     pub fn enter(&self, state: &mut CpuState) -> ExitReason {
@@ -196,6 +208,123 @@ impl Drop for LiveGuestGuard {
     fn drop(&mut self) {
         unsafe { (*self.ctx).live_guest = 0; }
     }
+}
+
+/// Guest code ranges the guest asked the instruction cache to observe
+/// (`IC IVAU`) or published through `mmap`/`mprotect`. Every guest thread
+/// owns a separate `Jit`, but code patched by one thread becomes stale for
+/// translations cached by all the others. The ranges are therefore kept in a
+/// process-wide log tagged with a sequence number; each thread applies the
+/// entries newer than its own cursor. Consuming the log in the patching
+/// thread (as the first implementation did) left Java threads parked at a
+/// safepoint running old nmethod immediates, so the GC's derived-pointer
+/// offsets were computed against the previous mirror address.
+struct FlushLog {
+    /// `(seq, lo, hi)`; `[lo, hi)` changed at `seq`.
+    ranges: std::collections::VecDeque<(u64, u64, u64)>,
+    /// Entries older than this were dropped. A thread whose cursor is below
+    /// the floor must discard every block instead of trusting the log.
+    floor: u64,
+}
+
+static FLUSH_LOG: std::sync::Mutex<FlushLog> = std::sync::Mutex::new(FlushLog {
+    ranges: std::collections::VecDeque::new(),
+    floor: 0,
+});
+static FLUSH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Sequence at which a flush could not be recorded because the log lock was
+/// held while a guest signal resumed this thread. Every cursor older than
+/// this must rebuild all blocks.
+static FULL_FLUSH_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Host TID currently inside the flush log. A guest signal can re-enter the
+/// helper on the same thread; that thread can never acquire its own mutex,
+/// so its flush is the only case that truly has to escalate to a full flush.
+static FLUSH_HOLDER: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn current_tid() -> i64 {
+    let tid: i64;
+    unsafe {
+        core::arch::asm!(
+            "syscall",
+            inlateout("rax") sys::raw::SYS_GETTID as i64 => tid,
+            lateout("rcx") _,
+            lateout("r11") _,
+            options(nostack),
+        );
+    }
+    tid
+}
+
+/// Record a guest code write observed through cache maintenance or a mapping
+/// change. Neighboring flushes are coalesced: patching one nmethod issues an
+/// `IC IVAU` per cache line, which used to flood the log with thousands of
+/// one-line entries.
+pub fn note_code_flush(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    if std::env::var_os("PHOENIX_CODE_FLUSH").is_some() {
+        eprintln!("[code-flush] {start:#x}..{end:#x}");
+    }
+    let tid = current_tid();
+    let mut spins = 0u32;
+    let mut log = loop {
+        match FLUSH_LOG.try_lock() {
+            Ok(log) => break log,
+            Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                // Contention between guest threads is transient; the critical
+                // section is a few stores. Only the *same* thread can hold
+                // this lock forever (a signal re-entered the helper), and only
+                // that case justifies flushing every block.
+                if FLUSH_HOLDER.load(std::sync::atomic::Ordering::Acquire) == tid
+                    || spins >= 200_000
+                {
+                    let seq = FLUSH_SEQ
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        + 1;
+                    FULL_FLUSH_SEQ.store(seq, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                spins = spins.wrapping_add(1);
+                std::hint::spin_loop();
+            }
+        }
+    };
+    FLUSH_HOLDER.store(tid, std::sync::atomic::Ordering::Release);
+    let seq = FLUSH_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+        + 1;
+    if let Some(last) = log.ranges.back_mut() {
+        if start <= last.2.saturating_add(256) && end.saturating_add(256) >= last.1 {
+            last.0 = seq;
+            last.1 = last.1.min(start);
+            last.2 = last.2.max(end);
+            FLUSH_HOLDER.store(0, std::sync::atomic::Ordering::Release);
+            return;
+        }
+    }
+    log.ranges.push_back((seq, start, end));
+    // A parked guest thread only reconciles the log when it next reaches a
+    // block boundary. A JVM safepoint can keep a thread parked for a second
+    // while the GC patches nmethods at ~1k ranges/s; the old 1024-entry cap
+    // overflowed in exactly that window, and every overflow looked like
+    // "cache is unknowable" and flushed every thread's whole working set.
+    if log.ranges.len() > 65536 {
+        // Drop the older half, not everything: recent entries are the ones
+        // active threads are about to consume.
+        let drop = log.ranges.len() / 2;
+        for _ in 0..drop {
+            log.ranges.pop_front();
+        }
+        log.floor = log.ranges.front().map(|e| e.0).unwrap_or(seq);
+    }
+    FLUSH_HOLDER.store(0, std::sync::atomic::Ordering::Release);
+}
+
+/// Latest process-wide code-flush sequence.
+pub fn code_flush_seq() -> u64 {
+    FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire)
 }
 
 fn decode_exit(info: ExitInfo) -> ExitReason {
@@ -317,6 +446,8 @@ pub struct Jit {
     child_context: Option<*mut context::JitContext>,
     features: CpuFeatures,
     cache_enabled: bool,
+    /// Last `flush_epoch` this thread's block cache was reconciled against.
+    code_epoch_seen: u64,
 }
 
 impl Clone for Jit {
@@ -332,6 +463,7 @@ impl Clone for Jit {
             child_context: self.child_context,
             features: self.features,
             cache_enabled: self.cache_enabled,
+            code_epoch_seen: self.code_epoch_seen,
         }
     }
 }
@@ -359,6 +491,7 @@ impl Jit {
             // placement of guest mmap regions; cross-process reuse would be a
             // miss and writing them on every exit costs I/O for nothing.
             cache_enabled: false,
+            code_epoch_seen: code_flush_seq(),
         }
     }
 
@@ -590,29 +723,117 @@ impl Jit {
         if start >= end {
             return;
         }
-        // Chained direct exits are patched in place; dropping a trampoline
-        // under a live patch would jump into freed code. Flush everything
-        // when a chain points into the changed range (rare: JIT code the
-        // dispatcher already ran).
-        if self.chained.iter().any(|(_, _, tgt)| *tgt >= start && *tgt < end) {
-            self.invalidate_all();
+
+        // Patched instructions need not sit at a block's first word: a C2
+        // nmethod holds its embedded oops as `movz`/`movk` immediates in the
+        // middle of a basic block. Test the whole compiled span, not the
+        // block's start PC (which used to let stale immediates survive a GC).
+        let dropped_native: Vec<u64> = self
+            .blocks
+            .iter()
+            .filter(|(_, b)| {
+                let (lo, hi) = b.guest_span();
+                lo < end && hi > start
+            })
+            .map(|(pc, _)| *pc)
+            .collect();
+        let dropped_translator: Vec<u64> = self
+            .translator_blocks
+            .iter()
+            .filter(|(_, b)| {
+                let (lo, hi) = b.guest_span();
+                lo < end && hi > start
+            })
+            .map(|(pc, _)| *pc)
+            .collect();
+        if dropped_native.is_empty() && dropped_translator.is_empty() {
             return;
         }
-        let before = self.translator_blocks.len();
-        self.registry.by_pc.retain(|pc, _| !(*pc >= start && *pc < end));
-        self.blocks.retain(|pc, _| !(*pc >= start && *pc < end));
-        self.translator_blocks
-            .retain(|pc, _| !(*pc >= start && *pc < end));
-        self.native_only.retain(|pc| !(*pc >= start && *pc < end));
-        REMOVED_RANGE.fetch_add(
-            (before - self.translator_blocks.len()) as u64,
-            std::sync::atomic::Ordering::Relaxed,
-        );
+
+        // Chained direct exits are patched in place: their branch slot jumps
+        // to a trampoline and then into the target block's code buffer. If
+        // the target is dropped, every *caller* that patches into it is
+        // invalid too. Dropping only those callers (transitively, since they
+        // may be chain targets themselves) keeps the rest of the thread's
+        // working set alive. Clearing the whole cache here made every JVM
+        // code-cache mprotect force a full recompile of every thread.
+        let mut native: std::collections::HashSet<u64> = dropped_native.into_iter().collect();
+        let translator: std::collections::HashSet<u64> = dropped_translator.into_iter().collect();
+        loop {
+            let callers: Vec<u64> = self
+                .chained
+                .iter()
+                .filter(|(from, _, tgt)| {
+                    (native.contains(tgt) || translator.contains(tgt)) && !native.contains(from)
+                })
+                .map(|(from, _, _)| *from)
+                .collect();
+            if callers.is_empty() {
+                break;
+            }
+            native.extend(callers);
+        }
+        self.registry.by_pc.retain(|pc, _| !native.contains(pc));
+        self.blocks.retain(|pc, _| !native.contains(pc));
+        self.translator_blocks.retain(|pc, _| !translator.contains(pc));
+        self.native_only
+            .retain(|pc| !native.contains(pc) && !translator.contains(pc));
+        REMOVED_RANGE.fetch_add(translator.len() as u64, std::sync::atomic::Ordering::Relaxed);
         self.chained.retain(|(from, _, tgt)| {
-            !(*tgt >= start && *tgt < end) && !(*from >= start && *from < end)
+            !native.contains(from) && !native.contains(tgt) && !translator.contains(tgt)
         });
     }
 
+    /// Reconcile this thread's block cache with code flushes performed by any
+    /// other guest thread, applying only the ranges this thread has not seen.
+    /// The log is process-wide because each guest thread owns a separate `Jit`
+    /// and a flush consumed by the patching thread would never reach the
+    /// translations cached by the others.
+    pub fn sync_code_epoch(&mut self) {
+        let latest = code_flush_seq();
+        let full = FULL_FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire);
+        if self.code_epoch_seen == latest && self.code_epoch_seen >= full {
+            return;
+        }
+        let (floor, entries, target) = {
+            let log = match FLUSH_LOG.try_lock() {
+                Ok(log) => log,
+                // Signals can resume guest code while this thread holds the
+                // log; retry at the next block boundary instead of blocking
+                // on a lock that this same thread may own.
+                Err(std::sync::TryLockError::WouldBlock) => return,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            };
+            let target = code_flush_seq().max(FULL_FLUSH_SEQ.load(std::sync::atomic::Ordering::Acquire));
+            (
+                log.floor,
+                log.ranges
+                    .iter()
+                    .filter(|(seq, _, _)| *seq > self.code_epoch_seen)
+                    .copied()
+                    .collect::<Vec<_>>(),
+                target,
+            )
+        };
+        if self.code_epoch_seen < floor || self.code_epoch_seen < full {
+            // Old ranges were dropped, or a flush could not be recorded
+            // while the log was locked; rebuilding from current guest bytes
+            // is the only safe option.
+            self.invalidate_all();
+        } else if !entries.is_empty() {
+            for (_, lo, hi) in entries {
+                self.invalidate_range(lo, hi);
+            }
+        }
+        self.code_epoch_seen = target;
+    }
+
+    /// Reconcile this thread's block cache with code flushes performed by any
+    /// other guest thread. Each guest thread has its own `Jit`, so a global
+    /// epoch is the only way one thread's `IC IVAU` (nmethod oop patching by
+    /// the GC) reaches translations held by the others. The currently
+    /// executing thread drains the same flush through `CODE_FLUSH`; the epoch
+    /// covers every other thread without racing over the range list.
     /// Drop every translated block after guest executable memory changed.
     ///
     /// Bun's JIT writes code into an RW mapping and then flips it to RX with

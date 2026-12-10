@@ -139,6 +139,13 @@ pub fn apply_system_exit(
                 unsafe { core::ptr::write_bytes(address, 0, 64) };
             }
         }
+        if (e.op0(), e.op1(), e.crn(), e.crm(), e.op2()) == (1, 3, 7, 5, 1) {
+            // IC IVAU: the guest published code and wants instruction fetch
+            // to observe it. Our translated blocks cache the old bytes, so
+            // the address range must be dropped from the block registry.
+            let address = if rt < 31 { guest.x[rt] } else { 0 };
+            crate::note_code_flush(address, address.saturating_add(64));
+        }
         if word & 0xfff8_0000 == 0xd528_0000 {
             put(guest, 0);
         }
@@ -253,16 +260,17 @@ impl NativeBlock {
         budgeted: bool,
         pc: u64,
     ) -> Result<Self, JitError> {
-        let words = native
-            .native
-            .source_map
-            .iter()
-            .filter_map(|(pc, off)| {
-                let off = *off;
-                source.get(off..off.checked_add(4)?)?
-                    .try_into()
-                    .ok()
-                    .map(|word| (pc.0, u32::from_le_bytes(word)))
+        // Instructions live in guest order in `source`; `source_map` stores
+        // x86 code offsets, not guest byte offsets. Using it here pointed
+        // `word_at` at the wrong instructions (or past the buffer), so
+        // System and Trap exits could not be classified and IC IVAU never
+        // invalidated translated blocks.
+        let words = source
+            .chunks_exact(4)
+            .enumerate()
+            .filter_map(|(index, chunk)| {
+                let word = u32::from_le_bytes(chunk.try_into().ok()?);
+                Some((pc + (index as u64) * 4, word))
             })
             .collect();
         let first = source
@@ -317,6 +325,17 @@ impl NativeBlock {
 
     pub fn entry_addr(&self) -> usize {
         self.code.addr()
+    }
+
+    /// Guest byte range this translation was compiled from, `[lo, hi)`.
+    /// Used to drop a block when any instruction inside it changed, not only
+    /// the block's first word. Code-cache patching rewrites `movz`/`movk`
+    /// immediates in place and leaves the first instruction untouched.
+    pub fn guest_span(&self) -> (u64, u64) {
+        match (self.words.first(), self.words.last()) {
+            (Some((first, _)), Some((last, _))) => (*first, last.saturating_add(4)),
+            _ => (self.first_pc, self.first_pc),
+        }
     }
 
     pub fn code_len(&self) -> usize {

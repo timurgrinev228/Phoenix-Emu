@@ -67,10 +67,6 @@ static VERBOSE: AtomicBool = AtomicBool::new(false);
 /// Per-block enter/exit logs are opt-in: a tight guest loop would otherwise
 /// produce hundreds of thousands of lines on stderr.
 static TRACE_BLOCKS: AtomicBool = AtomicBool::new(false);
-static PENDING_INVALIDATE: AtomicBool = AtomicBool::new(false);
-/// Guest address ranges whose executable contents changed. Applied between
-/// blocks, because code memory cannot be freed while a block runs.
-static PENDING_RANGES: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
 /// Serialize block compilation across guest threads: one PC must never be
 /// decoded/compiled concurrently by the parent and a clone child.
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
@@ -393,6 +389,8 @@ struct BlockSlot {
     start: AtomicU64,
     end: AtomicU64,
     guest_pc: AtomicU64,
+    /// 1 = Stela translator, 2 = native emitter. Fault recovery differs.
+    kind: AtomicU64,
     /// Leaked `FaultMapEntry` array and its length; never freed because the
     /// signal handler reads it without a lock.
     map: AtomicU64,
@@ -407,6 +405,7 @@ impl BlockSlot {
             start: AtomicU64::new(0),
             end: AtomicU64::new(0),
             guest_pc: AtomicU64::new(0),
+            kind: AtomicU64::new(0),
             map: AtomicU64::new(0),
             map_len: AtomicU64::new(0),
             seq: AtomicU64::new(0),
@@ -454,7 +453,7 @@ fn block_slots() -> &'static BlockSlots {
     }
 }
 
-fn record_block(entry: u64, len: usize, guest_pc: u64, map: Vec<(u32, u64)>) {
+fn record_block(entry: u64, len: usize, guest_pc: u64, map: Vec<(u32, u64)>, kind: u32) {
     let mut slots = block_slots();
     let mut index = block_index().lock().unwrap_or_else(|e| e.into_inner());
     let len_now = BLOCK_LEN.load(Ordering::Relaxed);
@@ -480,6 +479,7 @@ fn record_block(entry: u64, len: usize, guest_pc: u64, map: Vec<(u32, u64)>) {
                 let s = src.seq.load(Ordering::Acquire);
                 dst.start.store(src.start.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.end.store(src.end.load(Ordering::Relaxed), Ordering::Relaxed);
+                dst.kind.store(src.kind.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.guest_pc.store(src.guest_pc.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.map.store(src.map.load(Ordering::Relaxed), Ordering::Relaxed);
                 dst.map_len.store(src.map_len.load(Ordering::Relaxed), Ordering::Relaxed);
@@ -514,6 +514,7 @@ fn record_block(entry: u64, len: usize, guest_pc: u64, map: Vec<(u32, u64)>) {
     slot.start.store(entry, Ordering::Relaxed);
     slot.end.store(entry + len as u64, Ordering::Relaxed);
     slot.guest_pc.store(guest_pc, Ordering::Relaxed);
+    slot.kind.store(kind as u64, Ordering::Relaxed);
     slot.map.store(map.0, Ordering::Relaxed);
     slot.map_len.store(map.1, Ordering::Relaxed);
     slot.seq.store(2, Ordering::Release); // even
@@ -539,6 +540,7 @@ unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
         let start = slot.start.load(Ordering::Relaxed);
         let end = slot.end.load(Ordering::Relaxed);
         let guest_pc = slot.guest_pc.load(Ordering::Relaxed);
+        let kind = slot.kind.load(Ordering::Relaxed);
         let map = slot.map.load(Ordering::Relaxed);
         let map_len = slot.map_len.load(Ordering::Relaxed);
         std::sync::atomic::compiler_fence(Ordering::Acquire);
@@ -565,6 +567,7 @@ unsafe extern "C" fn lookup_pc(host_pc: u64, out: *mut PcMapEntry) -> i32 {
             }
             (*out).guest_pc = pc;
             (*out).block_start = start;
+            (*out).kind = kind as u32;
             (*out).host_insn_len = 0;
             return 0;
         }
@@ -856,6 +859,10 @@ unsafe extern "C" fn clone_thread(
         let jit = &mut *current_jit();
         *jit_ctx_ptr = (*jit.current_context_ptr()).clone();
         (*jit_ctx_ptr).sras_sp = 0;
+        // The parent may be inside a translated chain (clone is a syscall);
+        // its `live_guest` points at a Rust stack frame the child must not
+        // inherit and later treat as its own.
+        (*jit_ctx_ptr).live_guest = 0;
         (*jit_ctx_ptr).icache_pc = [u64::MAX; 2];
         (*jit_ctx_ptr).icache_addr = [0; 2];
     }
@@ -995,8 +1002,12 @@ unsafe extern "C" fn clone_child_hook() -> i32 {
     // The child inherits the host allocator with any lock the parent held at
     // clone time. Wait until the parent has published clone completion, then
     // it is safe for the dispatcher to allocate again.
-    while sys::state::clone_in_progress() {
-        std::hint::spin_loop();
+    // A vfork child cannot wait for that flag: the kernel keeps the parent
+    // suspended inside the clone syscall until this child execs or exits.
+    if !sys::state::clone_child_vfork() {
+        while sys::state::clone_in_progress() {
+            std::hint::spin_loop();
+        }
     }
 
     // Do not return into the parent's JIT block: r14 there still points at
@@ -1054,20 +1065,9 @@ fn disable_guest_aslr() {
 
 fn drain_pending_invalidations(jit: &mut Jit) {
     if std::env::var_os("PHOENIX_NO_INVALIDATE").is_some() {
-        PENDING_RANGES.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        PENDING_INVALIDATE.store(false, Ordering::Release);
         return;
     }
-    let ranges: Vec<(u64, u64)> = {
-        let mut pending = PENDING_RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        core::mem::take(&mut *pending)
-    };
-    for (lo, hi) in ranges {
-        jit.invalidate_range(lo, hi);
-    }
-    if PENDING_INVALIDATE.swap(false, Ordering::AcqRel) {
-        jit.invalidate_all();
-    }
+    jit.sync_code_epoch();
 }
 
 unsafe fn libc_syscall4(nr: usize, a: usize, b: usize, c: usize, d: usize) -> isize {
@@ -1136,7 +1136,9 @@ pub(crate) extern "C" fn syscall_shim(ctx: *mut CpuState, nr: u64) -> i64 {
             }
             if let Some((lo, hi)) = range {
                 if hi > lo {
-                    PENDING_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((lo, hi));
+                    // Process-wide: another guest thread may have translated
+                    // this range before it was remapped or made executable.
+                    jit::note_code_flush(lo, hi);
                 }
             }
         }
@@ -1207,7 +1209,7 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
                 if let Some((entry, len)) = jit.translator_block_info(pc) {
                     let map = jit.translator_block_map(pc).unwrap_or_default();
                     let map = map.into_iter().map(|(pc, off)| (off, pc)).collect();
-                    record_block(entry as u64, len, pc, map);
+                    record_block(entry as u64, len, pc, map, 1);
                 }
                 trace!("translator fallback {pc:#x}: {len} host bytes", len = jit.translator_block_info(pc).map(|x| x.1).unwrap_or(0));
                 return Ok(());
@@ -1243,7 +1245,7 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     let key = compiled.key.iter().map(|b| format!("{b:02x}")).collect::<String>();
     trace!("emit   {pc:#x}: {} host bytes at {:#x}, key {key}", compiled.code.len(), compiled.entry_addr());
     let map = compiled.pc_map.iter().map(|(off, pc)| (*off, *pc)).collect();
-    record_block(compiled.entry_addr() as u64, compiled.code.len(), pc, map);
+    record_block(compiled.entry_addr() as u64, compiled.code.len(), pc, map, 2);
     Ok(())
 }
 
@@ -1371,7 +1373,7 @@ unsafe extern "C" fn save_vregs(dst: *mut u8) {
 /// faulted. `NativeBlock::enter` copies the guest state onto the Rust stack
 /// and writes it back only on exit, so the signal handler must recover it
 /// before synthesizing the guest signal frame.
-unsafe extern "C" fn sync_guest(ctx: *mut CpuState) {
+unsafe extern "C" fn sync_guest(ctx: *mut CpuState, uc: *mut sys::KernelUContext) {
     if ctx.is_null() {
         return;
     }
@@ -1384,10 +1386,35 @@ unsafe extern "C" fn sync_guest(ctx: *mut CpuState) {
         return;
     }
     let live = (*jctx).live_guest;
-    if live == 0 {
+    if live != 0 {
+        jit::translator::sync_live(&mut *ctx, live, &mut (*jctx).vregs);
         return;
     }
-    jit::translator::sync_live(&mut *ctx, live, &mut (*jctx).vregs);
+    // Native emitter blocks keep X0-X6, SP and NZCV in host registers. The
+    // signal handler runs on the same host thread, so the interrupted
+    // ucontext holds the values at the faulting instruction. CpuState only
+    // had the values from block entry.
+    if uc.is_null() {
+        return;
+    }
+    let gregs = &(*uc).uc_mcontext.gregs;
+    let flags = gregs[sys::layout::REG_EFL];
+    let c = &mut *ctx;
+    c.x[0] = gregs[sys::layout::REG_RBX]; // hot_reg(0)
+    c.x[1] = gregs[4];                    // r12
+    c.x[2] = gregs[5];                    // r13
+    c.x[3] = gregs[sys::layout::REG_R8];
+    c.x[4] = gregs[1];                    // r9
+    c.x[5] = gregs[2];                    // r10
+    c.x[6] = gregs[3];                    // r11
+    c.sp = gregs[sys::layout::REG_RBP];
+    // Host SF/ZF/CF/OF mirror guest N/Z/C/V. Carry polarity is normally the
+    // architectural one; a CMP pending at a faulting load is not observable
+    // because the guest re-enters through its exception path.
+    c.nzcv = ((((flags >> 7) & 1) << 3)
+        | (((flags >> 6) & 1) << 2)
+        | ((flags & 1) << 1)
+        | ((flags >> 11) & 1)) as u32;
 }
 
 unsafe extern "C" fn load_vregs(src: *const u8) {
@@ -1582,25 +1609,16 @@ fn run_image(state_box: Box<CpuState>, image: &LoadedImage) -> i32 {
             static FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
             let addr = u64::from_str_radix(spec.trim_start_matches("0x"), 16).unwrap_or(0);
             if addr != 0 {
-                let val = unsafe { *(addr as *const u64) };
-                let first = FIRST.load(Ordering::Relaxed);
-                if first == u64::MAX {
-                    FIRST.store(val, Ordering::Relaxed);
-                } else if val != first {
-                    eprintln!("[watch] {addr:#x}: {first:#x} -> {val:#x} before block {at:#x}");
-                    FIRST.store(val, Ordering::Relaxed);
-                }
-            }
-        }
-        if let Ok(spec) = std::env::var("PHOENIX_DUMP_PC") {
-            static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let want = u64::from_str_radix(spec.trim_start_matches("0x"), 16).ok();
-            if want == Some(at) && !DUMPED.swap(true, Ordering::Relaxed) {
-                eprintln!("[dump] pc={at:#x} x0..x7={:x?} x20={:#x} x25={:#x} sp={:#x} nzcv={:#x}",
-                    &state.x[..8], state.x[20], state.x[25], state.sp, state.nzcv);
-                for (name, addr) in [("x0", state.x[0]), ("x25", state.x[25])] {
-                    let bytes = unsafe { std::slice::from_raw_parts(addr as *const u8, 64) };
-                    eprintln!("[dump] {name}@{addr:#x}: {:02x?}", bytes);
+                let mut bytes = [0u8; 8];
+                if unsafe { read_guest(addr, bytes.as_mut_ptr(), 8) } == 0 {
+                    let val = u64::from_le_bytes(bytes);
+                    let first = FIRST.load(Ordering::Relaxed);
+                    if first == u64::MAX {
+                        FIRST.store(val, Ordering::Relaxed);
+                    } else if val != first {
+                        eprintln!("[watch] {addr:#x}: {first:#x} -> {val:#x} before block {at:#x}");
+                        FIRST.store(val, Ordering::Relaxed);
+                    }
                 }
             }
         }

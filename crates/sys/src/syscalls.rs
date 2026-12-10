@@ -2436,6 +2436,19 @@ fn clone3_child_sp(args: &CloneArgs) -> u64 {
     args.stack.wrapping_add(args.stack_size) & !15
 }
 
+/// Entry point for a raw `clone3` child. The kernel enters it at the address
+/// of the instruction after the syscall, so the inline asm jumps here only
+/// after it has installed the private host stack. Running Rust on the stack
+/// the guest asked for would overwrite the caller's spawn frame, and
+/// continuing in `handle_clone3` after `mov rsp` would read every local
+/// through the new stack pointer. This function never returns.
+unsafe extern "C" fn clone3_child_entry() -> ! {
+    if let Some(hook) = crate::state::clone_child_hook() {
+        let _ = hook();
+    }
+    raw::exit_group(127)
+}
+
 unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     // The host kernel must never see a guest virtual address here: copy the
     // struct into host memory and pass that pointer. The kernel also accepts
@@ -2516,6 +2529,7 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
     if args.flags & CLONE_VFORK == 0 {
         args.flags &= !CLONE_VM;
     }
+    crate::state::set_clone_child_vfork(args.flags & CLONE_VFORK != 0);
     crate::state::clone_begin();
     let host_stack = HostCloneStack::new();
     let child_stack = match &host_stack {
@@ -2535,13 +2549,22 @@ unsafe fn handle_clone3(a: &[u64; 6]) -> i64 {
         "syscall",
         "test rax, rax",
         "jne 2f",
-        "mov rsp, {stack}",
+        // Child: switch off the caller's stack and enter a function that
+        // never returns. `call` keeps the host stack aligned and unwound
+        // before the child runs (or execs). Nothing below may be reached
+        // with the switched stack pointer. The stack register must not be
+        // rcx: `syscall` overwrites it with the return RIP, and that address
+        // is not a stack.
+        "mov rsp, r15",
+        "call {child}",
+        "ud2",
         "2:",
         inlateout("rax") nr => ret,
         in("rdi") (&args as *const CloneArgs) as u64,
         in("rsi") size as u64,
         in("rdx") a[2],
-        stack = in(reg) child_stack,
+        in("r15") child_stack,
+        child = sym clone3_child_entry,
         lateout("rcx") _,
         lateout("r11") _,
         options(nostack),

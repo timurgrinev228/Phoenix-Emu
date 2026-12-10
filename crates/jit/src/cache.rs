@@ -67,6 +67,12 @@ struct Arena {
     end: usize,
     rw: usize,
     rx: usize,
+    /// Released page runs, keyed by length. A bump allocator that never
+    /// reclaimed space exhausted the 8 GiB reservation during JVM startup:
+    /// every invalidation drops blocks, and recompiling the same guest PCs
+    /// consumed fresh pages each time. Reuse keeps live-code memory bounded
+    /// by the peak block set instead of total compile count.
+    free: std::collections::BTreeMap<usize, Vec<usize>>,
 }
 
 enum ArenaState {
@@ -110,6 +116,7 @@ fn init_arena() -> ArenaState {
             end: ARENA_LEN,
             rw,
             rx,
+            free: std::collections::BTreeMap::new(),
         })
     })();
     match attempt {
@@ -164,6 +171,33 @@ impl CodeBuffer {
             *guard = init_arena();
         }
         if let ArenaState::Ready(arena) = &mut *guard {
+            // Reuse a released run of at least this size; split the remainder
+            // so page granularity stays exact.
+            let reuse = arena
+                .free
+                .range_mut(map_len..)
+                .next()
+                .map(|(&len, offs)| (len, offs.pop().expect("empty free bucket")));
+            if let Some((len, off)) = reuse {
+                if arena.free.get(&len).is_some_and(|v| v.is_empty()) {
+                    arena.free.remove(&len);
+                }
+                let extra = len - map_len;
+                if extra != 0 {
+                    arena.free.entry(extra).or_default().push(off + map_len);
+                }
+                let ptr = (arena.rx + off) as *mut u8;
+                let rw = (arena.rw + off) as *mut u8;
+                // SAFETY: the run is owned by this allocation now.
+                unsafe { ptr::copy_nonoverlapping(code.as_ptr(), rw, code.len()) };
+                return Ok(Self {
+                    ptr,
+                    rw,
+                    len: code.len(),
+                    map_len,
+                    owned: false,
+                });
+            }
             let after = arena.next.checked_add(map_len).ok_or(crate::JitError::Mmap(None))?;
             if after <= arena.end {
                 let off = arena.next;
@@ -180,6 +214,16 @@ impl CodeBuffer {
                     owned: false,
                 });
             }
+            if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
+                use std::sync::atomic::AtomicBool;
+                static ONCE: AtomicBool = AtomicBool::new(false);
+                if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!(
+                        "[arena] exhausted next={:#x} end={:#x} requested={map_len}",
+                        arena.next, arena.end
+                    );
+                }
+            }
         }
         // Arena unavailable or exhausted: a private mapping owned by this
         // block rather than failing the whole guest run.
@@ -194,6 +238,9 @@ impl CodeBuffer {
         }
         .map_err(|e| crate::JitError::Mmap(Some(e.raw_os_error())))?;
         let ptr = raw as *mut u8;
+        if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
+            eprintln!("[owned] {ptr:p} len={map_len}");
+        }
         // SAFETY: fresh private mapping of map_len bytes.
         unsafe { ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len()) };
         unsafe {
@@ -279,8 +326,26 @@ impl CodeBuffer {
 impl Drop for CodeBuffer {
     fn drop(&mut self) {
         if self.owned {
+            if std::env::var_os("PHOENIX_ARENA_DEBUG").is_some() {
+                eprintln!("[owned-drop] {:p} len={}", self.ptr, self.map_len);
+            }
             unsafe {
                 let _ = rustix::mm::munmap(self.ptr as *mut c_void, self.map_len);
+            }
+            return;
+        }
+        // Arena-backed: return the page run instead of leaking it. The arena
+        // is bump-allocated across the whole process lifetime; without reuse
+        // a workload that keeps invalidating and recompiling blocks exhausts
+        // the 8 GiB reservation long before the guest finishes starting.
+        let mut guard = match ARENA.lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+        if let ArenaState::Ready(arena) = &mut *guard {
+            let off = self.ptr as usize - arena.rx;
+            if off < arena.end {
+                arena.free.entry(self.map_len).or_default().push(off);
             }
         }
     }

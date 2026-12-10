@@ -439,6 +439,12 @@ fn decode_system(word: u32) -> Option<IrOp> {
     if (word & 0xFFFF_FFE0) == 0xD50B_7420 {
         return Some(IrOp::DcZva { rn: (word & 0x1F) as RegIndex });
     }
+    // IC IVAU, Xt: instruction-cache invalidate by VA to PoU. The guest uses
+    // it after writing code (HotSpot patches inline caches); the translated
+    // blocks for that range still hold the old bytes.
+    if (word & 0xFFFF_FFE0) == 0xD50B_7520 {
+        return Some(IrOp::IcIvau { rn: (word & 0x1F) as RegIndex });
+    }
     // NOP, IC/TLBI/AT and other system hints need no emulation on the
     // host: x86 cache maintenance is a no-op for user-mode semantics.
     if (word & 0xFFF0_0000) == 0xD500_0000 {
