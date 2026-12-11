@@ -1663,6 +1663,28 @@ fn a_native_only_pc_requests_native_compilation_despite_its_translator_block() {
 }
 
 #[test]
+fn hotspot_interpreter_fp_handler_compiles_natively() {
+    // The wedge hit this exact HotSpot interpreter handler: an FP-exit PC
+    // marked native-only, with a translator block cached at the same address.
+    // compile_at now compiles it with our emitter, so the emitter must lower
+    // the post/pre-index loads, the scalar FCVT and the dispatch table load.
+    let words: [u32; 6] = [
+        0xbc40_8680, // ldr s0, [x20], #8
+        0x1e22_c000, // fcvt d0, s0
+        0x3840_1ec8, // ldrb w8, [x22, #1]!
+        0x111c_0109, // add w9, w8, #0x700
+        0xf869_5aa9, // ldr x9, [x21, w9, uxtw #3]
+        0xd61f_0120, // br x9
+    ];
+    let bytes = words.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+    let mut jit = Jit::new();
+    let block = decoder::decode_block(&bytes, 0x4000, 16);
+    assert_eq!(block.ops.len(), words.len(), "decoder split the handler block");
+    jit.compile(&block)
+        .expect("native emitter must lower the interpreter FP handler");
+}
+
+#[test]
 fn uzp1_takes_even_lanes_and_uzp2_takes_odd_lanes() {
     // glibc 2.44 builds `_rtld_global_ro` pairs with
     // `ldr dN; ldr dM; uzp1 vN.2d, vN.2d, vM.2d; str qN`, so a swapped lane
