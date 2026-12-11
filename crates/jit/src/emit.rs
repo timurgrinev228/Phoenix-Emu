@@ -70,6 +70,27 @@ fn hot_reg(i: RegIndex) -> Option<AsmRegister64> {
     }
 }
 
+
+/// Report every distinct guest word that reached an emitter fallback, once.
+/// A JVM guest has a huge lazily-executed instruction set; logging only the
+/// first fatal word turns each blocker into a separate multi-hour run.
+fn log_fallback_once(kind: &str, word: u32, pc: u64) {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<std::collections::HashSet<(u8, u32)>>> = Mutex::new(None);
+    if std::env::var_os("PHOENIX_RAW_LOG").is_none() {
+        return;
+    }
+    let kind_id = if kind == "raw" { 0u8 } else { 1u8 };
+    let mut guard = match SEEN.lock() {
+        Ok(guard) => guard,
+        Err(e) => e.into_inner(),
+    };
+    let seen = guard.get_or_insert_with(std::collections::HashSet::new);
+    if seen.len() < 8192 && seen.insert((kind_id, word)) {
+        eprintln!("[raw] kind={kind} word={word:#010x} pc={pc:#x}");
+    }
+}
+
 struct Emitter {
     code: Vec<u8>,
     patches: Vec<(usize, u64, u8)>,
@@ -4239,6 +4260,7 @@ impl Emitter {
                 a.nop()?;
             }
             IrOp::Raw(insn) => {
+                log_fallback_once("raw", *insn, self.cur_pc);
                 self.cur_op = IrOpName::Raw;
                 self.spill_all(&mut a)?;
                 a.mov(edi, *insn as i32)?;
@@ -4463,6 +4485,7 @@ impl Emitter {
     }
 
     fn neon_fallback(&mut self, a: &mut CodeAssembler, code: u32) -> Result<(), JitError> {
+        log_fallback_once("neon", code, self.cur_pc);
         self.spill_all_const(a)?;
         a.mov(edi, code)?;
         a.mov(rsi, r15)?;
