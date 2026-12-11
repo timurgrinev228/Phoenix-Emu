@@ -291,6 +291,9 @@ pub enum IrOp {
 
     // ---- memory ----
     Load { rt: RegIndex, base: RegIndex, disp: i64, size: u32, signed: bool },
+    /// PC-relative `LDR (literal)`: the decoder resolves the address, the
+    /// emitter reads guest memory at code-generation time-independent runtime.
+    LoadLiteral { rt: RegIndex, target: GuestVaddr, size: u32, signed: bool },
     /// LDRSB/LDRSH Wt: sign-extend a narrow byte/halfword to 32 bits, then
     /// zero-extend the W register into the host 64-bit register.
     LoadS32 { rt: RegIndex, base: RegIndex, disp: i64, size: u32 },
@@ -574,6 +577,8 @@ pub enum IrOp {
     /// UMOV Xt, Vn.D[0]: low 64 bits of a vector into a GPR.
     NeonMovFrom { rt: RegIndex, vn: u8 },
     NeonLoad { vt: u8, base: RegIndex, disp: i64, size: u32, mode: u8 },
+    /// PC-relative `LDR (literal)` for an FP/SIMD register.
+    NeonLoadLiteral { vt: u8, target: GuestVaddr, size: u32 },
     /// LD1 {Vt.<T>, ...}, [Xn]: load `count` consecutive vectors.
     NeonLd1Multi { vt: u8, count: u8, base: RegIndex, elem_bytes: u32, post: bool },
     /// ST1 {Vt.<T>, ...}, [Xn]: store `count` consecutive vectors.

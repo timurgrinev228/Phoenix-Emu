@@ -418,6 +418,31 @@ fn add_reg_shift_ror_matches_aarch64() {
 }
 
 #[test]
+fn literal_loads_read_their_pc_relative_target() {
+    #[repr(C, align(16))]
+    struct Lit([u64; 2]);
+    static LIT: Lit = Lit([0x1122_3344_5566_7788, 0xfedc_ba98_7654_3210]);
+    let base = &LIT as *const Lit as u64;
+
+    let mut state = CpuState::new(0x1000, 0x8000, 0);
+    unsafe { sys::set_gs_base(&state).unwrap() };
+    let mut jit = Jit::new();
+    let ops = vec![
+        IrOp::LoadLiteral { rt: 0, target: base, size: 8, signed: false },
+        IrOp::NeonLoadLiteral { vt: 1, target: base, size: 16 },
+        // ldrsw of the upper word of LIT[1] (0xfedc_ba98): sign-extend.
+        IrOp::LoadLiteral { rt: 2, target: base + 12, size: 4, signed: true },
+    ];
+    jit.compile(&block(ops)).unwrap();
+    jit.enter(&mut state);
+    assert_eq!(state.x[0], 0x1122_3344_5566_7788);
+    assert_eq!(state.x[2], 0xffff_ffff_fedc_ba98);
+    let lo = u64::from_le_bytes(jit.context.vregs[16..24].try_into().unwrap());
+    let hi = u64::from_le_bytes(jit.context.vregs[24..32].try_into().unwrap());
+    assert_eq!((lo, hi), (0x1122_3344_5566_7788, 0xfedc_ba98_7654_3210));
+}
+
+#[test]
 fn ldr_uses_mov() {
     let code = emit(vec![IrOp::Load {
         rt: 0,

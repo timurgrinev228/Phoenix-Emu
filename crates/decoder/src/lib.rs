@@ -1096,6 +1096,35 @@ fn decode_memory(word: u32, pc: u64) -> Option<IrOp> {
         return Some(IrOp::Adr { rd, target });
     }
 
+    // ---- LDR (literal) ------------------------------------------------------
+    // opc 011 V 00 imm19 Rt. C2 materializes float constants as
+    // `ldr sN, [pc, #-…]`, and the HotSpot stubs use the GPR forms too.
+    // The literal sits in the same executable mapping as the code, so the
+    // emitter reads it from the translated address at run time.
+    if (word & 0x3F00_0000) == 0x1800_0000 {
+        let opc = field(word, 30, 0x3);
+        let rt = (word & 0x1F) as RegIndex;
+        let target = pc.wrapping_add((sx(field(word, 5, 0x7_FFFF) as u64, 19) * 4) as u64);
+        return Some(match opc {
+            0 => IrOp::LoadLiteral { rt, target, size: 4, signed: false },
+            1 => IrOp::LoadLiteral { rt, target, size: 8, signed: false },
+            2 => IrOp::LoadLiteral { rt, target, size: 4, signed: true },
+            _ => IrOp::Nop, // PRFM (literal): a prefetch hint
+        });
+    }
+    if (word & 0x3F00_0000) == 0x1C00_0000 {
+        let opc = field(word, 30, 0x3);
+        let vt = (word & 0x1F) as u8;
+        let target = pc.wrapping_add((sx(field(word, 5, 0x7_FFFF) as u64, 19) * 4) as u64);
+        let size = match opc {
+            0 => 4u32,
+            1 => 8,
+            2 => 16,
+            _ => return Some(IrOp::Raw(word)),
+        };
+        return Some(IrOp::NeonLoadLiteral { vt, target, size });
+    }
+
     // ---- PRFM/PRFUM: prefetch hints, architecturally a no-op ---------------
     // Must be claimed before the generic load/store forms: size=11/opc=10
     // overlaps the register-offset LDUR window.
@@ -3734,8 +3763,51 @@ mod tests {
     }
 
     #[test]
-    fn vector_memory_forms() {
-        assert!(matches!(d(0x3d800000), IrOp::NeonStore { vt: 0, base: 0, disp: 0, size: 16, .. }));
+    fn literal_loads_resolve_pc_relative_target() {
+        // The fixture lit.S places the literal pool at .+0x20 and loads it
+        // from consecutive instructions. Each instruction resolves the same
+        // absolute address relative to its own PC.
+        fn at(off: u64) -> u64 {
+            PC + 0x20 - off
+        }
+        assert!(matches!(
+            d(0x1c000113),
+            IrOp::NeonLoadLiteral { vt: 19, target, size: 4 } if target == at(0)
+        ));
+        assert!(matches!(
+            d(0x5c0000e3),
+            IrOp::NeonLoadLiteral { vt: 3, target, size: 8 } if target == at(4)
+        ));
+        assert!(matches!(
+            d(0x9c0000c4),
+            IrOp::NeonLoadLiteral { vt: 4, target, size: 16 } if target == at(8)
+        ));
+        assert!(matches!(
+            d(0x180000a5),
+            IrOp::LoadLiteral { rt: 5, target, size: 4, signed: false }
+                if target == at(0xc)
+        ));
+        assert!(matches!(
+            d(0x58000086),
+            IrOp::LoadLiteral { rt: 6, target, size: 8, signed: false }
+                if target == at(0x10)
+        ));
+        assert!(matches!(
+            d(0x98000067),
+            IrOp::LoadLiteral { rt: 7, target, size: 4, signed: true }
+                if target == at(0x14)
+        ));
+        assert!(matches!(d(0xd8000040), IrOp::Nop));
+        // The word from the wedged Render thread: negative imm19, s19.
+        assert!(matches!(
+            d(0x1cffe793),
+            IrOp::NeonLoadLiteral { vt: 19, target, size: 4 }
+                if target == PC.wrapping_sub(0x310)
+        ));
+    }
+
+    #[test]
+    fn vector_memory_forms() {        assert!(matches!(d(0x3d800000), IrOp::NeonStore { vt: 0, base: 0, disp: 0, size: 16, .. }));
         assert!(matches!(d(0xad010060), IrOp::NeonStorePair { mode: 0, .. }));
         assert!(matches!(d(0xadbf0460), IrOp::NeonStorePair { mode: 1, .. }));
         assert!(matches!(d(0xac810460), IrOp::NeonStorePair { mode: 2, .. }));

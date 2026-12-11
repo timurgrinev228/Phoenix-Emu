@@ -1717,6 +1717,11 @@ impl Emitter {
                 load_mem(&mut a, rax, rdx, *disp, *size, *signed)?;
                 self.store_reg(&mut a, *rt, rax)?;
             }
+            IrOp::LoadLiteral { rt, target, size, signed } => {
+                a.mov(rax, *target)?;
+                load_mem(&mut a, rax, rax, 0, *size, *signed)?;
+                self.store_reg(&mut a, *rt, rax)?;
+            }
             IrOp::LoadS32 { rt, base, disp, size } => {
                 let b = self.load_reg(&mut a, *base, rdx)?;
                 a.mov(rdx, b)?;
@@ -4085,6 +4090,24 @@ impl Emitter {
                 if *mode == 2 {
                     a.lea(rsi, qword_ptr(rdx + *disp as i32))?;
                     self.store_reg(&mut a, *base, rsi)?;
+                }
+            }
+            IrOp::NeonLoadLiteral { vt, target, size } => {
+                a.mov(rax, *target)?;
+                match *size {
+                    16 => {
+                        a.movdqu(xmm0, xmmword_ptr(rax))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    8 => {
+                        a.movq(xmm0, qword_ptr(rax))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    4 => {
+                        a.movd(xmm0, dword_ptr(rax))?;
+                        a.movdqu(slot(*vt), xmm0)?;
+                    }
+                    _ => return Err(JitError::Unsupported("NeonLoadLiteral size")),
                 }
             }
             IrOp::NeonStore { vt, base, disp, size, mode } => {
