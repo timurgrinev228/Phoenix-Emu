@@ -239,6 +239,11 @@ def main():
 
     phoenix = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "target/release/phoenix")
     argv = [phoenix, "--quiet", "--rootfs", ROOTFS]
+    # glibc resolves memcpy/memchr with IFUNCs that pick SVE routines when
+    # AT_HWCAP advertises SVE. The translator has no SVE emitter, so one call
+    # into such a routine kills the thread at the first `str za`/`addsvl`.
+    # AppImages already set this in run_image; a plain JVM launch does not.
+    os.environ.setdefault("PHOENIX_NO_SVE", "1")
     if args.trace:
         argv[1] = "--trace"
     argv += cmd
