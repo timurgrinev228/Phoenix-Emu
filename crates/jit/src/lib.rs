@@ -1037,19 +1037,27 @@ impl Jit {
         // how a GC-moved monitor oop reached the unlock slow path.
         self.sync_code_epoch();
         let pc = state.pc;
-        if std::env::var_os("PHOENIX_NO_TRANSLATOR_CHAIN").is_none()
-            && !self.is_native_only(pc)
-            && self.translator_blocks.contains_key(&pc)
-        {
+        let translated = std::env::var_os("PHOENIX_NO_TRANSLATOR_CHAIN").is_none()
+            && self.translator_blocks.contains_key(&pc);
+        // `native_only` asks the dispatcher to compile this PC with our
+        // emitter, but it does not guarantee that a native block exists: an
+        // FP exit marks the next PC native-only while the translator may
+        // already own it, and `compile_at` then returns Ok because a
+        // translator block is cached. Reporting a miss in that state wedged
+        // signal-resumed threads in an endless compile/miss loop.
+        if translated && !self.is_native_only(pc) {
             return self.enter_translator_chain(state, pc);
         }
-        let Some(h) = self.registry.by_pc.get(&pc) else {
-            return ExitReason::Miss(pc);
-        };
-        let entry = h.entry;
-        let f: RawEntry = unsafe { std::mem::transmute::<usize, RawEntry>(entry) };
-        let ctx = self.active_context();
-        decode_exit(unsafe { f(state, &mut *ctx) })
+        if let Some(h) = self.registry.by_pc.get(&pc) {
+            let entry = h.entry;
+            let f: RawEntry = unsafe { std::mem::transmute::<usize, RawEntry>(entry) };
+            let ctx = self.active_context();
+            return decode_exit(unsafe { f(state, &mut *ctx) });
+        }
+        if translated {
+            return self.enter_translator_chain(state, pc);
+        }
+        ExitReason::Miss(pc)
     }
 
     /// Run consecutive translated blocks against one `GuestState` frame.

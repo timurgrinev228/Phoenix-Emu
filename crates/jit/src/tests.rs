@@ -1641,6 +1641,32 @@ fn translator_fp_exit_marks_full_guest_pc_native_only() {
 }
 
 #[test]
+fn a_native_only_pc_falls_back_to_its_translator_block() {
+    // An FP exit marks the block's next PC native-only, but the dispatcher
+    // may already hold a translator block for that PC. `compile_at` sees the
+    // translator block and returns Ok without emitting native code, so
+    // `enter` used to report Miss forever and signal-resumed threads never
+    // advanced past the first block. The cached translator block must run.
+    let mut source = Box::new([0u8; 8]);
+    let pc = source.as_mut_ptr() as u64;
+    source[..4].copy_from_slice(&0xd503_201f_u32.to_le_bytes()); // nop
+    source[4..].copy_from_slice(&0xd65f_03c0_u32.to_le_bytes()); // ret
+    let mut jit = Jit::new();
+    jit.compile_translator(&source[..], pc).unwrap();
+    assert!(jit.has_translator(pc), "test block did not compile");
+    jit.native_only.insert(pc);
+
+    let mut state = CpuState::new(pc, 0x8000, 0);
+    state.x[30] = 0;
+    let reason = jit.enter(&mut state);
+    assert_ne!(
+        reason,
+        ExitReason::Miss(pc),
+        "a cached translator block must run even when its PC is native-only"
+    );
+}
+
+#[test]
 fn uzp1_takes_even_lanes_and_uzp2_takes_odd_lanes() {
     // glibc 2.44 builds `_rtld_global_ro` pairs with
     // `ldr dN; ldr dM; uzp1 vN.2d, vN.2d, vM.2d; str qN`, so a swapped lane
