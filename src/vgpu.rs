@@ -165,6 +165,33 @@ pub fn install(rootfs: &Path) {
     std::env::remove_var("VK_LOADER_DRIVERS_SELECT");
     std::env::set_var("VK_ICD_FILENAMES", VIRTIO_ICD);
     std::env::set_var("VK_DRIVER_FILES", VIRTIO_ICD);
+    // The desktop session exports its own EGL vendor list (Plasma points it
+    // at the host's libEGL_nvidia), which has no aarch64 library inside the
+    // rootfs. glvnd then finds no vendor and every eglGetDisplay call returns
+    // EGL_BAD_PARAMETER. The same broken directory scan appears under
+    // qemu-aarch64, so name the rootfs JSON files explicitly; this also works
+    // when the session leaves the variable unset.
+    let dir = rootfs.join("usr/share/glvnd/egl_vendor.d");
+    let mut files: Vec<String> = std::fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| {
+                    let name = entry.file_name().into_string().ok()?;
+                    if !name.ends_with(".json") {
+                        return None;
+                    }
+                    Some(format!("/usr/share/glvnd/egl_vendor.d/{name}"))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    files.sort();
+    if files.is_empty() {
+        std::env::remove_var("__EGL_VENDOR_LIBRARY_FILENAMES");
+    } else {
+        std::env::set_var("__EGL_VENDOR_LIBRARY_FILENAMES", files.join(":"));
+    }
     if std::env::var_os("VN_DEBUG").is_none() {
         std::env::set_var("VN_DEBUG", "vtest");
     }
