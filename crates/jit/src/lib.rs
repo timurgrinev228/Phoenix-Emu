@@ -69,6 +69,17 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 static RANGE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ALL_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Why `invalidate_all` ran. The full-rebuild paths are the dominant cost on
+/// a JVM guest, so keep them separated instead of one aggregate.
+static ALL_REASON: [AtomicU64; 7] = [
+    AtomicU64::new(0), // explicit/test
+    AtomicU64::new(0), // sync re-entered by this thread's guest signal
+    AtomicU64::new(0), // log lock held by another thread past the spin cap
+    AtomicU64::new(0), // log floor dropped ranges this thread never saw
+    AtomicU64::new(0), // a full-flush sequence was published
+    AtomicU64::new(0), // note_code_flush re-entered by this thread
+    AtomicU64::new(0), // note_code_flush waited out a foreign holder
+];
 static REMOVED_UNSUPPORTED: AtomicU64 = AtomicU64::new(0);
 static REMOVED_STALE: AtomicU64 = AtomicU64::new(0);
 static REMOVED_RANGE: AtomicU64 = AtomicU64::new(0);
@@ -296,10 +307,19 @@ pub fn note_code_flush(start: u64, end: u64) {
                 // Contention between guest threads is transient; the critical
                 // section is a few stores. Only the *same* thread can hold
                 // this lock forever (a signal re-entered the helper), and only
-                // that case justifies flushing every block.
-                if FLUSH_HOLDER.load(std::sync::atomic::Ordering::Acquire) == tid
-                    || spins >= 200_000
-                {
+                // that case justifies flushing every block. A foreign holder
+                // that got a guest signal and blocked in the handler would
+                // also wedge every other thread, so cap the wait.
+                if FLUSH_HOLDER.load(std::sync::atomic::Ordering::Acquire) == tid {
+                    ALL_REASON[5].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let seq = FLUSH_SEQ
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+                        + 1;
+                    FULL_FLUSH_SEQ.store(seq, std::sync::atomic::Ordering::Release);
+                    return;
+                }
+                if spins >= 200_000 {
+                    ALL_REASON[6].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let seq = FLUSH_SEQ
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
                         + 1;
@@ -702,11 +722,17 @@ impl Jit {
                 use std::sync::atomic::Ordering;
                 let (next, free, runs, owned, allocs, frees, released) = crate::cache::arena_stats();
                 eprintln!(
-                    "[stats] compiles={} cached={} range={} all={} rm_unsup={} rm_stale={} rm_range={} blocks={} tramp={} arena_next={:#x} arena_free={} runs={} owned={} allocs={} frees={} released={}",
+                    "[stats] compiles={} cached={} range={} all={} syncsig={} cont={} floor={} full={} notifysig={} notcont={} rm_unsup={} rm_stale={} rm_range={} blocks={} tramp={} arena_next={:#x} arena_free={} runs={} owned={} allocs={} frees={} released={}",
                     n + 1,
                     self.translator_blocks.len() + 1,
                     RANGE_COUNT.load(Ordering::Relaxed),
                     ALL_COUNT.load(Ordering::Relaxed),
+                    ALL_REASON[1].load(Ordering::Relaxed),
+                    ALL_REASON[2].load(Ordering::Relaxed),
+                    ALL_REASON[3].load(Ordering::Relaxed),
+                    ALL_REASON[4].load(Ordering::Relaxed),
+                    ALL_REASON[5].load(Ordering::Relaxed),
+                    ALL_REASON[6].load(Ordering::Relaxed),
                     REMOVED_UNSUPPORTED.load(Ordering::Relaxed),
                     REMOVED_STALE.load(Ordering::Relaxed),
                     REMOVED_RANGE.load(Ordering::Relaxed),
@@ -845,7 +871,7 @@ impl Jit {
             // held the log. The ranges it is collecting are not visible yet,
             // and this thread cannot take its own mutex, so the only safe
             // state is an empty block cache.
-            self.invalidate_all();
+            self.flush_all(1);
             return;
         };
         let (floor, entries, target, full_now) = {
@@ -858,15 +884,17 @@ impl Jit {
                         // A signal re-entered the flush helper on this same
                         // thread. Its pending range is invisible, so rebuild.
                         // A foreign holder only keeps the lock for a few
-                        // stores; wait for it instead of skipping the ranges
-                        // that are about to be published.
+                        // stores; wait for it, but bail out if it wedged.
                         if FLUSH_HOLDER.load(std::sync::atomic::Ordering::Acquire) == current_tid()
-                            || spins >= 200_000
                         {
-                            self.invalidate_all();
+                            self.flush_all(1);
                             return;
                         }
-                        spins += 1;
+                        if spins >= 200_000 {
+                            self.flush_all(2);
+                            return;
+                        }
+                        spins = spins.wrapping_add(1);
                         std::hint::spin_loop();
                     }
                 }
@@ -889,11 +917,14 @@ impl Jit {
                 full_now,
             )
         };
-        if self.code_epoch_seen < floor || self.full_epoch_seen < full_now {
-            // Old ranges were dropped, or a flush could not be recorded
-            // while the log was locked; rebuilding from current guest bytes
-            // is the only safe option.
-            self.invalidate_all();
+        if self.code_epoch_seen < floor {
+            // Old ranges were dropped before this thread consumed them;
+            // rebuilding from current guest bytes is the only safe option.
+            self.flush_all(3);
+        } else if self.full_epoch_seen < full_now {
+            // A flush could not be recorded while the log was locked (a
+            // guest signal re-entered the helper); its range is missing.
+            self.flush_all(4);
         } else if !entries.is_empty() {
             for (_, lo, hi) in entries {
                 self.invalidate_range(lo, hi);
@@ -915,7 +946,12 @@ impl Jit {
     /// mprotect. Keeping a block compiled from the old bytes silently ran
     /// stale instructions, so a memory-permission syscall flushes the map.
     pub fn invalidate_all(&mut self) {
+        self.flush_all(0);
+    }
+
+    fn flush_all(&mut self, reason: usize) {
         {
+            ALL_REASON[reason].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let n = ALL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if n % 1000 == 999 && stats_enabled() {
                 eprintln!("[stats] invalidate_all = {}", n + 1);
