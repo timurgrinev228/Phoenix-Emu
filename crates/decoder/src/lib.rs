@@ -2620,33 +2620,26 @@ fn decode_neon(word: u32) -> Option<IrOp> {
         }
     }
 
-    // ---- FMOV scalar float immediate -------------------------------------
-    if (word & 0xFF20_FC00) == 0x1E20_1000 {
-        let ftype = field(word, 22, 0x3);
-        if ftype <= 1 {
-            let imm8 = field(word, 13, 0xFF) as u32;
-            let a = (imm8 >> 7) & 1;
-            let b = (imm8 >> 6) & 1;
-            let c = (imm8 >> 5) & 1;
-            let defgh = imm8 & 0x1F;
-            let mut bits: u64 = ((a << 31)
-                | (((!b) & 1) << 30)
-                | (if b != 0 { 0x1F << 25 } else { 0 })
-                | (c << 24)
-                | (defgh << 19)) as u64;
-            let size = if ftype == 0 { 4 } else {
-                // F64: exponent is 11 bits, the same significand fills the
-                // high mantissa bits.
-                let exp = if b != 0 { 0x7FFu64 } else { 0 };
-                bits = (bits & (1u64 << 63)) | (exp << 52) | ((bits & 0x7FFFFF) << 29);
-                8
-            };
-            return Some(IrOp::FmovFloatImm {
-                vd: (word & 0x1F) as u8,
-                bits,
-                size,
-            });
-        }
+    // ---- FMOV scalar float immediate (F32) -------------------------------
+    // The fixed field is [12:5] = 100_00000; bits [15:13] belong to imm8.
+    // Testing [15:10] == 0b000100 rejected every immediate whose low three
+    // bits were nonzero (`fmov s5, #-5.5` has imm8=0x96, bits [15:13]=110).
+    if (word & 0xFFE0_1FE0) == 0x1E20_1000 {
+        let imm8 = field(word, 13, 0xFF) as u32;
+        let a = (imm8 >> 7) & 1;
+        let b = (imm8 >> 6) & 1;
+        let c = (imm8 >> 5) & 1;
+        let defgh = imm8 & 0x1F;
+        let bits: u64 = ((a << 31)
+            | (((!b) & 1) << 30)
+            | (if b != 0 { 0x1F << 25 } else { 0 })
+            | (c << 24)
+            | (defgh << 19)) as u64;
+        return Some(IrOp::FmovFloatImm {
+            vd: (word & 0x1F) as u8,
+            bits,
+            size: 4,
+        });
     }
 
     // ---- DUP Vd.<T>, Vn.<T>[index] (vector element broadcast) ------------
@@ -3332,6 +3325,19 @@ mod tests {
     fn go_runtime_simd_and_adc_forms_decode() {
         assert!(matches!(d(0x9a0a0129), IrOp::AdcSbc { rd: 9, rn: 9, rm: 10, sbc: false, wide: true }));
         assert!(matches!(d(0x1e2e1008), IrOp::FmovFloatImm { vd: 8, bits: 0x3f80_0000, size: 4 }));
+        // imm8 whose low three bits are nonzero: bits [15:13] belong to imm8.
+        assert!(matches!(
+            d(0x1e32d005),
+            IrOp::FmovFloatImm { vd: 5, bits, size: 4 } if bits == 0xc0b0_0000
+        ));
+        assert!(matches!(
+            d(0x1e22d005),
+            IrOp::FmovFloatImm { vd: 5, bits, size: 4 } if bits == 0x40b0_0000
+        ));
+        assert!(matches!(
+            d(0x1e72d005),
+            IrOp::FmovScalarImm { vd: 5, bits } if f64::from_bits(bits) == -5.5
+        ));
         assert!(matches!(d(0x0e20a800), IrOp::NeonCmltZero { vd: 0, vn: 0, elem_bytes: 1 }));
         // Scalar 64-bit compare with zero, as emitted by libgcc/libcrypto.
         assert!(matches!(d(0x5ee08bff), IrOp::NeonCmpZeroScalar { vd: 31, vn: 31, kind: 0 }));
