@@ -1641,12 +1641,11 @@ fn translator_fp_exit_marks_full_guest_pc_native_only() {
 }
 
 #[test]
-fn a_native_only_pc_falls_back_to_its_translator_block() {
-    // An FP exit marks the block's next PC native-only, but the dispatcher
-    // may already hold a translator block for that PC. `compile_at` sees the
-    // translator block and returns Ok without emitting native code, so
-    // `enter` used to report Miss forever and signal-resumed threads never
-    // advanced past the first block. The cached translator block must run.
+fn a_native_only_pc_requests_native_compilation_despite_its_translator_block() {
+    // An FP exit marks the next PC native-only while the dispatcher may
+    // already hold a translator block for it. compile_at used to see that
+    // block, return Ok without emitting native code, and let enter report
+    // Miss forever; signal-resumed threads then spun on one interpreter PC.
     let mut source = Box::new([0u8; 8]);
     let pc = source.as_mut_ptr() as u64;
     source[..4].copy_from_slice(&0xd503_201f_u32.to_le_bytes()); // nop
@@ -1654,15 +1653,12 @@ fn a_native_only_pc_falls_back_to_its_translator_block() {
     let mut jit = Jit::new();
     jit.compile_translator(&source[..], pc).unwrap();
     assert!(jit.has_translator(pc), "test block did not compile");
-    jit.native_only.insert(pc);
+    assert!(!jit.needs_native_compile(pc), "a fresh translator block is enough");
 
-    let mut state = CpuState::new(pc, 0x8000, 0);
-    state.x[30] = 0;
-    let reason = jit.enter(&mut state);
-    assert_ne!(
-        reason,
-        ExitReason::Miss(pc),
-        "a cached translator block must run even when its PC is native-only"
+    jit.native_only.insert(pc);
+    assert!(
+        jit.needs_native_compile(pc),
+        "a native-only PC must force compile_at to emit native code"
     );
 }
 

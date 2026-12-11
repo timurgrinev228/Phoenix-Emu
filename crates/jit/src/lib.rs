@@ -935,6 +935,19 @@ impl Jit {
         self.native_only.contains(&pc)
     }
 
+    /// Whether the dispatcher must build a native block for this PC.
+    ///
+    /// A cached translator block normally satisfies a request, but an FP exit
+    /// marks the next PC native-only while that same PC may still have a
+    /// translator block. Treating the translator block as sufficient made
+    /// `compile_at` return Ok without emitting native code, so `enter`
+    /// reported Miss forever and signal-resumed threads spun on one
+    /// interpreter PC.
+    pub fn needs_native_compile(&self, pc: GuestVaddr) -> bool {
+        self.registry.by_pc.get(&pc).is_none()
+            && (!self.translator_blocks.contains_key(&pc) || self.is_native_only(pc))
+    }
+
     /// Whether the vendored translator already owns this PC.
     pub fn has_translator(&self, pc: GuestVaddr) -> bool {
         self.translator_blocks.contains_key(&pc)
@@ -1037,27 +1050,22 @@ impl Jit {
         // how a GC-moved monitor oop reached the unlock slow path.
         self.sync_code_epoch();
         let pc = state.pc;
-        let translated = std::env::var_os("PHOENIX_NO_TRANSLATOR_CHAIN").is_none()
-            && self.translator_blocks.contains_key(&pc);
-        // `native_only` asks the dispatcher to compile this PC with our
-        // emitter, but it does not guarantee that a native block exists: an
-        // FP exit marks the next PC native-only while the translator may
-        // already own it, and `compile_at` then returns Ok because a
-        // translator block is cached. Reporting a miss in that state wedged
-        // signal-resumed threads in an endless compile/miss loop.
-        if translated && !self.is_native_only(pc) {
+        if std::env::var_os("PHOENIX_NO_TRANSLATOR_CHAIN").is_none()
+            && !self.is_native_only(pc)
+            && self.translator_blocks.contains_key(&pc)
+        {
             return self.enter_translator_chain(state, pc);
         }
-        if let Some(h) = self.registry.by_pc.get(&pc) {
-            let entry = h.entry;
-            let f: RawEntry = unsafe { std::mem::transmute::<usize, RawEntry>(entry) };
-            let ctx = self.active_context();
-            return decode_exit(unsafe { f(state, &mut *ctx) });
-        }
-        if translated {
-            return self.enter_translator_chain(state, pc);
-        }
-        ExitReason::Miss(pc)
+        let Some(h) = self.registry.by_pc.get(&pc) else {
+            // A native-only PC must be compiled by the dispatcher even when a
+            // translator block is cached: `needs_native_compile` makes
+            // `compile_at` do that instead of accepting the translated block.
+            return ExitReason::Miss(pc);
+        };
+        let entry = h.entry;
+        let f: RawEntry = unsafe { std::mem::transmute::<usize, RawEntry>(entry) };
+        let ctx = self.active_context();
+        decode_exit(unsafe { f(state, &mut *ctx) })
     }
 
     /// Run consecutive translated blocks against one `GuestState` frame.

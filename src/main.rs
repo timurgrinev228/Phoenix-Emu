@@ -1191,7 +1191,7 @@ fn compile_at_inner(jit: &mut Jit, image: &LoadedImage, pc: GuestVaddr) -> Resul
     // block is already cached. Recompiling it on every delivered signal
     // replaced thousands of translated blocks per second (Qt hover events
     // drive signals), so the map never grew and the code stayed cold.
-    if jit.lookup(pc).is_some() || (jit.has_translator(pc) && !jit.is_native_only(pc)) {
+    if !jit.needs_native_compile(pc) {
         return Ok(());
     }
     let bytes = guest_bytes(image, pc, 256);
